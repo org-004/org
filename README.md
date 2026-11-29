@@ -299,7 +299,11 @@ The runner, not the engineer, owns the things that must not depend on a model re
 - **Status.** `status.json` is rewritten every few seconds: phase, milestones, spend, forecast,
   current tool call, running subagents, the weekly limit as the CLI reports it.
 - **Caps.** `max_cost_usd` is passed to the CLI as a hard budget, less a reserve so a run that
-  hits the cap can still write its report. `max_hours` ends the turn in flight.
+  hits the cap can still write its report. `max_hours` ends the turn in flight. The host
+  enforces `max_hours` as well, for a runner that stalls with its machine: a run past its cap
+  plus `host_cap.grace_min` (15) is asked to stop as `org stop` asks, and one still running
+  `host_cap.kill_after_min` (5) later is ended by halting its machine (`incus stop --force`)
+  and recorded `partial` or `failed` with an error that names the host's time cap.
 - **Recovery.** A turn that crashes or ends in prose is resumed with a nudge. A usage limit is
   waited out until the reset. A session that cannot be resumed is replaced, and the engineer is
   told to read its own plan and the repositories. A runner that dies is restarted with
@@ -762,7 +766,10 @@ and check it with `org notify test`.
   that does not move when the machine sleeps or a wall clock is set (`time.monotonic()` in the
   process that enforces them). A runner that is resumed carries the time already used in its
   state (`used_s`); the gap while no process ran is not counted. Times shown to a person stay
-  wall-clock.
+  wall-clock. The host's check of the same cap (`org/hostcap.py`) starts from the `used_s` the
+  runner writes in `status.json`, adds the age of that status while the runner's process is alive
+  and the host's time since the sync, so it charges no gap either; `org status` shows a run past
+  its cap with the time left before the host acts.
 - **The manager's own sessions** (turns, reviews, questions) each append a line to
   `manager.jsonl` with their cost; `org status` and `org loop status` show what they cost today.
 - **A run's share of the weekly limit** needs the exchange rate between the two, which is not

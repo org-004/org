@@ -765,6 +765,7 @@ original is kept read-only beside them.
 | the process is silent for 90 minutes | kill it and resume |
 | cost cap reached | stop executing; the report gets a reserved allowance so it can still be written |
 | time cap reached | end the turn in flight, then report |
+| time cap plus `host_cap.grace_min` passed and the run is still not final (the runner stalled with its machine) | the host asks it to stop; `host_cap.kill_after_min` later it halts the machine and records the run itself (`org/hostcap.py`) |
 | the runner itself dies | `org resume` restarts it; it continues from the last recorded step, and a lock stops two runners sharing a run |
 | the VM restarts | `org resume --interrupted` starts the container, copies the tokens in again and restarts the runner |
 | the engineer changes `spec.md` | the approved text is restored and the change is recorded as a warning |
@@ -1026,6 +1027,30 @@ seven when the owner's computer slept twice and the container's clock was set fo
 resumed after its process ended carries the time already used in its state, `used_s`; the gap while
 no process ran is not counted, because no work was done in it. Times shown to a person stay
 wall-clock.
+
+**The time cap is enforced from the host too (spec 078).** The runner's check runs inside the
+engineer's machine, and a machine at its hard memory limit stalls everything in it: run 073 had a
+2-hour cap and ended after 10 h 18 min, its runner alive and its loop not running its check for
+8 hours. So `dispatch.pump` also runs `hostcap.enforce`, before the queue, so that a slot it frees
+is taken in the same pump. Its measure is the runner's `used_s` from the synced `status.json`
+(written with each heartbeat since this change), plus the heartbeat's age at the sync when the
+sync found the runner's process alive, plus the host's time since that sync. A healthy runner's
+heartbeat is seconds old, so the measure is its own; a runner that is gone is not charged for the
+time since its last status (a resumed run is not ended early), and a machine that stops answering
+is. A status from an older runner has no `used_s`: its `elapsed_s` is taken unless the run was
+resumed, when it is left to its runner. Past the cap plus `host_cap.grace_min` (default 15 minutes,
+room for the runner's own report turn), each step is taken on a fresh sync and only while the run
+is not final: found past (`host_cap.over_at`); found past again at least a minute later, then asked
+as `org stop` asks (`asked_at`; one look, as at the moment a suspended machine wakes, asks
+nothing); and `host_cap.kill_after_min` (default 5 minutes) after asking, ended without its runner:
+the runner's log is copied while it can be, `Backend.halt` stops the machine (`incus stop
+--force`; a backend without one has the runner's session killed with SIGKILL through its
+transport), and the record is written final with `ended_by` `host_cap`, an error naming the host's
+time cap, and state `partial` when the copied events show a `git push` or a milestone ended done or
+partial (the runner's rule for a run without a report), `failed` otherwise. From there it is any
+ended run: its slot is free, the loop's `settled` or `trouble` sees it, and teardown deletes the
+machine. The mirror keeps the files the last sync copied. `org status` takes the state from the
+record for such a run, since its `status.json` is what the stalled runner last wrote.
 
 **What a turn can reach.** It runs under what a direct chat that asks nothing runs under: no shell
 sandbox, no question, the organization's GitHub token in its environment. So it can reach the
