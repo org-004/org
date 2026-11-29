@@ -79,6 +79,12 @@ class Backend:
         """Delete the machine. None when machines of this kind are not org's to delete."""
         return None
 
+    def halt(self, machine: dict, cfg: dict) -> Optional[str]:
+        """Stop the machine from outside, without the help of anything running in it, and say what
+        was done. None when machines of this kind are not org's to stop (org/hostcap.py then kills
+        the runner's session through the machine's transport instead)."""
+        return None
+
     def before_resume(self, machine: dict, cfg: dict) -> None:
         """Anything a machine needs before its runner is restarted."""
 
