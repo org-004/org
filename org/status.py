@@ -9,7 +9,7 @@ import re
 import shutil
 from typing import List, Optional
 
-from . import budget, dispatch, graph, loop, notify, spec
+from . import budget, dispatch, graph, hostcap, loop, notify, spec
 from .ledger import Ledger
 from .runner import TERMINAL_STATES
 from .sync import sync_all
@@ -181,6 +181,9 @@ def run_view(ledger: Ledger, run_id: str, rate: Optional[float]) -> dict:
     rec = ledger.run(run_id)
     st = read_json(ledger.mirror_dir(run_id) / "status.json") or {}
     state = st.get("state") or rec.get("state") or "dispatched"
+    forced = rec.get("ended_by") == hostcap.BY  # ended from the host: its status.json is as the runner last wrote it
+    if forced:
+        state = rec.get("state") or "failed"
     terminal = state in TERMINAL_STATES
     health = "ok"
     if rec.get("state") == "dispatch_failed":
@@ -210,6 +213,11 @@ def run_view(ledger: Ledger, run_id: str, rate: Optional[float]) -> dict:
     removed = bool(rec.get("machine_removed_at"))
     # status.json is the engineer's machine's: a `warnings` that is not a list of strings is none.
     warnings = [w for w in st["warnings"] if isinstance(w, str)] if isinstance(st.get("warnings"), list) else []
+    past_cap = None if terminal else hostcap.sentence(ledger, run_id, rec, t)
+    if past_cap:
+        warnings.append(past_cap)
+    if forced and rec.get("error"):
+        warnings.append(rec["error"])
     if removed:
         # The work the runner said was still there went with the machine, so the sentence must not offer it.
         warnings = [_STILL_HAS.sub(r"\1: \2 uncommitted file(s) and \3 unpushed commit(s) were deleted with the machine", w)
@@ -228,7 +236,7 @@ def run_view(ledger: Ledger, run_id: str, rate: Optional[float]) -> dict:
         "health": health,
         "terminal": terminal,
         "phase": st.get("phase"),
-        "detail": st.get("detail") or rec.get("queue_reason") or rec.get("error") or rec.get("last_error"),
+        "detail": rec.get("error") if forced else (st.get("detail") or rec.get("queue_reason") or rec.get("error") or rec.get("last_error")),
         "machine": {"kind": machine.get("kind"), "name": machine.get("name"), "node": machine.get("node"),
                     "removed": removed, "removed_at": rec.get("machine_removed_at"),
                     "removed_by": rec.get("machine_removed_by")},
@@ -237,7 +245,7 @@ def run_view(ledger: Ledger, run_id: str, rate: Optional[float]) -> dict:
         "leftover": clean_leftover(st.get("leftover")),
         "model": st.get("model"),
         "started_at": (st.get("started_at") + skew) if st.get("started_at") else rec.get("dispatched_at"),
-        "finished_at": (st.get("finished_at") + skew) if st.get("finished_at") else None,
+        "finished_at": rec.get("finished_at") if forced else ((st.get("finished_at") + skew) if st.get("finished_at") else None),
         "elapsed_s": elapsed,
         "eta_at": (forecast.get("eta_at") + skew) if forecast.get("eta_at") and not terminal else None,
         "deadline_at": (st.get("deadline_at") + skew) if st.get("deadline_at") else None,
@@ -259,7 +267,8 @@ def run_view(ledger: Ledger, run_id: str, rate: Optional[float]) -> dict:
         "agents_running": st.get("agents_running") or 0,
         "agents": st.get("agents") or [],
         "result": st.get("result"),
-        "end_reason": st.get("end_reason"),
+        "end_reason": rec.get("error") if forced else st.get("end_reason"),
+        "host_cap": hostcap.look(ledger, run_id, rec, t) if past_cap else None,
         "warnings": warnings,
         "oom_kill": rec.get("oom_kill"),
         "memory_limit": ((machine.get("limits") or {}).get("memory")),

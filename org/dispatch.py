@@ -29,7 +29,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from . import backends, budget, graph, loop, secrets, telemetry
+from . import backends, budget, graph, hostcap, loop, secrets, telemetry
 from .backends import BackendError, for_machine
 from .ledger import Ledger
 from .runner import TERMINAL_STATES
@@ -505,6 +505,11 @@ def pump(ledger: Ledger, log=lambda message: None) -> List[str]:
     """
     started = []
     reap(ledger, log)
+    try:
+        # Before the plan's tick and the queue: a run ended here frees its slot for this pump.
+        hostcap.enforce(ledger, log)
+    except Exception as e:  # noqa: BLE001  (never keeps a queued run from starting)
+        log("hostcap: %s: %s" % (type(e).__name__, e))
     graph.tick(ledger, log)  # returns at once in a ledger that has no plan
     try:
         # The manager's loop: does nothing unless loop.enabled is set; never raises, and is

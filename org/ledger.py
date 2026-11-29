@@ -115,6 +115,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "review_timeout_min": 15,  # a review that has not answered by then is a pause
         "pause_above_weekly_pct": 80,  # nothing starts by itself at or above this share of the weekly limit
     },
+    # The time cap enforced from the host (org/hostcap.py): a run past max_hours plus grace_min is
+    # asked to stop, and one still not ended kill_after_min after that is ended by halting its machine.
+    "host_cap": {"grace_min": 15, "kill_after_min": 5},
     # Where a pause is told to the person: an address that takes an HTTP POST of one line of
     # text, such as a push service's topic. None: pauses show in `org status` and the dashboard only.
     "notify": {"url": None, "headers": {}},

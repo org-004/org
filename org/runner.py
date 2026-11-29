@@ -251,6 +251,9 @@ class Runner:
             "finished_at": st.get("finished_at"),
             "elapsed_s": end - st["started_at"],
             "heartbeat_at": t,
+            # The time cap's own measure, with the heartbeat it was taken at: the host enforces the
+            # cap from these two when this process cannot (org/hostcap.py).
+            "used_s": round(self.used_s(), 1),
             "pid": os.getpid(),
             "session_id": st.get("session_id"),
             "model": self.job.get("model"),

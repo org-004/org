@@ -360,6 +360,12 @@ class Incus(Transport):
         cls.ok(["delete", "-q", "-f", target], "incus delete %s" % target, 120)
 
     @classmethod
+    def stop(cls, container: str, remote: Optional[str] = None) -> None:
+        """Stop a container at once, killing whatever runs in it (org/hostcap.py)."""
+        target = cls.at(remote, container)
+        cls.ok(["stop", "-q", "--force", target], "incus stop %s" % target, 120)
+
+    @classmethod
     def memory_mib(cls, remote: str, timeout: float = 60) -> Optional[int]:
         """The memory of the machine behind a remote, in whole MiB, as its Incus reports it, or None."""
         p = cls.incus(["query", cls.at(remote, "/1.0/resources")], timeout)

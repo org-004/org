@@ -332,6 +332,17 @@ class IncusBackend(Backend):
         Incus.delete(name, remote)
         return "deleted %s" % Incus.at(remote, name)
 
+    def halt(self, machine: dict, cfg: dict) -> Optional[str]:
+        # `--force`: a container at its memory limit may not shut down when asked, and nothing in it is asked.
+        name, remote = self._own(cfg, machine["name"]), machine.get("remote")
+        info = Incus.info(name, remote=remote)
+        if info is None:
+            return "%s was already gone" % Incus.at(remote, name)
+        if info.get("status") != "Running":
+            return "%s was already %s" % (Incus.at(remote, name), str(info.get("status") or "not running").lower())
+        Incus.stop(name, remote)
+        return "stopped %s" % Incus.at(remote, name)
+
     def before_resume(self, machine: dict, cfg: dict) -> None:
         # After this machine restarts, a run's container is stopped and its memory is empty.
         name, remote = self._own(cfg, machine["name"]), machine.get("remote")
