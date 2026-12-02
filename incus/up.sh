@@ -218,6 +218,12 @@ if [ "$cache_on" != false ]; then
 fi
 
 # ---- 6. the dashboard, as a service of this user
+# Turns and reviews that the pump starts are children of the dashboard, so they sit in this unit's cgroup. A
+# restart, as `org upgrade` does, must end the dashboard only: with the default KillMode=control-group it would
+# kill the turn that runs the upgrade before the upgrade lifts its drain. The price is that stopping the unit
+# (`org down`) leaves a running turn alive; a turn ends at its own limits.
+# The text below is an unquoted here-document, so bash expands it: it must hold no backquote and no $( ),
+# or the command in it runs. The comment above sat inside it once, and every `org upgrade` ran `org down`.
 unit="$HOME/.config/systemd/user/org-dash.service"
 mkdir -p "$(dirname "$unit")"
 cat > "$unit" <<UNIT
@@ -228,10 +234,6 @@ Description=org dashboard
 ExecStart=$HOME/.local/bin/org dash --no-open
 Restart=on-failure
 RestartSec=3
-# Turns and reviews that the pump starts are children of the dashboard, so they sit in this unit's cgroup. A
-# restart, as `org upgrade` does, must end the dashboard only: with the default KillMode=control-group it would
-# kill the turn that runs the upgrade before the upgrade lifts its drain. The price is that stopping the unit
-# (`org down`) leaves a running turn alive; a turn ends at its own limits.
 KillMode=process
 Environment=PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
 
