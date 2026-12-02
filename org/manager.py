@@ -190,7 +190,9 @@ def settings(ledger: Ledger, mode: str, with_sandbox: Optional[bool] = None) -> 
         # In a direct session a file written outside the desk asks the person instead.
         "blockWritesOutsideWorkingDirectories": not direct_mode,
     }
-    out = {"permissions": perms, "disableClaudeAiConnectors": True}
+    # The manager's memory is the desk and nothing else: Claude Code's own memory would keep facts
+    # on one machine, out of the desk's history and out of the next machine's reach.
+    out = {"permissions": perms, "disableClaudeAiConnectors": True, "autoMemoryEnabled": False}
     if mode == "talk":
         perms["allow"] += _org(DRAFT_COMMANDS) + ["Edit(/%s/**)" % desk, "WebSearch", "WebFetch"]
         if with_sandbox:

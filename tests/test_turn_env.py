@@ -150,6 +150,11 @@ class WhatATurnRunsUnder(Base):
             self.assertFalse(listed(chat["permissions"]["deny"], command), command)
         self.assertEqual({k: v for k, v in turn.items() if k != "permissions"}, {k: v for k, v in chat.items() if k != "permissions"})
 
+    def test_no_manager_session_keeps_claude_code_memory(self):
+        for s in (manager.settings(self.ledger, "talk"), manager.settings(self.ledger, "ask"),
+                  manager.turn_settings(self.ledger)):
+            self.assertIs(s["autoMemoryEnabled"], False)
+
     def test_what_a_turn_runs_under_has_the_token_and_the_actor(self):
         with mock.patch("org.secrets.github_token", return_value="ghs_x"):
             env = manager.turn_env(self.ledger)

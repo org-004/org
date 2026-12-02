@@ -250,6 +250,9 @@ Where there is no working sandbox, `org talk` says so and starts the session in 
 permission mode, so that a write outside the desk is always your decision and never a
 classifier's.
 
+Every manager session (a chat, a turn, a question, a review) runs with Claude Code's own memory
+off: what the manager remembers is the desk, which is versioned and pushed.
+
 `org talk --dry-run` prints the exact settings. `tests/live_manager_rules.py` attempts fourteen
 actions against the real harness and judges by outcome; it has not yet been run in this layout
 (see below).

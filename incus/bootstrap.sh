@@ -50,7 +50,7 @@ cat > "$HOME/.claude/settings.json" <<'JSON'
 }
 JSON
 printf '{"mcpServers": {}}\n' > /etc/claude-code/managed-mcp.json
-printf '{"disableClaudeAiConnectors": true}\n' > /etc/claude-code/managed-settings.json
+printf '{"disableClaudeAiConnectors": true, "autoMemoryEnabled": false}\n' > /etc/claude-code/managed-settings.json
 
 # git asks gh for a password, and gh reads GH_TOKEN, which the runner sets for its session.
 git config --global --replace-all credential.https://github.com.helper '' 2>/dev/null
