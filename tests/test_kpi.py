@@ -1,0 +1,462 @@
+"""KPIs measured from each project's main (org/kpi.py), against a fixture repository, a stub
+command, the simulated `incus` and a `psql` that writes down what it was given.
+
+The fixture project `acme` has one repository, `acme/widget`, cloned from a directory of the
+test's own (kpi.clone_url). Its manifest names two KPIs: `lines` (paths src/) and `docs` (paths
+docs/), both measured by kpi/count.py, which counts the lines of the files under a directory of
+TREE. A file src/FAIL in TREE makes it exit 1, src/BAD makes it print a bad line first.
+"""
+import io
+import json
+import os
+import stat
+import subprocess
+import sys
+import time
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
+
+from org import cli, dispatch, doctor, kpi, store  # noqa: E402
+from org.util import write_json  # noqa: E402
+from test_incus import IncusCase  # noqa: E402
+from test_store import FAKE_PSQL, URL  # noqa: E402
+
+COUNT = r'''import json, os, sys
+what, tree = sys.argv[1], sys.argv[2]
+if os.path.exists(os.path.join(tree, "src", "FAIL")):
+    sys.exit("asked to fail")
+if os.path.exists(os.path.join(tree, "src", "BAD")):
+    print("this is not json")
+    print(json.dumps({"kpi": what, "series": "nope", "value": 1}))
+if what == "slow":
+    import time; time.sleep(60)
+n = 0
+for d, _, files in os.walk(os.path.join(tree, "docs" if what == "docs" else "src")):
+    for f in files:
+        n += len(open(os.path.join(d, f)).read().splitlines())
+print(json.dumps({"kpi": what, "series": "total", "value": n, "note": "files under " + what}))
+'''
+
+
+def manifest(slow=False):
+    kpis = [{"program": "widgets", "id": "lines", "name": "Lines of source", "unit": "lines", "better": "lower", "tier": "P0",
+             "description": "Lines under src/.", "series": [{"id": "total", "name": "Total"}],
+             "command": ["python3", "kpi/count.py", "lines"], "paths": ["src"], "timeout_s": 60},
+            {"program": "widgets", "id": "docs", "name": "Lines of docs", "unit": "lines", "better": "higher", "tier": "P1",
+             "description": "Lines under docs/.", "series": [{"id": "total", "name": "Total", "dashed": True}],
+             "command": ["python3", "kpi/count.py", "docs"], "paths": ["docs/"], "timeout_s": 60}]
+    if slow:
+        kpis.append({"program": "widgets", "id": "slow", "name": "A benchmark", "unit": "s", "better": "lower", "tier": "P0",
+                     "description": "Hours of checks.", "series": [{"id": "total", "name": "Total"}],
+                     "command": ["python3", "kpi/count.py", "slow"], "paths": ["bench"], "timeout_s": 4000})
+    return json.dumps({"kpis": kpis}, indent=1)
+
+
+class KpiCase(IncusCase):
+    def setUp(self):
+        super().setUp()
+        self.fakebin = self.tmp / "fakepsql"
+        self.fakebin.mkdir()
+        psql = self.fakebin / "psql"
+        psql.write_text(FAKE_PSQL)
+        psql.chmod(psql.stat().st_mode | stat.S_IXUSR)
+        self.psql_out = self.tmp / "psql-out"
+        self.psql_out.mkdir()
+        os.environ["PATH"] = "%s%s%s" % (self.fakebin, os.pathsep, os.environ["PATH"])
+        os.environ["FAKE_PSQL_OUT"] = str(self.psql_out)
+        self.env_path = self.tmp / "supabase.env"
+        self.env_path.write_text("SUPABASE_DB_URL='%s'\n" % URL)
+        self.remote = self.tmp / "remote"
+        self.repo = self.remote / "acme" / "widget"
+        self.repo.mkdir(parents=True)
+        self.git("init", "-q", "-b", "main")
+        self.write("kpi/kpis.json", manifest())
+        self.write("kpi/count.py", COUNT)
+        self.write("src/a.py", "a = 1\nb = 2\n")
+        self.write("docs/readme.md", "hello\n")
+        self.c0 = self.commit("first")
+        write_json(self.ledger.projects_path, {"acme": {"repos": ["acme/widget"]}})
+        self.set_config()
+        self.said = []
+        kpi._said.clear()
+
+    def set_config(self, **extra):
+        write_json(self.ledger.config_path, {"machines": {"detach": "nohup", "incus": {"slots": 2}},
+                                             "store": {"env_file": str(self.env_path)},
+                                             "kpi": dict({"every_s": 0, "clone_url": "file://%s/{repo}" % self.remote}, **extra)})
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=T", "-c", "user.email=t@example.test"] + list(args),
+                              check=True, capture_output=True).stdout.decode().strip()
+
+    def write(self, path, text):
+        p = self.repo / path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+
+    def commit(self, message):
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def log(self, message):
+        self.said.append(message)
+
+    def drive(self, seconds=30):
+        """Step the KPI step, a virtual 21 s apart, until nothing is running or waiting."""
+        t, end = time.time(), time.time() + seconds
+        while time.time() < end:
+            kpi.step(self.ledger, self.log, t=t, wait=True)
+            st = kpi.load_state(self.ledger)
+            if not st["job"] and not any(r["pending"] for r in st["repos"].values()):
+                return st
+            t += 21
+            time.sleep(0.1)
+        self.fail("the KPI step did not settle: %s\n%s" % (kpi.load_state(self.ledger), "\n".join(self.said)))
+
+    def measuring(self, commit):
+        return [m for m in self.said if "measuring" in m and (" at %s " % commit[:7]) in m]
+
+    def kpi_boxes(self):
+        return sorted(p.name for p in self.root.iterdir() if p.name.startswith("org-eng-kpi-"))
+
+
+class Measuring(KpiCase):
+    def test_a_new_commit_is_measured_once_an_untouched_kpi_is_skipped_and_the_rows_are_what_store_sends(self):
+        self.drive()
+        # First sight of the repository: every KPI at its newest commit, in one container, gone afterwards.
+        self.assertEqual(len(self.measuring(self.c0)), 1, self.said)
+        self.assertIn("measuring lines, docs at %s" % self.c0[:7], self.measuring(self.c0)[0])
+        points = kpi.load_points(self.ledger)
+        self.assertEqual(points[kpi.point_key("acme", self.c0, "lines")]["values"], [{"series": "total", "value": 2.0, "note": "files under lines"}])
+        self.assertEqual(points[kpi.point_key("acme", self.c0, "docs")]["values"][0]["value"], 1.0)
+        self.assertEqual(self.kpi_boxes(), [])
+        # A commit that touches src/ only: `lines` is measured at it, once; `docs` is not.
+        self.write("src/b.py", "c = 3\n")
+        c1 = self.commit("more source")
+        self.drive()
+        self.assertEqual(len(self.measuring(c1)), 1, self.said)
+        self.assertIn("measuring lines at %s" % c1[:7], self.measuring(c1)[0])
+        points = kpi.load_points(self.ledger)
+        self.assertIn(kpi.point_key("acme", c1, "lines"), points)
+        self.assertNotIn(kpi.point_key("acme", c1, "docs"), points)
+        self.assertEqual(points[kpi.point_key("acme", c1, "lines")]["values"][0]["value"], 3.0)
+        # Nothing new on main: nothing measured again.
+        before = len([m for m in self.said if "measuring" in m])
+        self.drive()
+        self.assertEqual(len([m for m in self.said if "measuring" in m]), before)
+        # The rows store.rows would send.
+        rows = store.rows(self.ledger)
+        mine = [(r["kpi"], r["commit"], r["value"]) for r in rows["org_kpi_points"] if r["project"] == "acme"]
+        self.assertEqual(sorted(mine), sorted([("docs", self.c0, 1.0), ("lines", self.c0, 2.0), ("lines", c1, 3.0)]))
+        row = next(r for r in rows["org_kpi_points"] if r["commit"] == c1)
+        self.assertEqual(row["program"], "widgets")
+        self.assertEqual(row["series"], "total")
+        self.assertEqual(row["definition_commit"], c1)
+        self.assertEqual(row["at"], float(self.git("show", "-s", "--format=%ct", c1)))
+        self.assertIsNotNone(row["measured_at"])
+        k = next(r for r in rows["org_kpis"] if r["kpi"] == "docs")
+        self.assertEqual((k["program"], k["project"], k["ord"], k["series"], k["definition_commit"]),
+                         ("widgets", "acme", 1, [{"id": "total", "name": "Total", "dashed": True}], c1))
+        self.assertEqual({r["kpi"] for r in rows["org_kpis"] if r["program"] == "platform"}, {"slot_hours", "idle_gap", "usd_per_done"})
+        # They go to the database in one sync, with the tables made first.
+        got = store.sync(self.ledger)
+        self.assertEqual(got["sent"]["org_kpi_points"], 3)
+        sql = "".join(json.loads(p.read_text())["sql"] for p in sorted(self.psql_out.iterdir()))
+        self.assertIn("create table if not exists public.org_kpi_points", sql)
+        self.assertIn("on conflict (project, kpi, series, commit)", sql)
+        self.assertNotIn("p@ss", sql)
+
+    def test_the_job_runs_in_a_container_from_the_template_with_a_memory_limit_and_no_token(self):
+        self.drive()
+        copies = [c for c in self.calls() if c[0] == "copy"]
+        self.assertEqual(len(copies), 1)
+        self.assertEqual(copies[0][:4], ["copy", "-q", "org-base", "org-eng-kpi-1"])
+        self.assertTrue(any(w.startswith("limits.memory=") for w in copies[0]), copies[0])
+        self.assertIn(["delete", "-q", "-f", "org-eng-kpi-1"], self.calls())
+        # Nothing was pushed into it but the job: no token file, no database address.
+        for c in self.calls():
+            self.assertNotIn("p@ss", json.dumps(c))
+            self.assertNotIn("claude-token", json.dumps(c))
+
+    def test_measuring_a_commit_twice_leaves_one_set_of_rows(self):
+        self.drive()
+        first = kpi.load_points(self.ledger)[kpi.point_key("acme", self.c0, "lines")]["measured_at"]
+        rows_before = [r for r in store.rows(self.ledger)["org_kpi_points"] if r["project"] == "acme"]
+        with kpi.locked(self.ledger):
+            st = kpi.load_state(self.ledger)
+            st["repos"]["acme acme/widget"]["pending"].append({"commit": self.c0, "kpi": "lines", "at": 0, "tries": 0, "seq": 99})
+            write_json(kpi.state_path(self.ledger), st)
+        time.sleep(0.01)
+        self.drive()
+        self.assertEqual(len(self.measuring(self.c0)), 2)
+        points = kpi.load_points(self.ledger)
+        self.assertEqual(len([k for k in points if k.startswith("acme|%s|" % self.c0)]), 2)  # lines and docs, once each
+        self.assertGreater(points[kpi.point_key("acme", self.c0, "lines")]["measured_at"], first)
+        rows_after = [r for r in store.rows(self.ledger)["org_kpi_points"] if r["project"] == "acme"]
+        key = lambda r: (r["project"], r["kpi"], r["series"], r["commit"])  # noqa: E731
+        self.assertEqual(sorted(map(key, rows_after)), sorted(map(key, rows_before)))
+        self.assertEqual(len(set(map(key, rows_after))), len(rows_after))
+
+    def test_bad_lines_are_refused_and_logged_and_the_good_ones_stand(self):
+        self.write("src/BAD", "")
+        self.commit("a bad line")
+        self.drive()
+        refused = [m for m in self.said if "refused" in m]
+        self.assertEqual(len(refused), 4, self.said)  # two bad lines for each of the two KPIs
+        self.assertTrue(any("not JSON" in m for m in refused))
+        self.assertTrue(any("series 'nope' is not one of ['total']" in m for m in refused))
+        head = self.git("rev-parse", "HEAD")
+        self.assertEqual(kpi.load_points(self.ledger)[kpi.point_key("acme", head, "lines")]["values"][0]["value"], 2.0)
+
+    def test_a_failing_command_is_logged_and_tried_once_more_and_no_more(self):
+        self.drive()
+        self.write("src/FAIL", "")
+        c1 = self.commit("this breaks the script")
+        self.drive()
+        self.assertEqual(len(self.measuring(c1)), 2, self.said)
+        self.assertTrue(any("failed, to be tried once more" in m and "asked to fail" in m for m in self.said), self.said)
+        self.assertTrue(any("failed (2 tries), left" in m for m in self.said), self.said)
+        self.drive()
+        self.assertEqual(len(self.measuring(c1)), 2)
+        self.assertNotIn(kpi.point_key("acme", c1, "lines"), kpi.load_points(self.ledger))
+        rows = kpi.doctor_rows(self.ledger)
+        self.assertEqual(len(rows), 1)
+        ok, name, said = rows[0]
+        self.assertFalse(ok)
+        self.assertEqual(name, "kpi acme (acme/widget)")
+        self.assertIn("last failure", said)
+        self.assertIn("lines at %s: exited 1" % c1[:7], said)
+
+    def test_with_the_store_off_nothing_runs(self):
+        self.env_path.unlink()
+        self.assertIsNone(kpi.step(self.ledger, self.log, wait=True))
+        self.assertFalse(kpi.state_path(self.ledger).exists())
+        self.assertEqual(self.calls(), [])
+
+
+class Sharing(KpiCase):
+    def queue_a_run(self):
+        self.ledger.save_run("001-x-r1", {"state": "queued", "spec_id": "001-x"})
+
+    def test_a_job_holds_a_slot_and_waits_while_a_run_is_queued(self):
+        self.queue_a_run()
+        kpi.step(self.ledger, self.log, wait=True)
+        self.assertIsNone(kpi.load_state(self.ledger)["job"])  # due, but a run waits: nothing starts
+        self.assertEqual(self.calls(), [])
+        self.ledger.run_dir("001-x-r1").joinpath("run.json").unlink()
+        kpi.step(self.ledger, self.log, wait=True)
+        job = kpi.load_state(self.ledger)["job"]
+        self.assertEqual(job["machine"]["node"], "vm")
+        self.assertEqual(dispatch.node_load(self.ledger), {("incus", "vm"): 1})
+        self.drive()
+        self.assertEqual(dispatch.node_load(self.ledger), {})
+
+    def test_a_run_held_by_its_plan_or_share_does_not_hold_kpis_back(self):
+        self.ledger.save_run("001-x-r1", {"state": "queued", "spec_id": "001-x", "queue_reason": "waits for 140 to be done"})
+        self.assertEqual(kpi.queued(self.ledger), [])
+        self.drive()
+        self.assertEqual(len(self.measuring(self.c0)), 1)
+        self.ledger.save_run("001-x-r1", {"state": "queued", "spec_id": "001-x", "queue_reason": "no free slot on vm (2/2)"})
+        self.assertEqual(kpi.queued(self.ledger), ["001-x-r1"])
+
+    def test_a_long_job_stops_for_a_queued_run_and_a_long_kpi_is_measured_at_the_newest_commit(self):
+        self.drive()
+        self.write("kpi/kpis.json", manifest(slow=True))
+        self.write("bench/x", "1\n")
+        c1 = self.commit("a benchmark")
+        self.write("bench/y", "2\n")
+        c2 = self.commit("more of it")
+        t = time.time()
+        kpi.step(self.ledger, self.log, t=t, wait=True)
+        # c1 changed the manifest, so every KPI was due there; `slow` only at c2, the newest.
+        self.assertTrue(any("slow skipped at %s" % c1[:7] in m for m in self.said), self.said)
+        st = self.drive_until(lambda st: st["job"] and st["job"]["long"], t)
+        self.assertEqual((st["job"]["commit"], st["job"]["kpis"]), (c2, ["slow"]))
+        self.queue_a_run()
+        self.assertEqual(kpi.step(self.ledger, self.log, t=t + 30, wait=True), "preempted")
+        st = kpi.load_state(self.ledger)
+        self.assertIsNone(st["job"])
+        self.assertEqual([(p["commit"], p["kpi"], p["tries"]) for p in st["repos"]["acme acme/widget"]["pending"]], [(c2, "slow", 0)])
+        self.assertEqual(self.kpi_boxes(), [])
+        self.assertEqual(dispatch.node_load(self.ledger), {})
+
+    def drive_until(self, cond, t, seconds=30):
+        end = time.time() + seconds
+        while time.time() < end:
+            kpi.step(self.ledger, self.log, t=t, wait=True)
+            st = kpi.load_state(self.ledger)
+            if cond(st):
+                return st
+            t += 21
+            time.sleep(0.1)
+        self.fail("not reached: %s" % "\n".join(self.said))
+
+
+class Backfill(KpiCase):
+    def test_backfill_queues_past_commits_oldest_first_with_a_time_limit_and_ls_prints_the_latest(self):
+        self.write("src/b.py", "x\n")
+        c1 = self.commit("two")
+        self.write("docs/more.md", "x\ny\n")
+        c2 = self.commit("three")
+        self.write("src/c.py", "x\n")
+        c3 = self.commit("four")
+        self.drive()  # first sight: c3 only
+        self.assertEqual(self.measuring(c1), [])
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(["--home", str(self.ledger.root), "kpi", "backfill", "acme", "--hours", "2"])
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertIn("3 past commit(s) of main to measure (4 measurement(s))", out.getvalue())
+        self.assertIn("Time limit:", out.getvalue())
+        self.assertIn("(2 h from now, no dollars spent)", out.getvalue())
+        self.drive()
+        order = [m.split(" at ")[1][:7] for m in self.said if "measuring" in m]
+        self.assertEqual(order, [c3[:7], self.c0[:7], c1[:7], c2[:7]])
+        self.assertIn("measuring docs at %s" % c2[:7], self.measuring(c2)[0])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            cli.main(["--home", str(self.ledger.root), "kpi", "ls"])
+        text = out.getvalue()
+        self.assertIn("lines", text)
+        self.assertIn("total 4 lines; at %s" % c3[:7], text)
+        self.assertIn("total 3 lines; at %s" % c3[:7], text)  # docs: measured at c3 on first sight, the newest
+
+    def test_past_the_time_limit_nothing_more_is_measured(self):
+        self.drive()
+        self.write("src/b.py", "x\n")
+        self.commit("two")
+        with kpi.locked(self.ledger):
+            st = kpi.load_state(self.ledger)
+            st["repos"]["acme acme/widget"]["head"] = self.git("rev-parse", "HEAD")  # seen, so only backfill would measure it
+            write_json(kpi.state_path(self.ledger), st)
+        got = kpi.backfill(self.ledger, "acme", hours=1, log=self.log)
+        self.assertEqual(got["added"], 1)
+        kpi.step(self.ledger, self.log, t=time.time() + 2 * 3600, wait=True)
+        self.assertTrue(any("backfill stopped at its time limit; 1 measurement(s) left unmeasured" in m for m in self.said), self.said)
+        self.assertIsNone(kpi.load_state(self.ledger)["job"])
+
+
+class Pure(unittest.TestCase):
+    def test_change_detection_by_paths(self):
+        k = {"paths": ["src", "tools/", "*.bzl"]}
+        self.assertTrue(kpi.touches(k, ["src/a.py"]))
+        self.assertTrue(kpi.touches(k, ["src"]))
+        self.assertTrue(kpi.touches(k, ["tools/x/y.sh"]))
+        self.assertTrue(kpi.touches(k, ["defs.bzl"]))
+        self.assertTrue(kpi.touches(k, ["kpi/kpis.json"]), "a changed manifest counts for every KPI")
+        self.assertFalse(kpi.touches(k, ["srcs/a.py", "docs/src/x", "README.md"]))
+        self.assertFalse(kpi.touches(k, []))
+
+    def test_a_manifest_s_bad_kpis_are_left_out_with_the_reason(self):
+        good = json.loads(manifest())["kpis"][0]
+        text = json.dumps({"kpis": [good, dict(good, id="no command", command=[]), dict(good, id="t", timeout_s="soon"), good]})
+        kpis, problems = kpi.parse_manifest(text)
+        self.assertEqual([k["id"] for k in kpis], ["lines"])
+        self.assertEqual(len(problems), 3, problems)
+        self.assertEqual(kpi.parse_manifest("{")[0], [])
+
+    def test_the_line_format(self):
+        k = {"id": "lines", "series": [{"id": "total", "name": "Total"}, {"id": "core", "name": "Core"}]}
+        text = "\n".join([json.dumps({"kpi": "lines", "series": "total", "value": 3}),
+                          json.dumps({"kpi": "lines", "series": "core", "value": 1.5, "note": "n"}),
+                          "garbage", "[1, 2]",
+                          json.dumps({"kpi": "other", "series": "total", "value": 3}),
+                          json.dumps({"kpi": "lines", "series": "total", "value": "3"}),
+                          json.dumps({"kpi": "lines", "series": "total", "value": True}),
+                          '{"kpi": "lines", "series": "total", "value": NaN}',
+                          json.dumps({"kpi": "lines", "value": 2}),
+                          json.dumps({"kpi": "lines", "series": "core", "value": 2, "note": 5}), ""])
+        values, refused = kpi.parse_lines(text, k)
+        self.assertEqual(values, [{"series": "total", "value": 3.0, "note": None}, {"series": "core", "value": 1.5, "note": "n"}])
+        self.assertEqual(len(refused), 8, refused)
+        # A KPI without series takes lines without one.
+        self.assertEqual(kpi.parse_lines(json.dumps({"kpi": "x", "value": 1}), {"id": "x", "series": []})[0][0]["value"], 1.0)
+
+    def test_platform_s_figures_per_utc_day_on_a_fixture_ledger(self):
+        d0 = 1796256000.0  # 2026-12-03 00:00 UTC
+        H = 3600.0
+        runs = [
+            {"dispatched_at": d0 + 1 * H, "finished_at": d0 + 3 * H, "state": "done", "cost_usd": 4.0},
+            {"dispatched_at": d0 + 2 * H, "finished_at": d0 + 5 * H, "state": "partial", "cost_usd": 2.0},
+            {"dispatched_at": d0 + 20 * H, "finished_at": d0 + 26 * H, "state": "done", "cost_usd": 6.0},  # across midnight
+            {"dispatched_at": d0 + 30 * H, "finished_at": None, "state": "executing", "cost_usd": 1.0},  # still running
+            {"dispatched_at": None, "finished_at": None, "state": "queued", "cost_usd": None},  # never dispatched
+        ]
+        t = d0 + 32 * H
+        got = kpi.platform_points(runs, t)
+        self.assertEqual([p["at"] for p in got["slot_hours"]], [d0, d0 + 86400])
+        # Day 1: 2 h + 3 h + 4 h (20:00 to midnight). Day 2 (to now, 08:00): 2 h + 2 h.
+        self.assertEqual([p["value"] for p in got["slot_hours"]], [9.0, 4.0])
+        # Day 1: free 00-01, 05-20 (15 h). Day 2: free 02:00-06:00 (4 h), then busy to now.
+        self.assertEqual([p["value"] for p in got["idle_gap"]], [15.0, 4.0])
+        # Day 1: $6 of two ended runs (one partial) over one done. Day 2: $6 over one done.
+        self.assertEqual([(p["at"], p["value"]) for p in got["usd_per_done"]], [(d0, 6.0), (d0 + 86400, 6.0)])
+        self.assertEqual(got["usd_per_done"][0]["note"], "2 run(s) ended, 1 done, $6.00")
+        self.assertEqual(kpi.platform_points([], t), {"slot_hours": [], "idle_gap": [], "usd_per_done": []})
+        self.assertEqual(kpi.day_label(d0), "2026-12-03")
+
+    def test_platform_s_figures_are_kept_for_days_that_have_ended_and_stay_put_until_they_change(self):
+        import shutil
+        import tempfile
+        from org.ledger import Ledger
+
+        tmp = Path(tempfile.mkdtemp(prefix="org-kpi-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        ledger = Ledger(tmp / "ledger")
+        ledger.init()
+        d0, H = 1796256000.0, 3600.0
+        runs = [{"dispatched_at": d0 + H, "finished_at": d0 + 3 * H, "state": "done", "cost_usd": 4.0},
+                {"dispatched_at": d0 + 30 * H, "finished_at": None, "state": "executing", "cost_usd": 1.0}]
+        t = d0 + 32 * H
+        self.assertTrue(kpi.platform_due(ledger, t, runs))
+        _, points = kpi.store_rows(ledger, "abc1234")
+        self.assertEqual(sorted((p["kpi"], p["commit"], p["value"]) for p in points),
+                         [("idle_gap", "2026-12-03", 21.0), ("slot_hours", "2026-12-03", 2.0), ("usd_per_done", "2026-12-03", 4.0)])
+        self.assertEqual({p["measured_at"] for p in points}, {t})
+        self.assertEqual({p["program"] for p in points}, {"platform"})
+        # Within the hour, nothing is worked out again; after it, the same values keep their time.
+        self.assertFalse(kpi.platform_due(ledger, t + 60, runs))
+        self.assertTrue(kpi.platform_due(ledger, t + 2 * H, runs))
+        self.assertEqual(kpi.store_rows(ledger, "abc1234")[1], points)
+        # The next day ends: its figures are added, the first day's are as they were.
+        self.assertTrue(kpi.platform_due(ledger, d0 + 49 * H, runs))
+        _, later = kpi.store_rows(ledger, "abc1234")
+        self.assertEqual(len(later), 5)  # no run ended done on the second day: no dollars per run
+        self.assertTrue(all(p in later for p in points))
+        kpis, _ = kpi.store_rows(ledger, "abc1234")
+        self.assertEqual([(k["kpi"], k["computed"], k["definition_commit"]) for k in kpis],
+                         [("slot_hours", "day", "abc1234"), ("idle_gap", "day", "abc1234"), ("usd_per_done", "day", "abc1234")])
+        self.assertTrue(all("written once the day is over" in k["description"] and "Left out" in k["description"] for k in kpis))
+
+    def test_the_schema_makes_both_tables_with_the_columns_the_dashboard_reads(self):
+        sql = store.schema_sql()
+        for col in ("program text", "kpi text", "ord integer", "tier text", "name text", "unit text", "better text",
+                    "description text", "series jsonb", "computed text"):
+            self.assertIn(col, sql.split("create table if not exists public.org_kpis (")[1].split(";")[0])
+        points = sql.split("create table if not exists public.org_kpi_points (")[1].split(";")[0]
+        for col in ("program text", "kpi text", "series text", "at timestamptz", "value double precision", "run text", "note text",
+                    "project text", "commit text", "definition_commit text", "measured_at timestamptz"):
+            self.assertIn(col, points)
+        self.assertIn("primary key (project, kpi, series, commit)", points)
+        policy = (ROOT / "dashboard" / "read-policy.sql").read_text()
+        self.assertIn("'org_kpis','org_kpi_points'", policy)
+
+
+class Doctor(KpiCase):
+    def test_the_doctor_says_each_project_s_last_success(self):
+        self.drive()
+        rows = [r for r in doctor.checks(self.ledger) if r[1].startswith("kpi ")]
+        self.assertEqual(len(rows), 1, rows)
+        self.assertEqual(rows[0][1], "kpi acme (acme/widget)")
+        self.assertIn("last ok", rows[0][2])
+        self.assertIn("0 waiting", rows[0][2])
+
+
+if __name__ == "__main__":
+    unittest.main()

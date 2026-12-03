@@ -945,6 +945,30 @@ copies it to a Postgres database (a free Supabase project) from the pump service
   the lesser of 20 seconds and what the pass has left, after dispatch has had its turn; a failure
   is logged once, kept for `org store` and `org doctor`, and tried again the next minute.
 
+
+### KPIs from code
+
+A KPI is telemetry: a value a command in the project's repository computes from a commit of
+`main`, kept in the store beside the runs (`org/kpi.py`). The owner's rule is that none is typed in.
+
+- **The pump, not CI.** Running the commands in each repository's Actions would put a database
+  secret into every repository's settings and make two writers of the telemetry. The pump already
+  writes every table; it fetches `main` every five minutes into a bare mirror (a `git fetch` it
+  starts and does not wait for) and compares each new commit with its first parent.
+- **The commands are strangers' code.** They come from a public repository, so they never run on
+  this machine: each job is a container copied from the engineers' template, deleted when it ends,
+  with no token and no database address. Only the mirror is read here, with git, never executed.
+- **Newest scripts, old commits.** The working directory is a checkout of the newest `main` and
+  the commit measured is a second checkout, so a script fixed today measures last month's commits
+  the same way, and `definition_commit` says which scripts measured a value.
+- **Engineers first.** A job holds a slot as an engineer does (`dispatch.node_load` counts it) and
+  starts only when no run waits for a slot; a long one is stopped when one does. Its KPIs wait
+  without a try counted. A cheap job (its timeouts together at most `kpi.cheap_s`) is left to end.
+- **Idempotent.** Values are kept by project, commit and KPI; measuring again replaces them, and
+  the store's rows are keyed by project, KPI, series and commit.
+- **Platform's** are the exception: computed from the ledger by the same step, for each UTC day
+  once it is over (a figure of today would change every second and be sent every minute).
+
 ## Confining the manager
 
 The manager must be able to read everything and run anything, and change nothing that matters.

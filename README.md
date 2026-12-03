@@ -1143,7 +1143,8 @@ by `org doctor`, and the rows are sent when it answers again.
   `org_turns`, `org_sessions` (turns, reviews, questions and chats, with their cost),
   `org_programs` (each program's share against its use in a budget window, and its measure),
   `org_samples` (what each run's machine measured, about one row a minute), `org_calls` (each
-  model request of a run: its model and what it read), and `org_heartbeat`. A row is sent when
+  model request of a run: its model and what it read), `org_heartbeat`, and `org_kpis` and
+  `org_kpi_points` (below, "KPIs"). A row is sent when
   its content changed. Samples and calls are read from where the last copy ended, at most 6,000
   lines a pass, so the history of an old ledger arrives over the first hour.
 - **Transcripts.** When the same file also holds `SUPABASE_URL` and the project's secret key
@@ -1173,6 +1174,33 @@ by `org doctor`, and the rows are sent when it answers again.
 transcripts are uploaded and how many wait; so does the `store` row of `org doctor`, with the last
 error of either. `org store --sync` copies and uploads now, within the same bounds, and prints the
 counts and what the database and the bucket answered.
+
+## KPIs
+
+A program's KPIs are figures derived by code from what is on a project's `main`, never typed in
+(`org/kpi.py`). A project's repository declares them in `kpi/kpis.json`: each KPI's program, id,
+name, unit, which way is better, tier, description, series, `command`, `paths` and `timeout_s`.
+While the store is on, the pump fetches each project's repositories every five minutes
+(`kpi.every_s`) and, for each new commit of `main`, measures the KPIs whose `paths` it touches (a
+changed manifest counts for every KPI): it checks the commit out as TREE and runs `command + [TREE]`
+from a checkout of the newest `main`, in a container copied from the engineers' template, with no
+token in it. The JSON lines printed (`{"kpi", "series", "value"[, "note"]}`) become rows of
+`org_kpi_points`, one per project, KPI, series and commit; the newest manifest becomes `org_kpis`.
+
+- **One slot.** A job holds one engineer slot on its node (`kpi.node`, default this machine), and
+  starts only when no run waits for a slot (a run held by its plan, its program's share or a drain
+  does not count). A long KPI (`timeout_s` over `kpi.cheap_s`, 900 s) is stopped as soon as a run
+  waits for a slot, and measured again later; a cheap one is left to finish. A queued
+  engineer waits for one cheap measurement at most.
+- **Long KPIs** are measured at the newest commit due; the commits in between are skipped.
+- **Failures.** A command that fails or times out is logged and tried once more for that commit.
+- **`org kpi backfill <project> [--since <commit>] [--kpi <id>] [--hours H]`** queues the past
+  commits of `main` that touched each KPI's paths, oldest first, and prints the time limit (6 h by
+  default) after which nothing more of it is measured. `org kpi ls` prints each KPI's latest value.
+- **Platform's** three KPIs are computed from the ledger by the same step, for each UTC day once it is
+  over (hourly, so a late end is counted): slot-hours used, the longest
+  gap with no run executing, and dollars per run ended `done`; each row's description says what it
+  leaves out. `org doctor` has a row per project: the last success and the last failure.
 
 ## The dashboard
 

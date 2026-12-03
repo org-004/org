@@ -136,6 +136,10 @@ def _store_row(ledger: Ledger, add) -> None:
         found += "; transcripts: off (no storage key)"
     bad = bool(st["problem"] or st["last_error"] or tr["last_error"])
     add(not bad, "store", found, "`org store --sync` shows what the database and the bucket answer" if bad else "", soft=True)
+    from . import kpi
+
+    for ok, name, said in kpi.doctor_rows(ledger):
+        add(ok, name, said, "the pump's log (`kpi:` lines) says what failed" if not ok else "", soft=True)
 
 
 def _program_rows(ledger: Ledger, add) -> None:

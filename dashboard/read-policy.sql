@@ -2,7 +2,7 @@
 -- Applied once by hand, as the database's owner; it can be applied again. org/store.py makes the
 -- tables with row level security and no policy, so until this is applied nobody reads anything.
 --
--- A signed-in user reads the eight tables when the GitHub account they signed in with is in
+-- A signed-in user reads the ten tables when the GitHub account they signed in with is in
 -- public.org_readers, and nobody can write through the public key. A reader is added with
 --   insert into public.org_readers (github_id, login) values ('<the account's numeric id>', '<its login>');
 -- The id, not the login, is what is checked: a login can be renamed and taken by someone else.
@@ -18,7 +18,7 @@ grant execute on function public.org_can_read() to authenticated;
 do $d$
 declare t text;
 begin
-  foreach t in array array['org_runs','org_tasks','org_turns','org_sessions','org_programs','org_samples','org_calls','org_heartbeat'] loop
+  foreach t in array array['org_runs','org_tasks','org_turns','org_sessions','org_programs','org_samples','org_calls','org_heartbeat','org_kpis','org_kpi_points'] loop
     execute format('revoke all on public.%I from anon, authenticated', t);
     execute format('grant select on public.%I to authenticated', t);
     execute format('drop policy if exists org_read on public.%I', t);
