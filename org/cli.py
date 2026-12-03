@@ -977,6 +977,18 @@ def cmd_loop(args) -> int:
     return 0
 
 
+def cmd_audit(args) -> int:
+    """`org audit --dry-run`: the message the spend audit of the last closed budget window would be
+    given (org/audit.py). Starts nothing: the loop starts the audit itself, once a window."""
+    from . import audit
+
+    ledger = Ledger(args.home)
+    if not args.dry_run:
+        die("the spend audit is started by the loop, once a budget window; `org audit --dry-run` shows its message")
+    sys.stdout.write(audit.dry_run(ledger))
+    return 0
+
+
 def cmd_loop_run(args) -> int:
     """One turn of the manager's loop, as a process of its own. Started by org/loop.py only."""
     from . import loop
@@ -1229,6 +1241,9 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("reason", nargs="*")
     ls.add_parser("resume", help="lift any pause, the loop's own after two failed turns included")
     s.set_defaults(fn=cmd_loop)
+    s = sub.add_parser("audit", help="the spend audit: --dry-run prints the message the audit of the last closed window would get")
+    s.add_argument("--dry-run", action="store_true", help="print the message; start nothing")
+    s.set_defaults(fn=cmd_audit)
     s = sub.add_parser("loop-run", help=argparse.SUPPRESS)
     s.add_argument("turn", type=int)
     s.add_argument("--offset", type=float, default=0.0)
@@ -1275,12 +1290,20 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+# What the spend audit's session may run (org/audit.py, READ_COMMANDS): commands that read.
+AUDIT_READ_FNS = {"cmd_status", "cmd_plan", "cmd_peek", "cmd_logs", "cmd_report", "cmd_review", "cmd_pool", "cmd_graph", "cmd_repos", "cmd_fs", "cmd_audit"}
+
+
 def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if not getattr(args, "fn", None):
         parser.print_help()
         return 0
+    if os.environ.get("ORG_ACTOR") == "audit" and getattr(args.fn, "__name__", "") not in AUDIT_READ_FNS:
+        # The spend audit's session (org/audit.py) changes nothing: its deny rules say so, and so does this.
+        sys.stderr.write("org: refused to the spend audit: it may only read\n")
+        return 2
     try:
         return int(args.fn(args) or 0)
     except BrokenPipeError:

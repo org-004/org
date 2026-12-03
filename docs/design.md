@@ -1187,6 +1187,52 @@ an upgrade of Claude Code: the outcome is the program's, not this code's.
 headless session of the manager appends a line to `<ledger>/manager.jsonl` with its kind, model and
 cost. `org status` and `org loop status` read them.
 
+### The spend audit
+
+The owner's objectives ask for an outside read, once a budget window, of whether each program's
+dollars bought results. A manager cannot give it: it would be auditing itself. So the audit
+(`org/audit.py`) is a session of its own, started by the loop after the reset that closes a window
+and given that window alone.
+
+**What it may touch, and why.** It reads: the desk, the ledger, reports and reviews, the
+repositories' history. It writes nothing and decides nothing, because its worth is that it is
+outside: an audit that could queue, stop or release work, or edit a plan, would be one more
+manager, and the owner decides what to do with what it finds. So its session is fresh (a new
+session id, never `--resume`), runs in the `dontAsk` mode with only the read rules allowed, and
+its deny rules name every `org` command that changes state (approve, dispatch, stop, release,
+exec, upgrade, loop, spec and the rest of `audit.DENY_ORG`, in every form a turn's rules use),
+every push and outward `gh` command, the shell commands that write, and the Edit and Write
+tools. Its environment has `ORG_ACTOR=audit` and no GitHub token: `org` itself refuses that actor
+every command but a read, and git has nothing to push with. The one thing it produces is its
+answer; org writes that to `audit/<date>.md` in the desk, commits that file alone (`git commit
+--only`, so a manager's uncommitted work is left as it was) and pushes the desk. That is the
+whole of "it may push only to the desk": the push is org's, not the session's. As everywhere
+here, rules are a guard against a session that strays, not a wall against a hostile one.
+
+**Once a window.** It runs after the reset rather than before it, because the closing hours and
+the share left unspent at the reset are what the allocations call a miss, and an audit before it
+would miss them. It is due when a window has closed, nothing shows it was started (a marker
+`loop/audit-<date>.json` written with O_EXCL before its process starts, a line of `turns.jsonl`,
+`state.audited`, or the report in the desk), and a run or a turn started in that window. So a
+restart of the pump, a lost `state.json`, or even a lost `turns.jsonl`, starts no second one; a
+failed audit is not tried again. It is a turn of the loop (reason `audit`, no program), numbered
+with the others and one at a time with them: it waits for a running turn, and a program's turn
+waits for it at most one turn's length (it is killed at `loop.turn_timeout_min` like any).
+Its line counts in no program's turns, its failure neither pauses the loop nor wakes a retry.
+
+**What it costs.** At most `loop.audit_max_pct` points of the weekly limit (1, the objectives'
+"at most 1% of the window") at the dollars per point the loop uses; with those unknown it waits.
+Its cost is recorded in `manager.jsonl` as kind `audit`, which `programs.usage` leaves out of every
+program's row, and it has its own line in `scoreboard.md`.
+
+**What it is given.** The facts org's code holds, computed from the ledger alone (the database is
+optional): per program, dollars and slot-hours against the share and what was left unspent at the
+reset; each run's forecast against what it took; each chain of tasks (`after:`) run in the window
+with the measure the plan states; slot use, idle slot-hours and the longest stretch with nothing
+running, with whether budget remained; the managers' turns' cost against the program's spend; and
+how fresh each figure is. Whether a chain's measure moved as forecast is the audit's to read in
+the specs, reports and journals: org does not record a measure's value.
+
 ## GitHub
 
 All repositories live in one organization and all of them are public. `github.owner` names the

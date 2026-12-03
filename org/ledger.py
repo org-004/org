@@ -143,6 +143,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         # turns of this window have cost this much.
         "window_max_usd": 150,
         "tells_per_day": 6,  # lines a turn's `tell` may send to the owner in a local day
+        # The spend audit (org/audit.py): once a window, after its reset, a fresh session reports on
+        # the window just closed; it may cost at most this many points of the weekly limit.
+        "audit": True,
+        "audit_max_pct": 1,
     },
 }
 

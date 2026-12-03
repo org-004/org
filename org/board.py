@@ -272,10 +272,20 @@ def scoreboard_md(ledger: Ledger, t: Optional[float] = None) -> str:
               "- Slot-hours used in this window: %.1f of the window's %.0f." % (total_hours, used["window_slot_hours"])]
     try:
         cost = loop.window_cost(ledger, t)
-        count = sum(1 for line in loop.turns(ledger) if isinstance(line.get("started_at"), (int, float)) and win["start"] <= line["started_at"] <= win["end"])
+        count = sum(1 for line in loop.turns(ledger) if isinstance(line.get("started_at"), (int, float)) and win["start"] <= line["started_at"] <= win["end"]
+                    and not loop._is_audit(line))
         lines.append("- Manager turns started in this window: %d, costing %s." % (count, _usd(cost)))
     except Exception:  # noqa: BLE001  the loop's files cannot be read: the rest still stands
         lines.append("- Manager turns: not readable.")
+    try:
+        from . import audit
+
+        n, spent = loop.audit_cost(ledger, t)
+        cap = audit.cap_usd(ledger)
+        lines.append("- The spend audit, off the top and in no program's row: %d started in this window, costing %s; its cap %s "
+                     "(loop.audit_max_pct points of the limit)." % (n, _usd(spent), _usd(cap) if cap else "not known yet"))
+    except Exception:  # noqa: BLE001
+        lines.append("- The spend audit: not readable.")
     lines.append("- Chats with the manager in this window, on the machine that keeps this ledger: %s (tokens at list prices; a chat held "
                  "on another machine is not counted here)." % _usd(used["unassigned"].get("chats_usd") or 0.0))
     return "\n".join(lines) + "\n"

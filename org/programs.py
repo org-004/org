@@ -191,8 +191,9 @@ def _run_row(ledger: Ledger, run_id: str, rec: dict, win: dict, t: float) -> Opt
     return {"spent_usd": spent, "committed_usd": committed, "slot_hours": hours, "running": 0 if terminal else 1}
 
 
-def usage(ledger: Ledger, t: Optional[float] = None) -> dict:
-    """Shares against what was used, for this window:
+def usage(ledger: Ledger, t: Optional[float] = None, win: Optional[dict] = None) -> dict:
+    """Shares against what was used, for this window (or for `win`, {"start", "end", "source"}, a
+    window that has closed: org/audit.py reads the last one with `t` at its end):
 
     {"window": {...}, "window_usd": $ | None, "window_slot_hours": h, "problems": [...],
      "programs": [{"key", "name", "usd_share", "slot_share", "share_usd": $ | None, "share_slot_hours": h,
@@ -203,9 +204,9 @@ def usage(ledger: Ledger, t: Optional[float] = None) -> dict:
     `spent_usd` is runs and manager turns; `committed_usd` adds what the runs in flight are still
     forecast to spend. `standing` is the larger of dollars committed and slot-hours used, each as
     a fraction of the program's share of it."""
-    t = now() if t is None else t
+    t = (now() if win is None else win["end"]) if t is None else t
     table = load(ledger)
-    win = window(ledger, t)
+    win = window(ledger, t) if win is None else win
     total_usd, total_hours = window_usd(ledger), window_slot_hours(ledger)
 
     def blank(key: str, name: str, usd_share: Optional[float], slot_share: Optional[float]) -> dict:
@@ -243,6 +244,8 @@ def usage(ledger: Ledger, t: Optional[float] = None) -> dict:
         row["running"] += got["running"]
     for entry in _sessions(ledger):
         at, cost = entry.get("at"), entry.get("cost_usd")
+        if entry.get("kind") == "audit":
+            continue  # the spend audit comes off the top of the window, out of every program's row and the unassigned one
         if isinstance(at, (int, float)) and win["start"] <= at <= win["end"] and isinstance(cost, (int, float)):
             row = row_of(str(entry.get("program") or NONE))
             row["turns_usd"] += float(cost)
