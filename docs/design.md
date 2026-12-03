@@ -845,6 +845,38 @@ Two exact numbers and one learned one.
   movement, so each run gives a lower bound and the largest bound seen is the estimate. Until a
   run moves the meter by two points, a run's share is shown as unknown rather than guessed.
 
+### Programs and their shares
+
+Added 2026-12-02. In the 82 runs before it, 59 of the last 60 went to one measure, and nothing in
+the code knew that the owner wanted the window divided. `org/programs.py` reads the division from
+the one table the owner edits (`directives/allocations.md` in the desk) rather than from
+`config.json`: the owner reads and changes directives on GitHub, and a second copy of the shares
+would drift from the first.
+
+- **The window** is the weekly limit's, from `budget.json`'s newest reading. When that reading's
+  window has ended and nothing has been read since, the reset is taken to come every seven days at
+  the same hour, and `org program` says "assumed". The dollars to share stop at the brake.
+- **Charging.** A run is charged whole to the window it was dispatched in (its cost is one figure,
+  not a series), and to the program its record carries, written at dispatch from the spec's
+  header. Its slot-hours are the part of dispatch-to-end that falls inside the window. Manager
+  sessions are charged by the `program` on their line of `manager.jsonl`.
+- **The hold** is on dollars only, and sits in `dispatch.start` beside the plan's `blocked`, so it
+  holds whether the run was started by an approval or by the pump. A run in flight counts at
+  max(spent, forecast): without that, two runs of one program would start on the strength of the
+  same room. There is no override short of the table, because moving share is the owner's.
+- **The order** is weighted fair queuing on the dominant resource: the standing of a program is
+  the larger of dollars committed over its dollars and slot-hours used over its slot-hours, and the
+  lowest standing is offered the slot. `dispatch.pump` works the order out again after every
+  start. An approval still starts its run at once when a slot is free: a slot is only free when no
+  one who was entitled to it could take it.
+- **Cost.** Each call of `usage` opens the record of every run and the mirrored status of those
+  that could touch the window (a finished run synced before the window began is skipped). The pump
+  calls it once per queued run and once per start, every ten seconds, only when something is queued.
+
+Not done here: the manager's turns do not yet carry a program (they are shown under "no
+program"), and `loop.day_max_usd` still bounds them; both change when each program gets its own
+manager.
+
 ## Confining the manager
 
 The manager must be able to read everything and run anything, and change nothing that matters.

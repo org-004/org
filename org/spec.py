@@ -17,6 +17,7 @@ from .util import now, read_json, read_text, sha256_bytes, slugify, write_json, 
 
 TEMPLATE = """---
 title: {title}
+program: {program}
 project: {project}
 repos:
 delivery: merge
@@ -73,7 +74,7 @@ FORECAST_CAPS = {"expect_usd": "max_cost_usd", "expect_hours": "max_hours"}
 # No `pr`: pull requests are not used. An engineer lands its own work (`merge`), or pushes a
 # branch and stops (`branch`) when the person wants to look before anything reaches main.
 ENUMS = {"delivery": {"branch", "merge", "none"}, "effort": {"low", "medium", "high", "xhigh", "max"}}
-KNOWN_KEYS = {"title", "project", "repos", "delivery", "machine", "model", "effort", "after"} | NUMBER_KEYS
+KNOWN_KEYS = {"title", "program", "project", "repos", "delivery", "machine", "model", "effort", "after"} | NUMBER_KEYS
 
 REQUIRED_SECTIONS = ["Intent", "Requirements", "Acceptance criteria"]
 ADVISED_SECTIONS = ["Context", "Out of scope", "Constraints", "Alternatives considered"]
@@ -240,6 +241,19 @@ def check_text(ledger: Ledger, text: str, spec_id: Optional[str] = None) -> Tupl
             backends.resolve(cfg, want).choose(cfg, want, "check")
         except backends.BackendError as e:
             errors.append("header: machine %s: %s" % (want, e))
+    # A ledger whose desk divides the window between programs runs nothing that names none: the
+    # share a run is charged to, and held against, is its program's (org/programs.py).
+    from . import programs
+
+    known = programs.keys(ledger)
+    if known:
+        header = parse(text)[0]
+        named = str(header.get("program") or "")
+        if named not in known:
+            errors.append("header: program %s; it must be one of %s (directives/allocations.md)" % (
+                ("%r is not a program" % named) if named else "is required", ", ".join(known)))
+        if not isinstance(header.get("expect_usd"), float):
+            errors.append("header: expect_usd is required: the forecast is what is held against the program's share")
     after = parse(text)[0].get("after")
     if after:
         from . import graph  # here for the same reason, and only for a spec that names another
@@ -252,10 +266,10 @@ def check_draft(ledger: Ledger, spec_id: str) -> Tuple[List[str], List[str]]:
     return check_text(ledger, read_text(ledger.draft_path(spec_id)) or "", spec_id)
 
 
-def new_draft(ledger: Ledger, title: str, project: str = "") -> str:
+def new_draft(ledger: Ledger, title: str, project: str = "", program: str = "") -> str:
     ledger.init()
     spec_id = "%03d-%s" % (ledger.next_seq(), slugify(title))
-    write_text(ledger.draft_path(spec_id), TEMPLATE.format(title=title.strip(), project=project.strip()))
+    write_text(ledger.draft_path(spec_id), TEMPLATE.format(title=title.strip(), project=project.strip(), program=program.strip()))
     return spec_id
 
 

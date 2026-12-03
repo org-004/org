@@ -29,7 +29,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from . import backends, budget, graph, hostcap, loop, secrets, telemetry
+from . import backends, budget, graph, hostcap, loop, programs, secrets, telemetry
 from .backends import BackendError, for_machine
 from .ledger import Ledger
 from .runner import TERMINAL_STATES
@@ -305,6 +305,8 @@ def dispatch(ledger: Ledger, spec_id: str, machine_override: Optional[str] = Non
         "state": "queued",
         "events_offset": 0,
     }
+    if (meta.get("header") or {}).get("program"):
+        record["program"] = str(meta["header"]["program"])  # whose share it is charged to (org/programs.py)
     # Nothing for a spec that names no other: `after`, and what a run dispatched again replaces.
     record.update(graph.record_fields(ledger, meta, plan))
     ledger.run_dir(run_id).mkdir(parents=True, exist_ok=True)
@@ -328,7 +330,8 @@ def start(ledger: Ledger, run_id: str, log=print) -> dict:
             log("queued: %s" % record["queue_reason"])
             return record
         # A run of a plan waits for the specs it comes after, and a held one for the person.
-        waits = graph.blocked(ledger, record)
+        # Then its program's share of the window: a run that would take it past that waits too.
+        waits = graph.blocked(ledger, record) or programs.blocked(ledger, record)
         if waits:
             record["queue_reason"] = waits
             ledger.save_run(run_id, record)
@@ -517,12 +520,16 @@ def pump(ledger: Ledger, log=lambda message: None) -> List[str]:
         loop.tick(ledger, log)
     except Exception as e:  # noqa: BLE001
         log("loop: %s: %s" % (type(e).__name__, e))
-    queued = [r for r in ledger.run_ids() if ledger.run(r).get("state") == "queued"]
-    queued.sort(key=lambda r: ledger.run(r).get("created_at") or 0)
-    for run_id in queued:
+    # A free slot is offered first to the program that has used the least of its share, and the
+    # order is worked out again after every start, which changes what the programs have used.
+    # With no programs it is the order of creation.
+    queued = programs.order(ledger, [r for r in ledger.run_ids() if ledger.run(r).get("state") == "queued"])
+    while queued:
+        run_id = queued.pop(0)
         try:
             if start(ledger, run_id, log).get("state") != "queued":
                 started.append(run_id)
+                queued = programs.order(ledger, queued) if queued else queued
         except DispatchError as e:
             log("could not start %s: %s" % (run_id, e))
     # Last, and each guarded: neither what the containers measured nor the deleting of finished

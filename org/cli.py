@@ -18,6 +18,7 @@
     org exec <run> -- <command>    run a command on a run's machine
     org view <run> <port>          a link to a web server the engineer is running (dash.view)
     org pool                       how many engineers may run at once, and what is queued
+    org program                    each program's share of the budget window against what it used
     org project add <name> --repo  name a project's repositories   org project ls
     org clone <owner/name>         a copy of a repository in the manager's scratch space
     org config get|set <key>       read or change config.json
@@ -92,7 +93,7 @@ def cmd_spec(args) -> int:
     ledger = Ledger(args.home)
     ledger.init()
     if args.action == "new":
-        spec_id = spec.new_draft(ledger, args.title, args.project or "")
+        spec_id = spec.new_draft(ledger, args.title, args.project or "", args.program or "")
         print(spec_id)
         print(ledger.draft_path(spec_id))
         return 0
@@ -620,6 +621,24 @@ def cmd_exec(args) -> int:
     return _on_machine(args, 'export PATH="$HOME/.local/bin:$PATH"; ' + enter + command, timeout=args.timeout)
 
 
+def cmd_program(args) -> int:
+    """Each program's share of this budget window against what it has used."""
+    from . import programs
+
+    ledger = Ledger(args.home)
+    used = programs.usage(ledger)
+    if args.json:
+        print(json.dumps(used, indent=2, sort_keys=True))
+        return 0
+    if not used["programs"]:
+        print("No programs: %s has no table of shares%s." % (programs.path(ledger), "" if programs.load(ledger)["exists"] else " (the file is not there)"))
+        for problem in used["problems"]:
+            print("  ! allocations: %s" % problem)
+        return 0
+    print("\n".join(programs.lines(used)))
+    return 0
+
+
 def cmd_pool(args) -> int:
     from . import dispatch
 
@@ -813,8 +832,9 @@ def cmd_pump(args) -> int:
         from . import pumpd
 
         # The service: one line when it starts, then only what changes (systemd keeps the output).
-        print("org pump: serving every %g s for %s" % (args.interval, args.home), flush=True)
-        pumpd.serve(Ledger(args.home), interval=args.interval, log=lambda m: print(m, flush=True))
+        ledger = Ledger(args.home)
+        print("org pump: serving every %g s for %s" % (args.interval, ledger.root), flush=True)
+        pumpd.serve(ledger, interval=args.interval, log=lambda m: print(m, flush=True))
         return 0
     started = dispatch.pump(Ledger(args.home), log=lambda m: print("  " + m))
     print("started: %s" % (", ".join(started) or "nothing"))
@@ -970,6 +990,7 @@ def build_parser() -> argparse.ArgumentParser:
     a = ss.add_parser("new")
     a.add_argument("title")
     a.add_argument("--project")
+    a.add_argument("--program", help="the program whose share the run is charged to (org program)")
     ss.add_parser("ls")
     for name in ("check", "revise"):
         ss.add_parser(name).add_argument("spec")
@@ -1082,6 +1103,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(fn=cmd_view)
 
     sub.add_parser("pool", help="how many engineers may run at once, where, and what is queued").set_defaults(fn=cmd_pool)
+
+    s = sub.add_parser("program", help="each program's share of this budget window against what it has used")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_program)
 
     s = sub.add_parser("config", help="read or change config.json")
     ss = s.add_subparsers(dest="action", required=True)

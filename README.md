@@ -660,6 +660,7 @@ One Markdown file with a flat header:
 ```
 ---
 title: CSV export for the table view
+program: platform       # whose share of the budget window the run is charged to (see "Programs")
 project: acme
 repos: acme/web, acme/api
 delivery: merge         # merge | branch | none
@@ -684,6 +685,42 @@ and approving again, which records a new version and starts a new run. `expect_u
 `expect_hours` are each a positive number no larger than the cap of the same kind when there is
 one; `org review <run>` shows them beside the engineer's plan and what the run took, and
 `org status --json` carries both. The manager's own specs must have both.
+
+### Programs
+
+The owner divides a budget window between programs in one table of the desk,
+`directives/allocations.md`:
+
+```
+| Program | Share of inference dollars | Share of slot-hours |
+|---|---|---|
+| 1 rover-cell | 45% | 45% |
+| 4 platform | 15% | 15% |
+```
+
+A program's key is its name without the number (`rover-cell`). The window is the weekly limit's:
+from one reset to the next. Once the table exists:
+
+- A spec must name one of the programs (`program:`) and carry `expect_usd`; `org spec check` and
+  `org approve` refuse it otherwise. `org spec new "<title>" --program <key>` writes it in.
+- A program's dollars are its share of the limit up to the brake (`graph.pause_above_weekly_pct`),
+  at the calibrated dollars per percent. They pay for its runs and for the manager sessions
+  recorded with its name. A run in flight counts at its forecast, or at what it has spent when
+  that is more.
+- A queued run whose forecast (`expect_usd`, else its cost cap) would take its program past its
+  dollars stays queued, and its line in `org status` says so (`held: program ...`). It starts when
+  the window turns or the owner changes the table. Nothing is held while the dollars per percent
+  are not known.
+- When more runs are queued than slots are free, the slot goes to the program that has used the
+  least of its share, counted on the larger of its two fractions (dollars committed, slot-hours
+  used); at the same standing the larger share goes first, and inside a program the oldest run.
+  Slot-hours are never held: a slot a program leaves free goes to the others.
+- `org program` prints each program's shares against what it used this window (`--json` for all
+  of it); `org status` has one line, and `org doctor` a row that says what is wrong with the
+  table. Runs of specs that name no program (approved before the table) run after the others and
+  are shown as "no program".
+
+A ledger whose desk has no such table has no programs: the queue is first come, first served.
 
 ### Plans
 
@@ -802,6 +839,7 @@ org release <run or spec>       start a held run of a plan anyway
 org notify test                 send one test message to notify.url
 org loop status|pause [reason]|resume                    the manager's loop
 org machine ls | rm <run>       org pool                   org pump
+org program [--json]            each program's share of the budget window against what it used
 org drain [--wait] [--reason R] [--status]                 org undrain
 org upgrade <ref> | --rollback  install a commit from the default branch, or go back one
 org config get|set <key> [value]                           org sync [run]

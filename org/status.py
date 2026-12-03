@@ -9,7 +9,7 @@ import re
 import shutil
 from typing import List, Optional
 
-from . import budget, dispatch, graph, hostcap, loop, notify, spec
+from . import budget, dispatch, graph, hostcap, loop, notify, programs, spec
 from .ledger import Ledger
 from .runner import TERMINAL_STATES
 from .sync import sync_all
@@ -293,6 +293,19 @@ def loop_view(ledger: Ledger) -> dict:
         return {"error": str(e) or type(e).__name__, "line": "loop: unknown (%s)" % (str(e) or type(e).__name__)}
 
 
+def programs_view(ledger: Ledger) -> Optional[dict]:
+    """Shares against what was used (org/programs.py); None in a ledger with no programs, and a
+    line that says so when it cannot be worked out, rather than fail the page."""
+    try:
+        used = programs.usage(ledger)
+    except Exception as e:  # the page must still draw
+        return {"error": str(e) or type(e).__name__, "line": "Programs: unknown (%s)" % (str(e) or type(e).__name__), "programs": []}
+    if not used["programs"] and not used["problems"]:
+        return None
+    used["line"] = programs.line(used) or "Programs: none (%s)" % "; ".join(used["problems"])
+    return used
+
+
 def collect(ledger: Ledger, do_sync: bool = False) -> dict:
     if do_sync:
         # Someone is waiting on this. A machine that does not answer within a few seconds is
@@ -336,6 +349,7 @@ def collect(ledger: Ledger, do_sync: bool = False) -> dict:
         "now": now(),
         "home": str(ledger.root),
         "pool": dispatch.pool(ledger),
+        "programs": programs_view(ledger),
         "loop": loop_view(ledger),
         "budget": {
             "weekly": week,
@@ -418,6 +432,10 @@ def render(state: dict, width: Optional[int] = None) -> str:
         lines.append("Pool: " + " · ".join("%s %d/%d" % ((p["kind"] + ":" if several else "") + p["node"], p["used"], p["slots"])
                                            for p in state["pool"])
                      + ((" · %d queued" % queued) if queued else ""))
+    if state.get("programs"):
+        lines.append(state["programs"].get("line") or "Programs: unknown")
+        for problem in state["programs"].get("problems") or []:
+            lines.append("  ! allocations: %s" % clip(problem, width - 18))
     if state.get("loop"):
         lines.append(state["loop"].get("line") or "loop: unknown")
     lines.append("")

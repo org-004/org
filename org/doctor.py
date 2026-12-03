@@ -105,8 +105,24 @@ def checks(ledger: Ledger) -> List[Tuple[str, str, str, str]]:
     found += "; 1%% ≈ %s (%s)" % (fmt_usd(rate["value"]), rate["source"]) if rate["value"] else "; dollars per 1% not known yet"
     rows.append(("ok", "weekly limit", found, ""))
     add(*notify.doctor_row(cfg), soft=True)
+    _program_rows(ledger, add)
     _loop_rows(ledger, cfg, add)
     return rows
+
+
+def _program_rows(ledger: Ledger, add) -> None:
+    """The `programs` row: none, or how many share the window, and what is wrong with the table."""
+    from . import programs
+
+    table = programs.load(ledger)
+    if not table["exists"]:
+        add(True, "programs", "none: the queue is first come, first served (no %s)" % table["path"])
+        return
+    found = ", ".join("%s %.0f%%" % (p["key"], p["usd_share"] * 100) for p in table["programs"]) or "none"
+    if programs.window_usd(ledger) is None and table["programs"]:
+        found += "; dollars per 1% not known yet, so no run is held against a share"
+    add(not table["problems"], "programs", found if not table["problems"] else found + "; " + "; ".join(table["problems"]),
+        "mend the table in %s" % table["path"] if table["problems"] else "", soft=True)
 
 
 PUMP_STALE_S = 600.0  # the pump service pumps every few seconds; ten minutes of silence means it is not running

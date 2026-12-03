@@ -97,7 +97,7 @@ class SpecChecks(unittest.TestCase):
         self.assertEqual(spec.acceptance_ids(body), ["AC1", "AC2"])
 
     def test_untouched_template_is_not_approvable(self):
-        errors, _ = spec.check(spec.TEMPLATE.format(title="X", project=""))
+        errors, _ = spec.check(spec.TEMPLATE.format(title="X", project="", program=""))
         self.assertTrue(any("template text" in e for e in errors))
 
     def test_what_blocks_approval(self):
