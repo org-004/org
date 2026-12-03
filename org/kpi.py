@@ -1,0 +1,993 @@
+"""KPIs: figures derived by code from what is on a project's `main`, kept with the telemetry.
+
+The owner's rule: a KPI is never typed in. It is a metric that a command in the project's own
+repository computes from a commit of its `main`, repeatably, and it is telemetry, so it goes to
+the durable store (org/store.py: `org_kpis`, `org_kpi_points`) beside the runs. Platform's own
+KPIs are the exception that proves it: they are computed here, from the ledger (`platform_points`).
+
+The interface in a project's repository:
+
+  kpi/kpis.json   {"kpis": [{program, id, name, unit, better, tier, description,
+                             series: [{id, name[, dashed]}], command: [argv], paths: [...], timeout_s}]}
+  measuring C     C is checked out into a directory TREE; `command + [TREE]` runs with its working
+                  directory at a checkout of the newest `main` (its definition commit), so the newest
+                  scripts measure old commits too. It prints JSON lines {"kpi", "series", "value"[,
+                  "note"]}; nothing for a KPI means no value at C; exit 0 unless it failed.
+
+What this module does with it, as a step of the pump (`step`, guarded at the end of
+`dispatch.pump`; nothing here runs while the store is off):
+
+  watching   every `kpi.every_s` (300 s) each repository of each project (projects.json) is fetched
+             into a bare mirror of this machine (`<ledger>/kpi/repos/`), by a `git fetch` the pump
+             starts and does not wait for. Each commit new on `main` since the last look (first
+             parent, oldest first) is compared with its first parent: a KPI is due at it when it
+             touches one of the KPI's `paths` (the path itself, anything under it, or an fnmatch
+             pattern), and every KPI is when it touches the manifest. The manifest is always the
+             newest `main`'s. A repository seen for the first time is due at its newest commit only:
+             its history is `org kpi backfill`'s.
+  skipping   a KPI is long when its `timeout_s` is over `kpi.cheap_s` (900 s). Of the commits a long
+             KPI is due at and not yet measured, only the newest is kept: the older ones are dropped
+             when a newer one arrives, and said so in the log. Cheap KPIs are measured at every one.
+  measuring  one job at a time: one commit of one repository and the KPIs due there, in a container
+             made from the engineers' template (`machines.incus.base`) on `kpi.node` (default this
+             machine's node), with an engineer's memory limit, no token and no database address. It
+             clones the repository from its public address, checks C out as TREE and the newest
+             `main` as the definition, runs each command under `timeout`, and writes what it
+             printed to files the pump reads back. The container is deleted when the job ends.
+  sharing    a job holds one engineer slot of its node (`dispatch.node_load` counts it), so no
+             engineer is placed beside it beyond the node's slots and its node is not stopped under
+             it. A job starts only when no run is queued and a slot is free. A long job is stopped
+             as soon as a run is queued, and its KPIs wait for the next free moment without a try
+             counted; a cheap job (its timeouts together at most `kpi.cheap_s`) is left to finish. So
+             a queued engineer waits for one cheap measurement at most.
+  trying     a command that exits other than 0, times out, or whose job cannot be set up is logged;
+             the commit is tried once more, and after a second failure it is left (`failed`).
+  lines      each printed line is checked: a JSON object, `kpi` the one measured, `series` one of
+             its series (or "" when it has none), `value` a finite number, `note` text if there.
+             A line that is not is refused, logged, and kept out; the good lines stand.
+  keeping    the values of one commit and KPI replace whatever was kept for them before
+             (`<ledger>/kpi/points.json`, keyed by project, commit and KPI), so measuring a commit
+             twice leaves one set of rows. `store.rows` turns them into the tables' rows.
+
+`org kpi backfill <project>` adds past commits of `main` that touched each KPI's paths, oldest
+first, with a time limit (`--hours`, default 6) after which nothing more is measured and what is
+left is dropped; the pump measures them, after new commits, under the same rules. `org kpi ls`
+says each KPI's latest value.
+
+  state.json  {"repos": {"<project> <owner/name>": {project, repo, head, definition, kpis, problems,
+                         checked_at, pending: [{commit, kpi, at, tries, seq, until?}], failed: {...},
+                         last_ok_at, last_error, last_fail}},
+               "job": null | {id, key, commit, kpis, definition, machine, started_at, deadline, long}, "jobs": n, "seq": n}
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import math
+import re
+import shlex
+import subprocess
+import time
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from fnmatch import fnmatch
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
+
+from .ledger import Ledger
+from .util import now, read_json, write_json
+
+MANIFEST = "kpi/kpis.json"
+DEFAULTS = {"enabled": True, "every_s": 300, "cheap_s": 900, "node": None, "branch": "main",
+            "clone_url": "https://github.com/{repo}.git", "backfill_hours": 6.0}
+TRIES = 2  # a failed or timed-out measurement is tried once more, and no more
+SETUP_S = 900  # what a job may take beyond its commands: the clone and the two checkouts
+POLL_S = 20  # a running job is asked whether it has ended at most this often
+GIT_S = 60  # a git command on the mirror (not the fetch, which runs on its own)
+FETCH_S = 1800  # a fetch still running after this is stopped and started again
+OUT_BYTES = 1_000_000  # what is read back of a command's output
+ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+SHA_RE = re.compile(r"[0-9a-f]{40}")
+JOB_DIR = "$HOME/kpi-job"
+
+_fetching: Dict[str, Tuple[subprocess.Popen, float]] = {}  # repo key -> the fetch running, and since when
+_said: Dict[str, str] = {}  # what was last logged of each thing, so a failure is said once
+
+
+class KpiError(Exception):
+    pass
+
+
+def settings(cfg: dict) -> dict:
+    return dict(DEFAULTS, **((cfg or {}).get("kpi") or {}))
+
+
+def root(ledger: Ledger) -> Path:
+    return ledger.root / "kpi"
+
+
+def state_path(ledger: Ledger) -> Path:
+    return root(ledger) / "state.json"
+
+
+def points_path(ledger: Ledger) -> Path:
+    return root(ledger) / "points.json"
+
+
+def load_state(ledger: Ledger) -> dict:
+    st = read_json(state_path(ledger), {}) or {}
+    st.setdefault("repos", {})
+    st.setdefault("job", None)
+    st.setdefault("jobs", 0)
+    return st
+
+
+def load_points(ledger: Ledger) -> Dict[str, dict]:
+    got = read_json(points_path(ledger), {}) or {}
+    return got if isinstance(got, dict) else {}
+
+
+@contextmanager
+def locked(ledger: Ledger, wait: bool = True):
+    """This ledger's KPI lock: the pump's step and `org kpi backfill` write the state under it.
+    Yields False when `wait` is off and another process holds it."""
+    root(ledger).mkdir(parents=True, exist_ok=True)
+    with open(root(ledger) / "lock", "w") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except OSError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def _say(log, key: str, words: Optional[str]) -> None:
+    """Log `words` under `key` once, until they change; None clears it."""
+    if words is None:
+        _said.pop(key, None)
+        return
+    if _said.get(key) != words:
+        _said[key] = words
+        log("kpi: " + words)
+
+
+# ---------------------------------------------------------------- the manifest
+
+
+def parse_manifest(text: str) -> Tuple[List[dict], List[str]]:
+    """The KPIs of a kpi/kpis.json, each checked, and why each one that is not well formed was
+    left out (with the whole file when it is not JSON)."""
+    try:
+        data = json.loads(text)
+    except ValueError as e:
+        return [], ["%s is not JSON: %s" % (MANIFEST, e)]
+    items = data.get("kpis") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return [], ["%s has no list `kpis`" % MANIFEST]
+    out, problems, seen = [], [], set()
+    for i, k in enumerate(items):
+        why = _kpi_problem(k)
+        if why is None and (k["program"], k["id"]) in seen:
+            why = "a second KPI %s of program %s" % (k["id"], k["program"])
+        if why:
+            problems.append("kpis[%d]: %s" % (i, why))
+            continue
+        seen.add((k["program"], k["id"]))
+        series = [{"id": str(s["id"]), "name": str(s.get("name") or s["id"]), **({"dashed": True} if s.get("dashed") else {})}
+                  for s in k.get("series") or []]
+        out.append({"program": k["program"], "id": k["id"], "name": str(k.get("name") or k["id"]), "unit": str(k.get("unit") or ""),
+                    "better": k.get("better") if k.get("better") in ("higher", "lower") else None, "tier": str(k.get("tier") or ""),
+                    "description": str(k.get("description") or ""), "series": series, "command": [str(a) for a in k["command"]],
+                    "paths": [str(p) for p in k["paths"]], "timeout_s": float(k["timeout_s"]), "ord": i})
+    return out, problems
+
+
+def _kpi_problem(k) -> Optional[str]:
+    if not isinstance(k, dict):
+        return "not an object"
+    for key in ("program", "id"):
+        if not isinstance(k.get(key), str) or not ID_RE.fullmatch(k[key]):
+            return "%s must be a plain name" % key
+    cmd = k.get("command")
+    if not isinstance(cmd, list) or not cmd or not all(isinstance(a, str) and a for a in cmd):
+        return "%s: command must be a list of words" % k["id"]
+    paths = k.get("paths")
+    if not isinstance(paths, list) or not all(isinstance(p, str) and p.strip("/") for p in paths):
+        return "%s: paths must be a list of paths" % k["id"]
+    t = k.get("timeout_s")
+    if isinstance(t, bool) or not isinstance(t, (int, float)) or not (0 < t < 7 * 86400):
+        return "%s: timeout_s must be a number of seconds" % k["id"]
+    series = k.get("series", [])
+    if not isinstance(series, list) or not all(isinstance(s, dict) and isinstance(s.get("id"), str) for s in series):
+        return "%s: series must be a list of {id, name}" % k["id"]
+    if len({s["id"] for s in series}) != len(series):
+        return "%s: two series share an id" % k["id"]
+    return None
+
+
+def touches(kpi: dict, changed: List[str]) -> bool:
+    """Whether a commit that changed these files can change this KPI's value: it changed the
+    manifest, or one of the KPI's paths, something under one, or something one matches."""
+    for f in changed:
+        if f == MANIFEST:
+            return True
+        for p in kpi["paths"]:
+            p = p.strip("/")
+            if f == p or f.startswith(p + "/") or fnmatch(f, p):
+                return True
+    return False
+
+
+def is_long(kpi: dict, cheap_s: float) -> bool:
+    return float(kpi["timeout_s"]) > float(cheap_s)
+
+
+# ---------------------------------------------------------------- what a command prints
+
+
+def parse_lines(text: str, kpi: dict) -> Tuple[List[dict], List[str]]:
+    """The values a command printed for `kpi`, one per series (the last line of a series stands),
+    and each line refused with the reason."""
+    ids = {s["id"] for s in kpi.get("series") or []} or {""}
+    got: Dict[str, dict] = {}
+    refused: List[str] = []
+    for n, line in enumerate(text.splitlines(), 1):
+        line = line.strip()
+        if not line:
+            continue
+        why = None
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            obj, why = None, "not JSON"
+        if why is None and not isinstance(obj, dict):
+            why = "not an object"
+        elif why is None:
+            value, series, note = obj.get("value"), obj.get("series", ""), obj.get("note")
+            if obj.get("kpi") != kpi["id"]:
+                why = "kpi is %r, not %r" % (obj.get("kpi"), kpi["id"])
+            elif not isinstance(series, str) or series not in ids:
+                why = "series %r is not one of %s" % (series, sorted(ids))
+            elif isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                why = "value %r is not a finite number" % (value,)
+            elif note is not None and not isinstance(note, str):
+                why = "note is not text"
+            else:
+                got[series] = {"series": series, "value": float(value), "note": note[:500] if note else None}
+        if why:
+            refused.append("line %d: %s: %s" % (n, why, line[:120]))
+    return list(got.values()), refused
+
+
+# ---------------------------------------------------------------- the mirror of a repository
+
+
+def repo_key(project: str, repo: str) -> str:
+    return "%s %s" % (project, repo)
+
+
+def mirror_path(ledger: Ledger, repo: str) -> Path:
+    return root(ledger) / "repos" / (repo.replace("/", "__") + ".git")
+
+
+def clone_url(cfg: dict, repo: str) -> str:
+    return str(settings(cfg)["clone_url"]).format(repo=repo)
+
+
+def _git(mirror: Path, args: List[str], timeout: float = GIT_S, check: bool = True) -> str:
+    try:
+        p = subprocess.run(["git", "-C", str(mirror)] + args, capture_output=True, timeout=timeout,
+                           env=_git_env(), stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise KpiError("git %s: %s" % (args[0], type(e).__name__))
+    if check and p.returncode != 0:
+        raise KpiError("git %s: %s" % (args[0], p.stderr.decode("utf-8", "replace").strip()[-300:]))
+    return p.stdout.decode("utf-8", "replace") if p.returncode == 0 else ""
+
+
+def _git_env() -> dict:
+    import os
+
+    return dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="true")
+
+
+def _fetch_argv(ledger: Ledger, repo: str, branch: str) -> List[str]:
+    path = mirror_path(ledger, repo)
+    url = clone_url(ledger.config(), repo)
+    if not (path / "HEAD").exists():
+        return ["git", "clone", "--bare", "--quiet", url, str(path)]
+    return ["git", "-C", str(path), "fetch", "--quiet", "--force", url, "+refs/heads/%s:refs/heads/%s" % (branch, branch)]
+
+
+def fetch(ledger: Ledger, repo: str, branch: str, wait: bool = False) -> Optional[str]:
+    """Bring the mirror of `repo` up to its remote. Without `wait`, starts a fetch and returns
+    "running" until it has ended; then "ok", or what went wrong."""
+    key = repo
+    held = _fetching.get(key)
+    if held is None:
+        mirror_path(ledger, repo).parent.mkdir(parents=True, exist_ok=True)
+        try:
+            proc = subprocess.Popen(_fetch_argv(ledger, repo, branch), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                    stdin=subprocess.DEVNULL, env=_git_env())
+        except OSError as e:
+            return "git could not start: %s" % e
+        held = _fetching[key] = (proc, time.monotonic())
+    proc, since = held
+    try:
+        proc.wait(timeout=FETCH_S if wait else 0)
+    except subprocess.TimeoutExpired:
+        if time.monotonic() - since < FETCH_S:
+            return "running"
+        proc.kill()
+        proc.wait()
+    _fetching.pop(key, None)
+    err = proc.stderr.read().decode("utf-8", "replace").strip() if proc.stderr else ""
+    if proc.stderr:
+        proc.stderr.close()
+    return "ok" if proc.returncode == 0 else "git fetch of %s failed: %s" % (repo, err[-300:] or "exit %s" % proc.returncode)
+
+
+def head_of(mirror: Path, branch: str) -> str:
+    sha = _git(mirror, ["rev-parse", "--verify", "refs/heads/%s^{commit}" % branch]).strip()
+    if not SHA_RE.fullmatch(sha):
+        raise KpiError("no branch %s" % branch)
+    return sha
+
+
+def first_parent_line(mirror: Path, head: str, since: Optional[str] = None) -> List[str]:
+    """Commits of `head`'s first-parent line after `since` (excluded), oldest first."""
+    rng = [head] if not since else ["%s..%s" % (since, head)]
+    return [c for c in _git(mirror, ["rev-list", "--reverse", "--first-parent"] + rng).split() if SHA_RE.fullmatch(c)]
+
+
+def is_ancestor(mirror: Path, a: str, b: str) -> bool:
+    try:
+        subprocess.run(["git", "-C", str(mirror), "merge-base", "--is-ancestor", a, b], check=True, capture_output=True, timeout=GIT_S)
+        return True
+    except (subprocess.CalledProcessError, OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def changed_files(mirror: Path, commit: str) -> List[str]:
+    """What a commit changed against its first parent (everything, for a root commit)."""
+    parents = _git(mirror, ["rev-list", "--parents", "-n", "1", commit]).split()[1:]
+    if parents:
+        out = _git(mirror, ["diff", "--name-only", "--no-renames", parents[0], commit])
+    else:
+        out = _git(mirror, ["diff-tree", "-r", "--root", "--no-commit-id", "--name-only", commit])
+    return [line for line in out.splitlines() if line]
+
+
+def commit_time(mirror: Path, commit: str) -> Optional[float]:
+    try:
+        return float(_git(mirror, ["show", "-s", "--format=%ct", commit]).strip())
+    except (KpiError, ValueError):
+        return None
+
+
+def manifest_at(mirror: Path, commit: str) -> Optional[str]:
+    """The manifest's text at a commit, or None when it has none."""
+    text = _git(mirror, ["show", "%s:%s" % (commit, MANIFEST)], check=False)
+    return text or None
+
+
+# ---------------------------------------------------------------- watching main
+
+
+def _repo_rec(st: dict, project: str, repo: str) -> dict:
+    rec = st["repos"].setdefault(repo_key(project, repo), {})
+    rec.update(project=project, repo=repo)
+    for k, v in (("pending", []), ("failed", {}), ("kpis", []), ("problems", [])):
+        rec.setdefault(k, v)
+    return rec
+
+
+def _kpi(rec: dict, kpi_id: str) -> Optional[dict]:
+    return next((k for k in rec.get("kpis") or [] if k["id"] == kpi_id), None)
+
+
+def _measured(points: Dict[str, dict], project: str, commit: str, kpi_id: str) -> bool:
+    return point_key(project, commit, kpi_id) in points
+
+
+def scan(ledger: Ledger, st: dict, project: str, repo: str, log, t: float) -> List[Tuple[str, List[str]]]:
+    """Read the mirror of one repository: take the newest manifest, and add what each new commit
+    of `main` makes due. Returns [(commit, [kpi ids])] added."""
+    cfg = settings(ledger.config())
+    mirror = mirror_path(ledger, repo)
+    head = head_of(mirror, cfg["branch"])
+    rec = _repo_rec(st, project, repo)
+    rec["checked_at"] = t
+    if rec.get("head") == head:
+        return []
+    text = manifest_at(mirror, head)
+    kpis, problems = parse_manifest(text) if text is not None else ([], [])
+    for why in problems:
+        _say(log, "manifest %s %s" % (repo, why), "%s: %s at %s left out: %s" % (project, MANIFEST, head[:7], why))
+    rec.update(definition=head, kpis=kpis, problems=problems)
+    before = rec.get("head")
+    commits = first_parent_line(mirror, head, before) if before and is_ancestor(mirror, before, head) else [head]
+    rec["head"] = head
+    added = []
+    for c in commits:
+        changed = changed_files(mirror, c) if before else [MANIFEST]  # first sight: every KPI at the newest commit
+        due = [k["id"] for k in kpis if touches(k, changed)]
+        if not due:
+            continue
+        at = commit_time(mirror, c)
+        for kid in due:
+            if not any(p["commit"] == c and p["kpi"] == kid and not p.get("until") for p in rec["pending"]):
+                rec["pending"].append({"commit": c, "kpi": kid, "at": at, "tries": 0, "added_at": t, "seq": _seq(st)})
+        added.append((c, due))
+    _supersede(rec, float(cfg["cheap_s"]), log)
+    return added
+
+
+def _seq(st: dict) -> int:
+    """The next number in the order work was added: a repository's commits are added oldest first."""
+    st["seq"] = int(st.get("seq") or 0) + 1
+    return st["seq"]
+
+
+def _supersede(rec: dict, cheap_s: float, log) -> None:
+    """Of the new commits a long KPI is due at, keep the newest."""
+    keep: List[dict] = []
+    newest: Dict[str, dict] = {}
+    for p in rec["pending"]:
+        k = _kpi(rec, p["kpi"])
+        if k is None:
+            log("kpi: %s: %s is no longer in the manifest; %s is not measured for it" % (rec["project"], p["kpi"], p["commit"][:7]))
+            continue
+        if p.get("until") or not is_long(k, cheap_s):
+            keep.append(p)
+            continue
+        old = newest.get(p["kpi"])
+        if old is not None:
+            log("kpi: %s: %s skipped at %s: a long KPI is measured at the newest commit due, %s" % (
+                rec["project"], p["kpi"], old["commit"][:7], p["commit"][:7]))
+            keep.remove(old)
+        newest[p["kpi"]] = p
+        keep.append(p)
+    rec["pending"] = keep
+
+
+def projects_repos(ledger: Ledger) -> List[Tuple[str, str]]:
+    out = []
+    for name, p in sorted((ledger.projects() or {}).items()):
+        for repo in (p or {}).get("repos") or []:
+            if isinstance(repo, str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+                out.append((name, repo))
+    return out
+
+
+def watch(ledger: Ledger, st: dict, log, t: float, wait: bool = False) -> None:
+    """Fetch each repository whose last look is older than `every_s`, and scan it once fetched."""
+    cfg = settings(ledger.config())
+    for project, repo in projects_repos(ledger):
+        rec = _repo_rec(st, project, repo)
+        # A look dated after now (the clock was set back) does not hold the next one back.
+        if repo not in _fetching and 0 <= t - float(rec.get("checked_at") or 0) < float(cfg["every_s"]):
+            continue
+        said = fetch(ledger, repo, cfg["branch"], wait=wait)
+        if said == "running":
+            continue
+        try:
+            if said != "ok":
+                raise KpiError(said)
+            for c, due in scan(ledger, st, project, repo, log, t):
+                log("kpi: %s: %s due at %s" % (project, ", ".join(due), c[:7]))
+            rec["last_ok_at"] = t
+            _say(log, "watch " + repo, None)
+        except KpiError as e:
+            rec["checked_at"] = t
+            rec["last_error"] = {"at": t, "what": str(e)[:300]}
+            _say(log, "watch " + repo, "%s: %s" % (project, e))
+
+
+# ---------------------------------------------------------------- choosing and running a job
+
+
+def queued(ledger: Ledger) -> List[str]:
+    return [r for r in ledger.run_ids() if ledger.run(r).get("state") == "queued"]
+
+
+def node_of(cfg: dict) -> Tuple[str, Optional[str], Optional[int]]:
+    """The node jobs run on: (name, remote, slots); slots None when the backend keeps no pool."""
+    from .backends.incus import node_entries
+
+    nodes = node_entries(cfg)
+    want = settings(cfg)["node"]
+    if want:
+        if want not in nodes:
+            raise KpiError("kpi.node %r is not a node of machines.incus.nodes" % want)
+        name = want
+    else:
+        local = [n for n, e in sorted(nodes.items()) if not e.get("remote")]
+        name = local[0] if local else (sorted(nodes)[0] if nodes else "vm")
+    entry = nodes.get(name) or {}
+    return name, entry.get("remote"), entry.get("slots")
+
+
+def held(ledger: Ledger) -> Dict[Tuple[str, str], int]:
+    """The slot a running job holds, as `dispatch.node_load` counts engineers': {(kind, node): 1}."""
+    job = (read_json(state_path(ledger), {}) or {}).get("job")
+    node = ((job or {}).get("machine") or {}).get("node") if isinstance(job, dict) else None
+    return {("incus", node): 1} if node else {}
+
+
+def _free_slot(ledger: Ledger, cfg: dict) -> Optional[str]:
+    """The node a job may start on now, or None."""
+    from . import dispatch
+
+    node, _, slots = node_of(cfg)
+    if slots is None:
+        return node
+    return node if dispatch.node_load(ledger).get(("incus", node), 0) < int(slots) else None
+
+
+def next_work(st: dict, t: float, log) -> Optional[Tuple[str, str, List[dict]]]:
+    """The next commit to measure and its pending items: new commits first, oldest first, then the
+    backfill, oldest commit first. Backfill items past their limit are dropped."""
+    best = None
+    for key, rec in sorted(st["repos"].items()):
+        ids = {k["id"] for k in rec.get("kpis") or []}
+        left = [p for p in rec["pending"] if p["kpi"] in ids and not (p.get("until") and t > float(p["until"]))]
+        dropped = sum(1 for p in rec["pending"] if p.get("until") and t > float(p["until"]))
+        if dropped:
+            log("kpi: %s: backfill stopped at its time limit; %d measurement(s) left unmeasured" % (rec["project"], dropped))
+        rec["pending"] = left
+        for p in left:
+            rank = (1 if p.get("until") else 0, int(p.get("seq") or 0))
+            if best is None or rank < best[0]:
+                best = (rank, key, p["commit"], bool(p.get("until")))
+    if best is None:
+        return None
+    _, key, commit, backfill = best
+    items = [p for p in st["repos"][key]["pending"] if p["commit"] == commit and bool(p.get("until")) == backfill]
+    return key, commit, items
+
+
+def job_script(url: str, definition: str, commit: str, kpis: List[dict]) -> str:
+    """The job, as the container's bash runs it: clone, check out C as TREE and the definition,
+    run each command under `timeout` from the definition with TREE as its last word."""
+    q = shlex.quote
+    lines = ['set -u', 'DIR="%s"; OUT="$DIR/out"; rm -rf "$DIR"; mkdir -p "$OUT"' % JOB_DIR,
+             'export GIT_TERMINAL_PROMPT=0',
+             '{ git clone -q --no-checkout %s "$DIR/defn" && git -C "$DIR/defn" checkout -q --detach %s && '
+             'git clone -q --no-checkout "$DIR/defn" "$DIR/tree" && git -C "$DIR/tree" checkout -q --detach %s; } '
+             '> "$OUT/setup.log" 2>&1; echo $? > "$OUT/setup.rc"' % (q(url), q(definition), q(commit)),
+             'if [ "$(cat "$OUT/setup.rc")" = 0 ]; then', '  cd "$DIR/defn"']
+    for i, k in enumerate(kpis):
+        argv = " ".join(q(a) for a in k["command"])
+        lines.append('  timeout -k 30 %d %s "$DIR/tree" > "$OUT/%d.out" 2> "$OUT/%d.err" < /dev/null; echo $? > "$OUT/%d.rc"'
+                     % (int(math.ceil(float(k["timeout_s"]))), argv, i, i, i))
+    lines += ['fi', 'touch "$OUT/done"']
+    return "\n".join(lines) + "\n"
+
+
+# Reads a job's results back as one JSON object: {"done", "setup": {rc, log}, "kpis": {i: {rc, out, err}}}.
+_COLLECT = r'''python3 - CAP N <<'PY'
+import json, os, sys
+out = os.path.join(os.path.expanduser("~/kpi-job"), "out")
+n, cap = int(sys.argv[2]), int(sys.argv[1])
+def read(name, size=cap):
+    try:
+        with open(os.path.join(out, name), "rb") as f:
+            return f.read(size).decode("utf-8", "replace")
+    except OSError:
+        return None
+rc = lambda name: (read(name) or "").strip() or None
+print(json.dumps({"done": os.path.exists(os.path.join(out, "done")), "setup": {"rc": rc("setup.rc"), "log": (read("setup.log") or "")[-600:]},
+                  "kpis": {str(i): {"rc": rc("%d.rc" % i), "out": read("%d.out" % i), "err": (read("%d.err" % i) or "")[-600:]} for i in range(n)}}))
+PY'''
+
+
+def _backend(cfg: dict):
+    from . import backends
+
+    return backends.get(cfg, "incus")
+
+
+def start_job(ledger: Ledger, st: dict, key: str, commit: str, items: List[dict], node: str, log, t: float) -> dict:
+    """Make the container and start the job in it, detached. Raises KpiError; leaves no container
+    behind when it does."""
+    cfg = ledger.config()
+    rec = st["repos"][key]
+    kpis = [k for k in (_kpi(rec, p["kpi"]) for p in items) if k]
+    s = settings(cfg)
+    st["jobs"] = int(st.get("jobs") or 0) + 1
+    job_id = "kpi-%d" % st["jobs"]
+    backend = _backend(cfg)
+    pool = _nodes(cfg)
+    machine = backend.choose(cfg, "incus:%s" % node if node in pool else "incus", job_id)
+    if node in pool:
+        backend.assign(cfg, machine, node)
+    else:
+        machine["node"] = node
+    total = sum(float(k["timeout_s"]) for k in kpis)
+    job = {"id": job_id, "key": key, "commit": commit, "kpis": [k["id"] for k in kpis], "definition": rec["definition"],
+           "machine": machine, "started_at": t, "deadline": t + SETUP_S + total + 60 * len(kpis),
+           "long": total > float(s["cheap_s"]), "backfill": any(p.get("until") for p in items)}
+    until = [float(p["until"]) for p in items if p.get("until")]
+    if until:
+        job["until"] = min(until)
+        job["deadline"] = min(job["deadline"], job["until"])
+    st["job"] = job  # before the container is made: a pump that dies here leaves a record of it to delete
+    write_json(state_path(ledger), st)
+    try:
+        tr = backend.provision(machine, job_id, cfg, log)
+        backend.vet(machine, {}, cfg)
+        tr.run('cat > "$HOME/kpi-job.sh"', input=job_script(
+            clone_url(cfg, rec["repo"]), rec["definition"], commit, kpis).encode(), timeout=60)
+        tr.run('cd "$HOME" || exit 1; nohup setsid bash "$HOME/kpi-job.sh" > "$HOME/kpi-job.log" 2>&1 < /dev/null &', timeout=60)
+    except Exception as e:  # noqa: BLE001  whatever went wrong, the container goes and the try is counted
+        _remove(cfg, machine, log)
+        st["job"] = None
+        raise KpiError("the job for %s at %s could not start: %s" % (rec["project"], commit[:7], str(e)[:300]))
+    log("kpi: %s: measuring %s at %s in %s (%s)" % (rec["project"], ", ".join(job["kpis"]), commit[:7], machine["name"],
+                                                       "long" if job["long"] else "cheap"))
+    return job
+
+
+def _nodes(cfg: dict) -> dict:
+    from .backends.incus import node_entries
+
+    return node_entries(cfg)
+
+
+def _remove(cfg: dict, machine: dict, log) -> None:
+    try:
+        _backend(cfg).remove(machine, cfg)
+    except Exception as e:  # noqa: BLE001  said, and tried again with the next job's record gone
+        log("kpi: %s could not be deleted: %s" % (machine.get("name"), str(e)[:300]))
+
+
+def _transport(cfg: dict, job: dict):
+    return _backend(cfg).transport(job["machine"], cfg)
+
+
+def poll(ledger: Ledger, st: dict, log, t: float, wait_s: float = POLL_S) -> Optional[str]:
+    """Look at the running job: read it back when it has ended or run out of time, stop it when it
+    is long and a run waits. Returns what became of it, or None while it runs."""
+    cfg = ledger.config()
+    job = st["job"]
+    rec = st["repos"].get(job["key"])
+    if rec is None:
+        _remove(cfg, job["machine"], log)
+        st["job"] = None
+        return "dropped"
+    if job["long"] and queued(ledger):
+        _remove(cfg, job["machine"], log)
+        st["job"] = None
+        log("kpi: %s: the long job %s at %s stopped for a queued run; it is measured again later" % (
+            rec["project"], job["id"], job["commit"][:7]))
+        return "preempted"
+    if t - float(job.get("polled_at") or 0) < wait_s and t < float(job["deadline"]):
+        return None
+    job["polled_at"] = t
+    try:
+        script = _COLLECT.replace("CAP N", "%d %d" % (OUT_BYTES, len(job["kpis"])), 1)
+        got = json.loads(_transport(cfg, job).run(script, timeout=60).stdout.decode("utf-8", "replace"))
+    except Exception as e:  # noqa: BLE001
+        job["errors"] = int(job.get("errors") or 0) + 1
+        if job["errors"] < 5 and t < float(job["deadline"]):
+            return None
+        got = {"done": False, "setup": {"rc": None, "log": "the job's container could not be read: %s" % str(e)[:200]}, "kpis": {}}
+    if not got.get("done") and t < float(job["deadline"]):
+        return None
+    timed_out = not got.get("done")
+    _remove(cfg, job["machine"], log)
+    st["job"] = None
+    if timed_out and job.get("until") and t >= float(job["until"]):
+        log("kpi: %s: backfill stopped at its time limit during %s" % (rec["project"], job["commit"][:7]))
+        rec["pending"] = [p for p in rec["pending"] if not (p.get("until") and p["commit"] == job["commit"])]
+        return "stopped"
+    record(ledger, st, job, got, timed_out, log, t)
+    return "ended"
+
+
+def record(ledger: Ledger, st: dict, job: dict, got: dict, timed_out: bool, log, t: float) -> None:
+    """Keep the values a job's commands printed, and count a try against each that failed."""
+    rec = st["repos"][job["key"]]
+    mirror = mirror_path(ledger, rec["repo"])
+    at = commit_time(mirror, job["commit"])
+    points = load_points(ledger)
+    setup = got.get("setup") or {}
+    for i, kid in enumerate(job["kpis"]):
+        kpi = _kpi(rec, kid)
+        one = (got.get("kpis") or {}).get(str(i)) or {}
+        rc = one.get("rc")
+        if setup.get("rc") not in ("0", None) or (setup.get("rc") is None and not timed_out):
+            why = "the job could not be set up: %s" % (setup.get("log") or "").strip()[-300:]
+        elif rc is None:
+            why = "timed out (the job's %.0f s ran out)" % (float(job["deadline"]) - float(job["started_at"]))
+        elif rc in ("124", "137"):
+            why = "timed out after %.0f s" % float(kpi["timeout_s"] if kpi else 0)
+        elif rc != "0":
+            why = "exited %s: %s" % (rc, (one.get("err") or "").strip()[-300:])
+        else:
+            why = None
+        if why is None and kpi is not None:
+            values, refused = parse_lines(one.get("out") or "", kpi)
+            for r in refused:
+                log("kpi: %s: %s at %s: refused %s" % (rec["project"], kid, job["commit"][:7], r))
+            points[point_key(rec["project"], job["commit"], kid)] = {
+                "project": rec["project"], "repo": rec["repo"], "program": kpi["program"], "kpi": kid, "commit": job["commit"],
+                "at": at, "definition_commit": job["definition"], "measured_at": t, "values": values, "refused": len(refused)}
+            rec["pending"] = [p for p in rec["pending"] if not (p["commit"] == job["commit"] and p["kpi"] == kid)]
+            rec["failed"].pop("%s %s" % (job["commit"], kid), None)
+            rec["last_ok_at"] = t
+            log("kpi: %s: %s at %s: %s" % (rec["project"], kid, job["commit"][:7],
+                                            ", ".join("%s=%g" % (v["series"] or "value", v["value"]) for v in values) or "no value"))
+            continue
+        why = why or "no longer in the manifest"
+        rec["last_fail"] = {"at": t, "what": "%s at %s: %s" % (kid, job["commit"][:7], why[:300])}
+        left = []
+        for p in rec["pending"]:
+            if p["commit"] == job["commit"] and p["kpi"] == kid:
+                p["tries"] = int(p.get("tries") or 0) + 1
+                if p["tries"] >= TRIES or kpi is None:
+                    rec["failed"]["%s %s" % (job["commit"], kid)] = {"at": t, "why": why[:300], "tries": p["tries"]}
+                    log("kpi: %s: %s at %s failed (%d tries), left: %s" % (rec["project"], kid, job["commit"][:7], p["tries"], why[:300]))
+                    continue
+                log("kpi: %s: %s at %s failed, to be tried once more: %s" % (rec["project"], kid, job["commit"][:7], why[:300]))
+            left.append(p)
+        rec["pending"] = left
+    write_json(points_path(ledger), points)
+
+
+def point_key(project: str, commit: str, kpi_id: str) -> str:
+    return "%s|%s|%s" % (project, commit, kpi_id)
+
+
+# ---------------------------------------------------------------- the pump's step
+
+
+def step(ledger: Ledger, log=lambda message: None, t: Optional[float] = None, wait: bool = False) -> Optional[str]:
+    """One look: read the running job back, fetch what is due, start the next job. Does nothing
+    while the store is off or `kpi.enabled` is false; never raises (the pump guards it too)."""
+    from . import store
+
+    try:
+        if not settings(ledger.config()).get("enabled") or not store.on(ledger):
+            return None
+        t = now() if t is None else t
+        with locked(ledger, wait=False) as got:
+            if not got:
+                return None
+            st = load_state(ledger)
+            said = None
+            if st.get("job"):
+                said = poll(ledger, st, log, t)
+            watch(ledger, st, log, t, wait=wait)
+            if not st.get("job"):
+                said = _start_next(ledger, st, log, t) or said
+            write_json(state_path(ledger), st)
+            return said
+    except Exception as e:  # noqa: BLE001
+        _say(log, "step", "%s: %s" % (type(e).__name__, e))
+        return None
+
+
+def _start_next(ledger: Ledger, st: dict, log, t: float) -> Optional[str]:
+    cfg = ledger.config()
+    work = next_work(st, t, log)
+    if work is None or queued(ledger):
+        return None
+    node = _free_slot(ledger, cfg)
+    if node is None:
+        return None
+    key, commit, items = work
+    try:
+        start_job(ledger, st, key, commit, items, node, log, t)
+        return "started"
+    except KpiError as e:
+        rec = st["repos"][key]
+        record(ledger, st, {"key": key, "commit": commit, "kpis": [p["kpi"] for p in items], "definition": rec.get("definition"),
+                            "started_at": t, "deadline": t}, {"setup": {"rc": "1", "log": str(e)}}, False, log, t)
+        return "failed to start"
+
+
+# ---------------------------------------------------------------- backfill and ls
+
+
+def backfill(ledger: Ledger, project: str, since: Optional[str] = None, kpi_id: Optional[str] = None,
+             hours: Optional[float] = None, log=print) -> dict:
+    """Add the past commits of `main` that touched each KPI's paths, oldest first, to be measured
+    by the pump until `hours` from now. Already measured commits are left out."""
+    cfg = settings(ledger.config())
+    hours = float(cfg["backfill_hours"] if hours is None else hours)
+    t = now()
+    until = t + hours * 3600
+    repos = [r for p, r in projects_repos(ledger) if p == project]
+    if not repos:
+        raise KpiError("no project %s with a repository (org project ls)" % project)
+    added, found = 0, 0
+    points = load_points(ledger)
+    with locked(ledger) as _:
+        st = load_state(ledger)
+        for repo in repos:
+            said = fetch(ledger, repo, cfg["branch"], wait=True)
+            if said != "ok":
+                raise KpiError(said or "fetch failed")
+            scan(ledger, st, project, repo, log, t)
+            rec = _repo_rec(st, project, repo)
+            mirror = mirror_path(ledger, repo)
+            if since and not SHA_RE.fullmatch(since):
+                since_sha = _git(mirror, ["rev-parse", "--verify", since + "^{commit}"]).strip()
+            else:
+                since_sha = since
+            kpis = [k for k in rec["kpis"] if not kpi_id or k["id"] == kpi_id]
+            if kpi_id and not kpis:
+                raise KpiError("%s has no KPI %s in %s" % (repo, kpi_id, MANIFEST))
+            line = first_parent_line(mirror, rec["head"], since_sha)
+            for c in line:
+                changed = changed_files(mirror, c)
+                due = [k for k in kpis if touches(k, changed) and not _measured(points, project, c, k["id"])]
+                if not due:
+                    continue
+                found += 1
+                at = commit_time(mirror, c)
+                for k in due:
+                    if any(p["commit"] == c and p["kpi"] == k["id"] for p in rec["pending"]):
+                        continue
+                    rec["pending"].append({"commit": c, "kpi": k["id"], "at": at, "tries": 0, "added_at": t, "until": until,
+                                           "seq": _seq(st)})
+                    added += 1
+        write_json(state_path(ledger), st)
+    return {"commits": found, "added": added, "until": until, "hours": hours}
+
+
+def latest(ledger: Ledger) -> List[dict]:
+    """Each KPI of each project's newest manifest, with its newest measured commit's values (newest
+    on main's first-parent line; by commit time where the mirror cannot say)."""
+    st, points = load_state(ledger), load_points(ledger)
+    out = []
+    for key, rec in sorted(st["repos"].items()):
+        try:
+            line = first_parent_line(mirror_path(ledger, rec["repo"]), rec["head"]) if rec.get("head") else []
+        except KpiError:
+            line = []
+        order = {c: i for i, c in enumerate(line)}
+        for k in rec.get("kpis") or []:
+            mine = [p for p in points.values() if p.get("project") == rec["project"] and p.get("kpi") == k["id"] and p.get("repo") == rec["repo"]]
+            best = max(mine, key=lambda p: (order.get(p["commit"], -1), float(p.get("at") or 0), float(p.get("measured_at") or 0)), default=None)
+            out.append({"project": rec["project"], "repo": rec["repo"], "program": k["program"], "kpi": k["id"], "name": k["name"],
+                        "unit": k["unit"], "long": is_long(k, float(settings(ledger.config())["cheap_s"])),
+                        "pending": sum(1 for p in rec["pending"] if p["kpi"] == k["id"]),
+                        "commit": best and best["commit"], "at": best and best.get("at"), "measured_at": best and best.get("measured_at"),
+                        "values": best["values"] if best else []})
+    return out
+
+
+def doctor_rows(ledger: Ledger) -> List[Tuple[bool, str, str]]:
+    """(ok, name, found) for each project's KPI step: its last success and its last failure."""
+    from .util import fmt_clock
+
+    st = load_state(ledger)
+    out = []
+    for key, rec in sorted(st["repos"].items()):
+        bits = ["last ok %s" % (fmt_clock(rec["last_ok_at"]) if rec.get("last_ok_at") else "never")]
+        bad = False
+        for name in ("last_error", "last_fail"):
+            e = rec.get(name)
+            if isinstance(e, dict):
+                bits.append("%s %s: %s" % ("last fetch error" if name == "last_error" else "last failure", fmt_clock(e.get("at")), e.get("what")))
+                bad = bad or float(e.get("at") or 0) > float(rec.get("last_ok_at") or 0)
+        if rec.get("problems"):
+            bits.append("manifest: " + "; ".join(rec["problems"])[:200])
+        bits.append("%d waiting" % len(rec.get("pending") or []))
+        out.append((not bad, "kpi %s (%s)" % (rec["project"], rec["repo"]), "; ".join(bits)))
+    return out
+
+
+# ---------------------------------------------------------------- platform's KPIs, from the ledger
+
+DAY_S = 86400
+PLATFORM = "platform"
+PLATFORM_PROJECT = "ledger"  # the project column of platform's points: they come from no repository
+PLATFORM_KPIS = [
+    {"id": "slot_hours", "name": "Slot-hours used", "unit": "h", "better": "higher", "tier": "P0",
+     "description": "Per UTC day: the hours runs were executing, summed over runs, so two runs side by side for an hour count "
+                    "2 h. A run executes from its dispatch (org_runs.dispatched_at) to its end (finished_at), to now while it "
+                    "runs, or to dispatch plus its elapsed time when it ended without an end time. Left out: runs never "
+                    "dispatched, the time a run waited in the queue, the manager's turns and chats, and how many slots there "
+                    "were or how much budget remained that day (this is use, not use while budget remains)."},
+    {"id": "idle_gap", "name": "Longest gap with no run executing", "unit": "h", "better": "lower", "tier": "P0",
+     "description": "Per UTC day: the longest stretch of that day (to now for today) in which no run was executing, from the "
+                    "same intervals as slot-hours. Left out: whether budget remained or work was queued in the gap, and the "
+                    "manager's turns, which are not runs; a gap that crosses midnight is cut at it."},
+    {"id": "usd_per_done", "name": "Dollars per run ended done", "unit": "$", "better": "lower", "tier": "P0",
+     "description": "Per UTC day: the dollars of every run that ended that day (org_runs.cost_usd, partial, failed and stopped "
+                    "runs included) divided by how many of them ended done. No value on a day where none ended done. Left "
+                    "out: the manager's turns, chats and reviews, and results that are not a run ended done (a decision "
+                    "taken on a partial run's evidence counts as no result here)."},
+]
+
+
+def _day(ts: float) -> float:
+    return math.floor(ts / DAY_S) * DAY_S
+
+
+def platform_points(runs: List[dict], t: float) -> Dict[str, List[dict]]:
+    """Platform's three figures per UTC day from rows of runs ({dispatched_at, finished_at, state,
+    elapsed_s, cost_usd}): {kpi id: [{"at": day start, "value", "note"}]}, days from the first dispatch to today."""
+    spans = []
+    for r in runs:
+        a = r.get("dispatched_at")
+        if not isinstance(a, (int, float)):
+            continue
+        b = r.get("finished_at")
+        if not isinstance(b, (int, float)):
+            b = t if r.get("state") == "executing" else a + float(r.get("elapsed_s") or 0)
+        spans.append((float(a), max(float(a), min(float(b), t))))
+    out: Dict[str, List[dict]] = {k["id"]: [] for k in PLATFORM_KPIS}
+    if not spans:
+        return out
+    spans.sort()
+    d = _day(min(a for a, _ in spans))
+    while d <= t:
+        end = min(d + DAY_S, t)
+        used = sum(max(0.0, min(b, end) - max(a, d)) for a, b in spans)
+        at, most = d, 0.0
+        for a, b in spans:
+            if b <= at:
+                continue
+            if a >= end:
+                break
+            most = max(most, a - at)
+            at = max(at, b)
+        most = max(most, end - at)
+        out["slot_hours"].append({"at": d, "value": round(used / 3600, 3), "note": None})
+        out["idle_gap"].append({"at": d, "value": round(most / 3600, 3), "note": None})
+        ended = [r for r in runs if isinstance(r.get("finished_at"), (int, float)) and d <= r["finished_at"] < d + DAY_S]
+        done = sum(1 for r in ended if r.get("state") == "done")
+        if done:
+            usd = sum(float(r.get("cost_usd") or 0) for r in ended)
+            out["usd_per_done"].append({"at": d, "value": round(usd / done, 4), "note": "%d run(s) ended, %d done, $%.2f" % (len(ended), done, usd)})
+        d += DAY_S
+    return out
+
+
+def day_label(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+# ---------------------------------------------------------------- rows for the store
+
+
+def store_rows(ledger: Ledger, runs: List[dict], t: float, release: str) -> Tuple[List[dict], List[dict]]:
+    """(org_kpis rows, org_kpi_points rows): each project's newest manifest and every value kept,
+    and platform's figures from `runs` (rows of org_runs)."""
+    st, points = load_state(ledger), load_points(ledger)
+    kpis: Dict[Tuple[str, str], dict] = {}
+    for key, rec in sorted(st["repos"].items()):
+        for k in rec.get("kpis") or []:
+            kpis[(k["program"], k["id"])] = {
+                "program": k["program"], "kpi": k["id"], "ord": k["ord"], "tier": k["tier"], "name": k["name"], "unit": k["unit"],
+                "better": k["better"], "description": k["description"], "series": k["series"] or [{"id": "", "name": k["name"]}],
+                "computed": None, "project": rec["project"], "repo": rec["repo"], "definition_commit": rec.get("definition"),
+                "command": k["command"], "paths": k["paths"], "timeout_s": k["timeout_s"]}
+    out_points: List[dict] = []
+    for p in points.values():
+        for v in p.get("values") or []:
+            out_points.append({"project": p["project"], "program": p["program"], "kpi": p["kpi"], "series": v["series"],
+                               "commit": p["commit"], "at": p.get("at"), "value": v["value"], "run": None, "note": v.get("note"),
+                               "definition_commit": p.get("definition_commit"), "measured_at": p.get("measured_at")})
+    figures = platform_points(runs, t)
+    today = _day(t)
+    for i, k in enumerate(PLATFORM_KPIS):
+        kpis[(PLATFORM, k["id"])] = {"program": PLATFORM, "kpi": k["id"], "ord": 100 + i, "tier": k["tier"], "name": k["name"],
+                                     "unit": k["unit"], "better": k["better"], "description": k["description"],
+                                     "series": [{"id": "", "name": k["name"]}], "computed": "day", "project": PLATFORM_PROJECT,
+                                     "repo": None, "definition_commit": release, "command": None, "paths": None, "timeout_s": None}
+        for f in figures[k["id"]]:
+            closed = f["at"] < today
+            out_points.append({"project": PLATFORM_PROJECT, "program": PLATFORM, "kpi": k["id"], "series": "", "commit": day_label(f["at"]),
+                               "at": f["at"], "value": f["value"], "run": None, "note": f["note"], "definition_commit": release,
+                               # A closed day's figure does not change; today's is sent again as it grows, to the ten minutes.
+                               "measured_at": f["at"] + DAY_S if closed else math.floor(t / 600) * 600})
+    return list(kpis.values()), out_points

@@ -22,6 +22,8 @@
     org program                    each program's share of the budget window against what it used
     org board                      write each program's graph.md and scoreboard.md into the desk now
     org chats [--days N]           the chats held in the desk on this machine and what each cost
+    org kpi ls                     each KPI and its latest value, with commit and age
+    org kpi backfill <project>     measure past commits of main [--since <commit>] [--kpi <id>] [--hours H]
     org project add <name> --repo  name a project's repositories   org project ls
     org clone <owner/name>         a copy of a repository in the manager's scratch space
     org config get|set <key>       read or change config.json
@@ -642,6 +644,40 @@ def cmd_program(args) -> int:
     return 0
 
 
+def cmd_kpi(args) -> int:
+    """Projects' KPIs (org/kpi.py): `ls`, and `backfill`, which queues past commits for the pump."""
+    from . import kpi, store
+
+    ledger = Ledger(args.home)
+    if args.action == "backfill":
+        if not store.on(ledger):
+            die("the store is off, so no KPI is measured: %s" % (store.problem(ledger) or "no %s" % store.env_file(ledger)))
+        try:
+            got = kpi.backfill(ledger, args.project, since=args.since, kpi_id=args.kpi, hours=args.hours,
+                               log=lambda m: print(m, file=sys.stderr))
+        except kpi.KpiError as e:
+            die(e)
+        print("Backfill of %s: %d past commit(s) of main to measure (%d measurement(s)), oldest first, by the pump, after new "
+              "commits. Time limit: %s (%g h from now, no dollars spent); what is not measured by then is dropped."
+              % (args.project, got["commits"], got["added"], fmt_stamp(got["until"]), got["hours"]))
+        return 0
+    rows = kpi.latest(ledger)
+    if args.json:
+        print(json.dumps(rows, indent=2, sort_keys=True))
+        return 0
+    if not rows:
+        print("No KPI: no project's main has a %s yet, or the store is off." % kpi.MANIFEST)
+        return 0
+    t = now()
+    for r in rows:
+        values = ", ".join("%s %g" % (v["series"] or "value", v["value"]) for v in r["values"]) or "no value"
+        where = ("at %s (%s old, measured %s ago)" % (r["commit"][:7], fmt_dur(t - r["at"]) if r["at"] else "?",
+                                                      fmt_dur(t - r["measured_at"])) if r["commit"] else "never measured")
+        print("%-12s %-10s %-24s %s %s; %s%s" % (r["project"], r["program"], r["kpi"], values, r["unit"], where,
+                                                  "; %d waiting" % r["pending"] if r["pending"] else ""))
+    return 0
+
+
 def cmd_chats(args) -> int:
     """The chats held in the desk on this machine and what each cost, from Claude Code's transcripts."""
     from . import manager, programs
@@ -1212,6 +1248,16 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--sync", action="store_true", help="send every row and upload every ended run's transcript that changed since it was last sent")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_store)
+    s = sub.add_parser("kpi", help="projects' KPIs, measured by the pump from each new commit of main")
+    ss = s.add_subparsers(dest="action", required=True)
+    k = ss.add_parser("ls", help="each KPI and its latest value, with commit and age")
+    k.add_argument("--json", action="store_true")
+    k = ss.add_parser("backfill", help="measure past commits of main that touched each KPI's paths, oldest first, up to a time limit")
+    k.add_argument("project")
+    k.add_argument("--since", help="only commits after this one")
+    k.add_argument("--kpi", help="only this KPI")
+    k.add_argument("--hours", type=float, help="the time limit, from now (default kpi.backfill_hours, 6)")
+    s.set_defaults(fn=cmd_kpi)
     s = sub.add_parser("chats", help="the chats held in the desk on this machine and what each cost")
     s.add_argument("--days", type=float, help="chats with a message in the last N days (default: since the budget window began)")
     s.add_argument("--json", action="store_true")

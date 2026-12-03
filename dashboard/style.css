@@ -136,3 +136,4 @@ a { color: inherit; }
 }
 tr.group-start td { border-top: 2px solid var(--axis); }
 h4 { font-size: 13px; font-weight: 600; color: var(--ink-2); margin: 14px 0 0; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }

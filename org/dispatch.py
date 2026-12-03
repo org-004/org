@@ -29,7 +29,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from . import backends, budget, graph, hostcap, loop, programs, secrets, telemetry
+from . import backends, budget, graph, hostcap, kpi, loop, programs, secrets, telemetry
 from .backends import BackendError, for_machine
 from .ledger import Ledger
 from .runner import TERMINAL_STATES
@@ -80,6 +80,9 @@ def node_load(ledger: Ledger) -> Dict[Tuple[str, str], int]:
             continue
         key = (machine.get("kind"), machine["node"])
         load[key] = load.get(key, 0) + 1
+    # A KPI job (org/kpi.py) holds a slot of its node as an engineer does.
+    for key, n in kpi.held(ledger).items():
+        load[key] = load.get(key, 0) + n
     return load
 
 
@@ -585,9 +588,9 @@ def pump(ledger: Ledger, log=lambda message: None) -> List[str]:
                 queued = programs.order(ledger, queued) if queued else queued
         except DispatchError as e:
             log("could not start %s: %s" % (run_id, e))
-    # Last, and each guarded: neither what the containers measured nor the deleting of finished
-    # runs' machines may keep a queued run from starting, or raise out of here.
-    for step in (telemetry.measure_due, teardown, power_tick):
+    # Last, and each guarded: neither what the containers measured, the deleting of finished runs'
+    # machines nor the KPIs' measurements may keep a queued run from starting, or raise out of here.
+    for step in (telemetry.measure_due, teardown, power_tick, kpi.step):
         try:
             step(ledger, log)
         except Exception as e:  # whatever it is, the next pump tries again
