@@ -177,13 +177,15 @@ class DockerCase(unittest.TestCase):
             _, rec = dispatch.dispatch(self.ledger, self.approved(title), log=lambda m: None)
             placed.append(rec["machine"]["node"])
         self.assertEqual(sorted(placed), ["bigbox", "bigbox", "local"], "least loaded first, until every slot is used")
-        _, rec = dispatch.dispatch(self.ledger, self.approved("Four"), log=lambda m: None)
+        four, rec = dispatch.dispatch(self.ledger, self.approved("Four"), log=lambda m: None)
         self.assertEqual(rec["state"], "queued")
         # a spec may ask for a node; it waits for that node even when another has room
         self.configure(nodes={"local": {"host": None, "slots": 5}, "bigbox": {"host": "ssh://me@bigbox", "slots": 2}})
         _, rec = dispatch.dispatch(self.ledger, self.approved("Five"), machine_override="docker:bigbox", log=lambda m: None)
         self.assertEqual((rec["state"], rec["machine"]["wanted_node"]), ("queued", "bigbox"))
         self.assertIn("no free slot on bigbox", rec["queue_reason"])
+        # Four waited before Five came, and local has room now: it was offered that room first.
+        self.assertEqual((self.ledger.run(four)["state"], self.ledger.run(four)["machine"]["node"]), ("dispatched", "local"))
         with self.assertRaises(dispatch.DispatchError):
             dispatch.dispatch(self.ledger, self.approved("Six"), machine_override="docker:nowhere", log=lambda m: None)
         remote = [c for c in self.calls() if c["host"] == "ssh://me@bigbox" and c["argv"][0] == "run"]
@@ -191,7 +193,7 @@ class DockerCase(unittest.TestCase):
         boxes = [read_json(p) for p in (self.tmp / "docker").glob("org-eng-*/container.json")]
         self.assertEqual([b["opts"].get("--cpus") for b in boxes if b["host"] == "ssh://me@bigbox"], [["8"], ["8"]],
                          "a node's limits apply to the containers on it")
-        self.assertEqual([b["opts"].get("--cpus") for b in boxes if not b["host"]], [None])
+        self.assertEqual([b["opts"].get("--cpus") for b in boxes if not b["host"]], [None, None])
         self.assertEqual(Docker("c", "ssh://me@bigbox").argv("true")[:3], ["docker", "-H", "ssh://me@bigbox"])
 
     def test_a_queued_run_can_be_stopped(self):
