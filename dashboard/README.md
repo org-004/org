@@ -7,11 +7,17 @@ page that can approve and stop.
 
 - **Where.** GitHub Pages, published from this directory by `.github/workflows/dashboard.yml` on
   every push to `main` that touches it.
-- **What it shows.** The budget cycles with what each cost; for the chosen cycle each program's
-  measure as its plan's "Measure:" line states it (the current cycle's live, a past cycle's as it
-  ended), the spend against
-  each program's share, each program's task graph (the picture of `programs/<p>/graph.md`) with
-  its table, the runs, and the manager's turns. It reads again once a minute.
+- **What it shows.** The budget cycles with what each cost (a click chooses one), then a view
+  chosen by tab, kept in the address (`#overview`, `#<program>`). Overview: the chosen cycle's
+  spend against each program's share, each program's KPIs as latest values, and runs that name no
+  program. A program's view: its spend in the cycle, a graph over time of each of its KPIs with
+  the KPI's description below it and its values as a table, its task graph (active chains, those
+  with a task planned, queued, held or running, above finished ones) with its table, its runs and
+  its manager's turns. It reads again once a minute.
+- **KPIs** are read from `org_kpis` (one row a KPI: program, name, unit, which way is better,
+  description, series) and `org_kpi_points` (one row a value: when, series, value, run, note).
+  Until those tables exist, or a program has no row there, its view shows its plan's "Measure:"
+  line instead of a graph. A KPI with `computed` set is worked out by the page from `org_runs`.
 - **Who sees it.** The page and its script are public; the rows are not. `read-policy.sql` is the
   policy: a GitHub account listed in `public.org_readers`. Anyone else who signs in is told that
   the database returned nothing.
@@ -31,9 +37,12 @@ Without a browser on the machine, in a container that has Chromium:
     chromium --headless=new --no-sandbox --virtual-time-budget=20000 \
       --screenshot=shot.png "http://127.0.0.1:8000/index.html?fixture=fixture.json"
 
-`?fixture=<file>` is honoured only on localhost: a JSON object with the six tables the page reads
-(`org_runs`, `org_tasks`, `org_turns`, `org_sessions`, `org_programs`, `org_heartbeat`) stands in
-for the database, and no sign-in is asked. Do not commit a dump of the real tables.
+`?fixture=<file>` is honoured only on localhost: a JSON object with the tables the page reads
+(`org_runs`, `org_tasks`, `org_turns`, `org_sessions`, `org_programs`, `org_heartbeat`, and
+`org_kpis`, `org_kpi_points` when there are any) stands in for the database, and no sign-in is
+asked. A one-file preview may instead set `window.ORG_FIXTURE` to that object in an inline script
+before `app.js`; the published page's content security policy runs no inline script, so there it
+cannot be set. Do not commit a dump of the real tables.
 
 ## Limits
 
