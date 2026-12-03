@@ -425,8 +425,9 @@ function kpiCard(k, band) {
   const table = has && el("details", { class: "kpi-table" }, el("summary", { class: "muted" }, "As a table"),
     el("table", null,
       el("thead", null, el("tr", null, el("th", null, "When"), el("th", null, "Series"), el("th", { class: "num" }, "Value"), el("th", null, "Run"), el("th", null, "Note"))),
-      el("tbody", null, k.series.flatMap((s) => s.points.map((p) => ({ s, p }))).sort((a, b) => a.p.t - b.p.t).map(({ s, p }) =>
-        el("tr", null, el("td", null, k.columns ? day(p.t) : when(p.t)), el("td", null, s.name), el("td", { class: "num" }, fmt(p.value, k.unit)), el("td", null, p.run || "—"), el("td", null, p.note || "—"))))));
+      // One series after another, each in time order, so the rows split by series.
+      el("tbody", null, k.series.flatMap((s) => s.points.map((p, j) => ({ s, p, first: j === 0 && s.i > 0 }))).map(({ s, p, first }) =>
+        el("tr", { class: first ? "group-start" : null }, el("td", null, k.columns ? day(p.t) : when(p.t)), el("td", null, s.name), el("td", { class: "num" }, fmt(p.value, k.unit)), el("td", null, p.run || "—"), el("td", null, p.note || "—"))))));
   return el("div", { class: "kpi" }, head, figure, legend,
     has ? slot((w) => chart(k, w, band)) : el("div", { class: "kpi-empty muted" }, "No value recorded yet."),
     el("p", { class: "kpi-about" }, k.description || ""), table);
@@ -453,6 +454,17 @@ const dark = () => window.matchMedia("(prefers-color-scheme: dark)").matches;
 const label = (text) => String(text || "").replace(/\s+/g, " ").replace(/["\[\]{}<>|`#&;\\]/g, " ").trim();
 const nodeId = (specId) => "t" + number(specId).replace(/\W/g, "");
 
+// Words into at most `rows` lines of about `width` characters; what is left over ends in "…".
+function wrap(text, width, rows) {
+  const out = [];
+  let line = "";
+  for (const word of text.split(" ")) {
+    if (line && (line + " " + word).length > width) { out.push(line); line = word; } else line = line ? line + " " + word : word;
+  }
+  if (line) out.push(line);
+  return out.length > rows ? out.slice(0, rows - 1).concat(clip(out.slice(rows - 1).join(" "), width)) : out;
+}
+
 function graphText(tasks) {
   const lines = ["flowchart LR"];
   const ids = new Set(tasks.map((t) => t.spec_id));
@@ -460,7 +472,7 @@ function graphText(tasks) {
   for (const t of tasks) {
     const open = CLASSES[t.status] === "planned" ? ['("', '")'] : ['["', '"]'];
     const cost = t.spent_usd != null ? " · " + usd(t.spent_usd) : t.expect_usd ? " · forecast " + usd(t.expect_usd) : "";
-    lines.push("  " + nodeId(t.spec_id) + open[0] + label(number(t.spec_id) + " " + clip(t.title, 60)) + "<br/>" + label(t.status) + cost + open[1] + ":::" + (CLASSES[t.status] || "planned"));
+    lines.push("  " + nodeId(t.spec_id) + open[0] + wrap(label(number(t.spec_id) + " " + t.title), 34, 2).join("<br/>") + "<br/>" + label(t.status) + cost + open[1] + ":::" + (CLASSES[t.status] || "planned"));
   }
   for (const t of tasks) for (const dep of t.needs || []) {
     if (!ids.has(dep) && !extra.has(dep)) { extra.add(dep); lines.push("  " + nodeId(dep) + '("' + label(dep) + ', not of this program or cycle")'); }
@@ -480,6 +492,16 @@ async function draw(box, text) {
   }
 }
 
+// The tasks split into chains (joined by "needs"); a chain with any task not yet ended is active.
+const ACTIVE = new Set(["planned", "approved", "queued", "held", "running"]);
+function chains(tasks) {
+  const ids = new Map(tasks.map((t) => [t.spec_id, t.spec_id]));
+  const root = (id) => { while (ids.get(id) !== id) id = ids.get(id); return id; };
+  for (const t of tasks) for (const dep of t.needs || []) if (ids.has(dep)) ids.set(root(dep), root(t.spec_id));
+  const live = new Set(tasks.filter((t) => ACTIVE.has(t.status)).map((t) => root(t.spec_id)));
+  return { active: tasks.filter((t) => live.has(root(t.spec_id))), ended: tasks.filter((t) => !live.has(root(t.spec_id))) };
+}
+
 function graphsSection(c, data, only) {
   const cycleOf = new Map(c.all.flatMap((x) => x.runs.map((r) => [r.run_id, x.i])));
   const inCycle = (t) => {
@@ -497,9 +519,14 @@ function graphsSection(c, data, only) {
     if (only == null) parts.push(el("h3", null, (p && p.name) || key || "(no program)"));
     if (!tasks.length) { parts.push(el("p", { class: "muted" }, "No task of this program in this cycle.")); continue; }
     parts.push(el("div", null, tasks.length + " task(s): " + Object.entries(counts).map(([s, n]) => n + " " + s).join(", ") + "."));
-    const box = el("div", { class: "graph" });
-    parts.push(box);
-    draw(box, graphText(tasks));
+    const { active, ended } = chains(tasks);
+    for (const [title, group] of [["Active chains: a task queued, running, held or planned", active], ["Finished chains", ended]]) {
+      if (!group.length) continue;
+      const box = el("div", { class: "graph" });
+      parts.push(el("h4", null, title + " (" + group.length + ")"), box);
+      draw(box, graphText(group));
+    }
+    tasks.splice(0, tasks.length, ...active, ...ended);
     parts.push(el("table", null,
       el("thead", null, el("tr", null, el("th", null, "Task"), el("th", null, "Status"), el("th", null, "Needs"), el("th", { class: "num" }, "Forecast"), el("th", { class: "num" }, "Took"), el("th", null, "Result"))),
       el("tbody", null, tasks.map((t) => el("tr", null,
@@ -508,7 +535,7 @@ function graphsSection(c, data, only) {
         el("td", null, (t.needs || []).map(number).join(", ") || "—"),
         el("td", { class: "num" }, usd(t.expect_usd) + " · " + hours(t.expect_hours)),
         el("td", { class: "num" }, t.spent_usd == null ? "—" : usd(t.spent_usd) + " · " + hours(t.hours)),
-        el("td", { class: "wide" }, t.result || "—"))))));
+        el("td", { class: "wide" }, t.result || "—"))).map((row, j) => (j === active.length && j > 0 ? (row.className = "group-start", row) : row)))));
   }
   return el("section", null, el("h2", null, only == null ? "Task graphs" : "Task graph"),
     el("div", { class: "muted" }, "An arrow runs from a task to each task that needs its result. A dashed outline is a task planned and not yet approved."), parts);
@@ -677,7 +704,8 @@ let wide = window.innerWidth;
 window.addEventListener("resize", () => { clearTimeout(window.__redraw); window.__redraw = setTimeout(() => { if (state.data && window.innerWidth !== wide) { wide = window.innerWidth; render(); } }, 200); });
 
 async function start() {
-  if (window.mermaid) window.mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme: dark() ? "dark" : "default", flowchart: { useMaxWidth: false } });
+  if (window.mermaid) window.mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme: dark() ? "dark" : "default", themeVariables: { fontSize: "13px", fontFamily: getComputedStyle(document.body).fontFamily },
+    flowchart: { useMaxWidth: false, nodeSpacing: 14, rankSpacing: 28, padding: 6, diagramPadding: 4 } });
   if (FIXTURE) return refresh();
   if (!window.supabase || !CONFIG.url) return render();
   sb = window.supabase.createClient(CONFIG.url, CONFIG.key, (await locksGrant()) ? {} : { auth: { lock: inTurn } });

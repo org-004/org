@@ -134,3 +134,5 @@ a { color: inherit; }
   .cycles .num { grid-column: 2; text-align: left; padding-top: 0; }
   .cycles .bar { min-width: 40px; }
 }
+tr.group-start td { border-top: 2px solid var(--axis); }
+h4 { font-size: 13px; font-weight: 600; color: var(--ink-2); margin: 14px 0 0; }
