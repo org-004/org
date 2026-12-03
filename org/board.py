@@ -187,9 +187,20 @@ MEASURE_RE = re.compile(r"^\s*(?:[-*]\s*)?\**measure\**\s*:\s*(.+?)\s*$", re.I |
 
 def measure(ledger: Ledger, key: str) -> str:
     """The measure a program's plan states: the first line of `programs/<key>/program.md` that
-    begins "Measure:" (bold or in a list as well). "" when the plan has none."""
-    m = MEASURE_RE.search(read_text(ledger.desk / "programs" / key / "program.md") or "")
-    return m.group(1).strip("* ") if m else ""
+    begins "Measure:" (bold or in a list as well), with the lines its sentence wraps onto: those
+    that follow, up to an empty line, a heading or the next list item, 400 characters at most.
+    "" when the plan has none."""
+    text = read_text(ledger.desk / "programs" / key / "program.md") or ""
+    m = MEASURE_RE.search(text)
+    if not m:
+        return ""
+    words = [m.group(1).strip("* ")]
+    at = text.find("\n", m.end(1))  # the end of the measure's own line: the match itself may run over empty lines
+    for line in (text[at + 1:].split("\n") if at >= 0 else []):
+        if not line.strip() or re.match(r"\s*([-*+#]|\d+\.)\s", line):
+            break
+        words.append(line.strip())
+    return clip(" ".join(w for w in words if w), 400)
 
 
 def _ratios(ledger: Ledger, key: str, win: dict) -> dict:

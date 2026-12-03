@@ -71,6 +71,18 @@ class Graph(Case):
         self.assertIn("  t%s --> t%s" % (other.split("-")[0], mine.split("-")[0]), text)
 
 
+class Measure(Case):
+    def test_a_measure_that_wraps_is_read_whole_and_stops_at_the_next_item(self):
+        write_text(self.ledger.desk / "programs" / "layout-gen" / "program.md",
+                   "# P\n\n- **Measure:** wall time and dollars to a valid layout, over a fixed\n  benchmark of constraint sets.\n"
+                   "  No baseline yet.\n- Second objective: a proof.\n")
+        self.assertEqual(board.measure(self.ledger, "layout-gen"),
+                         "wall time and dollars to a valid layout, over a fixed benchmark of constraint sets. No baseline yet.")
+        write_text(self.ledger.desk / "programs" / "platform" / "program.md", "Measure: minutes to checks\n\nMore.\n")
+        self.assertEqual(board.measure(self.ledger, "platform"), "minutes to checks")
+        self.assertEqual(board.measure(self.ledger, "rover-cell"), "")
+
+
 class Scoreboard(Case):
     def test_the_scoreboard_has_shares_measures_forecasts_and_slots(self):
         done = self.run_of("platform", "done", began=self.t - 5 * HOUR, ended=self.t - 3 * HOUR, cost=15.0, expect=30.0)

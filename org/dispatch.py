@@ -321,7 +321,29 @@ def dispatch(ledger: Ledger, spec_id: str, machine_override: Optional[str] = Non
     record.update(graph.record_fields(ledger, meta, plan))
     ledger.run_dir(run_id).mkdir(parents=True, exist_ok=True)
     ledger.save_run(run_id, record)
+    _offer_ahead(ledger, run_id)
     return run_id, start(ledger, run_id, log)
+
+
+def _offer_ahead(ledger: Ledger, run_id: str) -> None:
+    """Offer a free slot to the queued runs that come before `run_id` in the queue's order
+    (org/programs.py: the program furthest below its share, then the older run), so that a new
+    run does not take a slot that became free since the last pump from one that waited for it.
+    Never raises: at worst the new run starts as it always did."""
+    try:
+        for _ in range(64):  # each pass starts one run at most; a pool has far fewer free slots
+            queued = programs.order(ledger, [r for r in ledger.run_ids() if ledger.run(r).get("state") == "queued"])
+            ahead = queued[:queued.index(run_id)] if run_id in queued else []
+            for other in ahead:
+                try:
+                    if start(ledger, other, lambda message: None).get("state") != "queued":
+                        break
+                except DispatchError:
+                    continue
+            else:
+                return
+    except Exception:  # noqa: BLE001
+        return
 
 
 def start(ledger: Ledger, run_id: str, log=print) -> dict:

@@ -253,6 +253,28 @@ class Queue(Case):
         self.assertTrue(rec["queue_reason"].startswith("held: program platform has $110.00 of its $120.00"), rec["queue_reason"])
         self.assertEqual(said, ["queued: " + rec["queue_reason"]])
 
+    def test_a_new_run_does_not_take_a_slot_ahead_of_one_that_waited_for_it(self):
+        # Two runs wait (their node was starting); a slot is free by the time a third is dispatched.
+        l1 = self.run_of("layout-gen", "queued", expect=8.0, created=self.t - 700)
+        f1 = self.run_of("field-placement", "queued", expect=8.0, created=self.t - 600)
+        spec_id = self.spec("platform", 10.0)
+        asked, free = [], [1]
+
+        def start(ledger, run_id, log=print):
+            asked.append(run_id)
+            rec = ledger.run(run_id)
+            if free[0] > 0:
+                free[0] -= 1
+                rec.update(state="executing", dispatched_at=now())
+                ledger.save_run(run_id, rec)
+                write_json(ledger.mirror_dir(run_id) / "status.json", {"state": "executing", "cost": {"usd": 0.0}})
+            return rec
+
+        with mock.patch.object(dispatch, "start", start):
+            new, rec = dispatch.dispatch(self.ledger, spec_id, log=lambda m: None)
+        self.assertEqual(asked, [l1, f1, new], "the two that waited are offered the slot first, in the programs' order")
+        self.assertEqual([self.ledger.run(r)["state"] for r in (l1, f1, new)], ["executing", "queued", "queued"])
+
     def test_the_pump_offers_slots_in_the_programs_order_and_orders_again_after_each_start(self):
         # One slot's worth of starts is watched: each start commits its forecast, which moves its program back.
         self.run_of("layout-gen", "done", began=self.t - 5 * HOUR, ended=self.t - 4 * HOUR, cost=16.0)   # 10% of $160
