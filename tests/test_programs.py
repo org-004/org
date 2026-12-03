@@ -59,6 +59,22 @@ class Table(unittest.TestCase):
         self.assertEqual(programs.parse("")["problems"], [])
 
 
+class Defaults(unittest.TestCase):
+    def test_changing_what_config_returned_does_not_change_the_defaults(self):
+        from org.ledger import DEFAULT_CONFIG
+
+        tmp = Path(tempfile.mkdtemp(prefix="org-defaults-"))
+        ledger = Ledger(tmp / "ledger")
+        ledger.init()
+        before = DEFAULT_CONFIG["graph"]["review_timeout_min"]
+        cfg = ledger.config()
+        cfg["graph"].update(review_timeout_min=0.02)
+        cfg["loop"]["gap_min"] = -1
+        self.assertEqual(DEFAULT_CONFIG["graph"]["review_timeout_min"], before)
+        self.assertEqual(Ledger(tmp / "other").config()["graph"]["review_timeout_min"], before)
+        self.assertNotEqual(ledger.config()["loop"]["gap_min"], -1)
+
+
 class Case(unittest.TestCase):
     """A ledger with the four programs, $10 a percent and the brake at 80%: $800 to share, of which
     rover-cell $360, layout-gen and field-placement $160, platform $120. Four slots: 672 slot-hours."""

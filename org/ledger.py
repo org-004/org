@@ -32,6 +32,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import time
 import fcntl
+import copy
 import os
 import re
 from pathlib import Path
@@ -159,12 +160,15 @@ RUN_ID_RE = re.compile(r"^(\d{3,}-[a-z0-9][a-z0-9-]*)-r(\d+)$")
 
 
 def deep_merge(base: dict, over: dict) -> dict:
-    out = dict(base)
+    """`base` with `over` laid on it, key by key through nested dicts. The result shares nothing
+    with either: a caller that changes what `Ledger.config()` returned must not change the
+    defaults for every ledger of the process (a test did, and the next test read 0.02 for 15)."""
+    out = copy.deepcopy(base)
     for k, v in (over or {}).items():
         if isinstance(v, dict) and isinstance(out.get(k), dict):
             out[k] = deep_merge(out[k], v)
         else:
-            out[k] = v
+            out[k] = copy.deepcopy(v)
     return out
 
 
