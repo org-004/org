@@ -70,6 +70,11 @@ def one_pass(ledger: Ledger, log: Callable[[str], None] = lambda message: None) 
     try:
         dispatch.pump(ledger, log)  # a slot freed since the last pass goes to the next queued run
         sync_all(ledger)
+        # What the owner reads in the desk (each program's graph, the scoreboard): once a minute,
+        # only the files whose text changed, and never an error out of it.
+        from . import board
+
+        board.write_due(ledger, log)
         return None
     except Exception as e:  # noqa: BLE001
         return "%s: %s" % (type(e).__name__, e)

@@ -13,7 +13,7 @@ Work in this order.
 5. **Decide what is worth starting.** For each task say which measure it should move and by how much, or which question it settles. Prefer the task that most reduces what is unknown about the largest lever. When the measure has stopped moving, do not start a variation of the last attempt: derive the bound, look outside (literature, prior art, vendors' data), or change the approach, and say in the journal why.
 6. **Write the tasks and queue them.** Each carries its program, its caps and your forecast. When `org spec check` reports it ready, `org approve <spec>` queues it. Queue enough that a freed slot finds work, and no more than the share left can pay for.
 7. **Record.** Add to the program's journal for today what ended (its forecast and what it took), what was started (its forecast), the share before and after, and each decision with its reason.
-8. **Commit and push the desk.** Pull first (`git pull --rebase`): the owner and other sessions write there too.
+8. **Commit and push the desk.** Run `org board` first, so that the program's `graph.md` and `scoreboard.md` show what this turn changed; they are org's files, and you commit them as they are. Commit everything, then `git pull --rebase` (the owner and other sessions write there too), then push.
 9. **End as soon as nothing more can be decided until a run ends.** Every minute of a turn is paid from the program's share, and the end of a run, a free slot, or trouble wakes you anyway.
 
 What bounds you:

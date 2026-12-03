@@ -19,6 +19,7 @@
     org view <run> <port>          a link to a web server the engineer is running (dash.view)
     org pool                       how many engineers may run at once, and what is queued
     org program                    each program's share of the budget window against what it used
+    org board                      write each program's graph.md and scoreboard.md into the desk now
     org project add <name> --repo  name a project's repositories   org project ls
     org clone <owner/name>         a copy of a repository in the manager's scratch space
     org config get|set <key>       read or change config.json
@@ -639,6 +640,22 @@ def cmd_program(args) -> int:
     return 0
 
 
+def cmd_board(args) -> int:
+    """Write each program's graph.md and the scoreboard into the desk now, and say which changed."""
+    from . import board, programs
+
+    ledger = Ledger(args.home)
+    if not programs.keys(ledger):
+        print("No programs: nothing to write (%s has no table of shares)." % programs.path(ledger))
+        return 0
+    changed = board.write(ledger)
+    for path in changed:
+        print("wrote %s" % path)
+    if not changed:
+        print("nothing changed: %s and each program's graph.md are up to date" % (ledger.desk / "scoreboard.md"))
+    return 0
+
+
 def cmd_pool(args) -> int:
     from . import dispatch
 
@@ -1103,6 +1120,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(fn=cmd_view)
 
     sub.add_parser("pool", help="how many engineers may run at once, where, and what is queued").set_defaults(fn=cmd_pool)
+
+    sub.add_parser("board", help="write each program's graph.md and scoreboard.md into the desk now").set_defaults(fn=cmd_board)
 
     s = sub.add_parser("program", help="each program's share of this budget window against what it has used")
     s.add_argument("--json", action="store_true")

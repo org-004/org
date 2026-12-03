@@ -753,6 +753,23 @@ from one reset to the next. Once the table exists:
 
 A ledger whose desk has no such table has no programs: the queue is first come, first served.
 
+**What you read on GitHub.** org writes two kinds of file into the desk from the ledger
+(`org/board.py`), and a session of the manager commits them with the rest:
+
+- `programs/<program>/graph.md`: the program's tasks as a Mermaid diagram, an arrow from a task
+  to each task that needs its result (`after`), and a table with each task's status (planned,
+  approved, queued, held, running, or how its latest run ended), forecast, what it took and its
+  result in a sentence. A task is a spec whose header names the program: a draft that is not
+  approved yet is "planned".
+- `scoreboard.md`: the budget window; each program's share against what it used; the measure
+  each program's plan states (the first line of `programs/<program>/program.md` that begins
+  "Measure:"); how the forecasts of the window's ended runs held; slot-hours used; what the
+  loop's turns cost.
+
+The pump service writes them once a minute, replacing only a file whose text changed, and
+`org board` writes them now. They hold no time of writing, so a desk with nothing new has
+nothing to commit.
+
 ### Plans
 
 Work that builds on other work is written as several specs, each approved on its own text, and
@@ -872,6 +889,7 @@ org notify test                 send one test message to notify.url
 org loop status|pause [reason]|resume                    the manager's loop
 org machine ls | rm <run>       org pool                   org pump
 org program [--json]            each program's share of the budget window against what it used
+org board                       write each program's graph.md and scoreboard.md into the desk now
 org drain [--wait] [--reason R] [--status]                 org undrain
 org upgrade <ref> | --rollback  install a commit from the default branch, or go back one
 org config get|set <key> [value]                           org sync [run]
