@@ -64,8 +64,9 @@ class Backend:
         """Record on the machine what it needs to know about the node it was placed on."""
         machine["node"] = node
 
-    def provision(self, machine: dict, run_id: str, cfg: dict) -> Transport:
-        """Create the machine if this backend creates machines, and return a way to reach it."""
+    def provision(self, machine: dict, run_id: str, cfg: dict, log=lambda message: None) -> Transport:
+        """Create the machine if this backend creates machines, and return a way to reach it.
+        `log` is the run's log (its dispatch.log, and the dispatcher's output)."""
         raise NotImplementedError
 
     def vet(self, machine: dict, facts: dict, cfg: dict) -> None:

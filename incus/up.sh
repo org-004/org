@@ -2,7 +2,8 @@
 # up.sh: `org up` and `org down`, on the Linux machine that holds everything.
 #
 #   org up                      install this copy of org, make what is missing, start the dashboard
-#   org up --rebuild-template   also build a new template for engineers and switch to it
+#   org up --rebuild-template   also build a new template for engineers, copy it to every remote
+#                               node that answers, and switch to it
 #   org up --slots 6            engineers that may run at once (default 4)
 #   org up --memory 4GiB        each engineer's memory limit: auto (the default), none, or a size
 #   org up --port 9000          the dashboard's port (default 8787)
@@ -50,7 +51,7 @@ while [ $# -gt 0 ]; do
         || die "--memory $memory is not auto, none or a size: write a whole number followed by MiB or GiB, such as 4GiB" ;;
     --port) [ $# -ge 2 ] || die "--port takes a number"; port="$2"; shift 2 ;;
     --owner) [ $# -ge 2 ] || die "--owner takes a GitHub organization or user"; owner="$2"; shift 2 ;;
-    -h|--help) sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option $1 (org up --help)" ;;
   esac
 done
@@ -169,9 +170,47 @@ $failed"
   [ "$(printf '%s\n' "$facts" | sed -n 's/^login=//p')" = no ] || die "template: $name has a login in it; a template must be blank"
   say "template: $name ready ($(printf '%s\n' "$facts" | sed -n 's/^claude=//p'); docker $(printf '%s\n' "$facts" | sed -n 's/^docker=//p'))"
 }
+# Every other node of machines.incus.nodes (a `remote`) takes its engineers from a copy of this
+# machine's template, under the same name. Each node that answers gets one now; a node that does
+# not (stopped, or unreachable) is not started for it: the first run placed there copies it then
+# (org/backends/incus.py, template_on). A copy that fails is removed and said, and is not fatal.
+copy_to_nodes() {
+  local name="$1" nodes node remote got="" skipped="" failed=""
+  nodes=$(get machines.incus.nodes | python3 -c 'import json, re, sys
+try:
+    nodes = json.loads(sys.stdin.read() or "null")
+except ValueError:
+    nodes = None
+for node, entry in sorted((nodes or {}).items() if isinstance(nodes, dict) else []):
+    remote = entry.get("remote") if isinstance(entry, dict) else None
+    if isinstance(remote, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,62}", remote):
+        print(node, remote)')
+  [ -n "$nodes" ] || return 0
+  while read -r node remote; do
+    # A look that does not wait long: a stopped node does not answer at all.
+    if ! timeout 30 incus list --format json "$remote:" "^$name\$" </dev/null >/dev/null 2>&1; then
+      skipped="$skipped $node"
+      say "template: skipped node $node (remote $remote): it does not answer (stopped or unreachable); its first run copies $name there"
+      continue
+    fi
+    say "template: copying $name to node $node (remote $remote)"
+    if inc copy -q "$name" "$remote:$name" --mode relay; then
+      got="$got $node"
+    else
+      inc delete -q -f "$remote:$name" >/dev/null 2>&1 || true   # nothing half copied is left under its name
+      failed="$failed $node"
+      say "template: the copy to node $node failed (above); its first run copies $name there"
+    fi
+  done <<NODES
+$nodes
+NODES
+  say "template: $name is on this machine${got:+ and on node(s)$got}${skipped:+; skipped, not answering:$skipped}${failed:+; copy failed:$failed}"
+}
 if [ -n "$rebuild" ]; then
   new="org-base-$(date +%Y%m%d%H%M%S)"
   build_template "$new"
+  # Copied before the switch, so no run is placed on a node that answered and finds it missing.
+  copy_to_nodes "$new"
   cfg machines.incus.base "\"$new\""
   say "template: engineers are now copies of $new. $base is left as it was; delete it when no run needs it: incus delete $base"
 elif exists "$base"; then

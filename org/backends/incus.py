@@ -19,7 +19,9 @@ the host's in it); the container is the inner one, and this module is what check
 More machines than this one: machines.incus.nodes names each machine whose Incus holds engineers.
 A node without `remote` is this machine; one with `remote` is another machine's Incus, reached as
 a remote of this user's client (`incus remote add <remote> https://<address>:8443`), with a
-template and a build cache of its own that its own `org up` made:
+build cache of its own that its own `org up` made, and a copy of this machine's template:
+`org up --rebuild-template` copies a new one to every node that answers, and a run placed on a
+node that lacks it copies it there first (`template_on`):
 
     "nodes": {"vm": {"slots": 1},
               "w1": {"remote": "w1", "slots": 1, "memory": "auto", "memory_total": "16GiB"}}
@@ -31,9 +33,12 @@ with `machine: incus:<node>`.
 """
 from __future__ import annotations
 
+import fcntl
 import os
 import re
 import shutil
+import time
+from pathlib import Path
 from typing import Dict, List, Optional
 
 from .. import cache, power
@@ -196,6 +201,45 @@ def problems(info: dict) -> List[str]:
     return out
 
 
+def _template_lock(remote: str):
+    """A lock of this user's for copying the template to one remote: every run of this machine is
+    provisioned from here, so two at once on one node wait for each other instead of both copying."""
+    folder = Path.home() / ".cache" / "org"
+    folder.mkdir(parents=True, exist_ok=True)
+    return open(folder / ("template-copy-%s.lock" % remote), "w")
+
+
+def template_on(base: str, node: str, remote: str, log=lambda message: None) -> None:
+    """Make sure a remote node has the template, copying it there from this machine when it has not.
+
+    `org up --rebuild-template` builds a template on this machine only and copies it to the nodes
+    that answer then; a node that was stopped, or added later, gets it here, from its first run.
+    The look is made under the lock, so a run that waited for another's copy finds it done. A copy
+    that fails leaves nothing half made under the template's name, and fails the dispatch."""
+    with _template_lock(remote) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if Incus.info(base, remote=remote) is not None:
+            return
+        if Incus.info(base) is None:
+            raise TransportError("the template container %s does not exist on the remote %s, nor on this machine to copy it "
+                                 "from: `org up --rebuild-template` builds it here and copies it to every node that answers"
+                                 % (base, remote))
+        log("template: %s is not on node %s (remote %s): copying it there from this machine (incus copy %s %s --mode relay)"
+            % (base, node, remote, base, Incus.at(remote, base)))
+        began = time.monotonic()
+        try:
+            Incus.send(base, remote)
+        except TransportError as e:
+            try:
+                if Incus.info(base, remote=remote) is not None:
+                    Incus.delete(base, remote)  # half made by this copy: not a template to copy engineers from
+            except TransportError:
+                pass
+            raise TransportError("the template %s could not be copied from this machine to node %s (remote %s), so no run "
+                                 "starts there until it is: %s" % (base, node, remote, e))
+        log("template: %s copied to node %s in %.0f s" % (base, node, time.monotonic() - began))
+
+
 class IncusBackend(Backend):
     kind = "incus"
     blank = True  # nothing is inherited from the template: the tokens arrive with each run
@@ -261,15 +305,16 @@ class IncusBackend(Backend):
         else:
             machine.pop("remote", None)
 
-    def provision(self, machine: dict, run_id: str, cfg: dict) -> Transport:
+    def provision(self, machine: dict, run_id: str, cfg: dict, log=lambda message: None) -> Transport:
         name = self._own(cfg, machine["name"])
         base = machine.get("base") or self._settings(cfg)["base"]
         remote = machine.get("remote")
         # Asked before anything is made: a setting that is wrong fails the dispatch, not the copy.
         limit = memory_limit(cfg, node=self._limit_node(cfg, machine))
-        if Incus.info(base, remote=remote) is None:
-            raise TransportError("the template container %s does not exist%s: `org up` makes it"
-                                 % (base, (" on the remote %s" % remote) if remote else ""))
+        if remote:
+            template_on(base, machine.get("node") or remote, remote, log)
+        elif Incus.info(base) is None:
+            raise TransportError("the template container %s does not exist: `org up` makes it" % base)
         if limit is None:
             # The record says what the container was given, and it was given no limit.
             limits = machine.pop("limits", None) or {}
@@ -410,10 +455,16 @@ class IncusBackend(Backend):
                 add(False, "node %s (remote %s)" % (node, remote), str(e)[:200],
                     "incus remote add %s https://<address>:8443, with this user's certificate trusted there" % remote)
                 continue
-            found = problems(info) if info else ["missing"]
-            add(not found, "node %s: template `%s`" % (node, s["base"]),
-                "; ".join(found) if found else "%s, isolated" % (info.get("status") or "?").lower(),
-                "`org up` on that machine")
+            if info is None:
+                # Not a fault that stops a run: the first run there copies it from this machine.
+                add(False, "node %s: template `%s`" % (node, s["base"]), "missing",
+                    "its first run copies it from this machine (16 s for 1.6 GB); `org up --rebuild-template` "
+                    "copies a new one to every node that answers", soft=True)
+            else:
+                found = problems(info)
+                add(not found, "node %s: template `%s`" % (node, s["base"]),
+                    "; ".join(found) if found else "%s, isolated" % (info.get("status") or "?").lower(),
+                    "incus delete %s, then a run there copies this machine's" % Incus.at(remote, s["base"]))
             cache.doctor(cfg, add, remote=remote)
         if ((cfg.get("machines") or {}).get("incus") or {}).get("nodes"):
             for node, entry in sorted(nodes.items()):

@@ -161,7 +161,11 @@ The template holds no login at all: a token baked into it would be in every engi
 and on the VM's disk. It is left stopped, because a copy of a stopped container is a clean copy
 and a template that never runs cannot drift; `org up` stops one it finds running.
 `org up --rebuild-template` builds a new one under a dated name and points `machines.incus.base`
-at it, leaving the old one for the runs that were promised it. The template carries no Bazel and no
+at it, leaving the old one for the runs that were promised it. It is built on this machine only;
+every remote node of `machines.incus.nodes` that answers gets a copy before the switch, and a node
+that did not answer (a stopped `w1`) gets one from the first run placed there, under a lock of this
+machine so that two runs at once copy it once (`template_on` in `org/backends/incus.py`). Building
+on each node would take minutes each and could make templates that differ. The template carries no Bazel and no
 build cache settings: see "The build cache" below for why those are written at dispatch.
 
 **The backend acts only on its own containers.** Every action of the Incus backend passes one

@@ -393,9 +393,10 @@ def start(ledger: Ledger, run_id: str, log=print) -> dict:
         ledger.save_run(run_id, record)  # the slot is taken from here on
     meta = ledger.spec_meta(record["spec_id"])
     made = False
+    log = run_log(ledger, run_id, log)
     try:
         log("machine: %s %s%s" % (machine["kind"], machine["name"], (" on " + machine["node"]) if machine.get("node") else ""))
-        tr = backend.provision(machine, run_id, cfg)
+        tr = backend.provision(machine, run_id, cfg, log=log)
         made = True
         record["facts"] = preflight(tr)
         backend.vet(machine, record["facts"], cfg)
@@ -423,6 +424,7 @@ def start(ledger: Ledger, run_id: str, log=print) -> dict:
     except (TransportError, DispatchError, BackendError, OSError) as e:
         record.update(state="dispatch_failed", error=str(e))
         ledger.save_run(run_id, record)
+        log.keep("dispatch failed: %s" % e)  # the dispatcher is told by the error it is raised
         # A machine made for a run that never started holds nothing worth keeping, and one that
         # was refused must not be left running. Only one this attempt made: a machine that was
         # already there under this name is someone's work.
@@ -433,6 +435,25 @@ def start(ledger: Ledger, run_id: str, log=print) -> dict:
                 pass
         raise DispatchError("%s: %s" % (run_id, e))
     return record
+
+
+def run_log(ledger: Ledger, run_id: str, log=print):
+    """What a dispatch says, also kept with the run (runs/<run>/dispatch.log), so that what was done
+    to start it (a template copied to its node, say) can be read after the dispatcher's output is gone."""
+    path = ledger.run_dir(run_id) / "dispatch.log"
+
+    def keep(message: str) -> None:
+        try:
+            with open(path, "a", encoding="utf-8") as f:
+                f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()), message))
+        except OSError:
+            pass
+
+    def both(message: str) -> None:
+        log(message)
+        keep(message)
+    both.keep = keep
+    return both
 
 
 def _boot_id() -> str:

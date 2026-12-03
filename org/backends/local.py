@@ -20,7 +20,7 @@ class LocalBackend(Backend):
                                "so it belongs in a box. Set machines.local.enabled to true in config.json to allow it.")
         return {"kind": "local", "name": "localhost", "home": local.get("home"), "push_token": False, "node": None}
 
-    def provision(self, machine: dict, run_id: str, cfg: dict) -> Transport:
+    def provision(self, machine: dict, run_id: str, cfg: dict, log=lambda message: None) -> Transport:
         return Local(machine.get("home"))
 
     def transport(self, machine: dict, cfg: dict) -> Transport:

@@ -169,6 +169,54 @@ class RebuildTemplate(base.IncusCase):
         self.assertTrue((self.box(new) / "home" / "after").exists(), "the commands after one that failed still run")
         self.assertIsNone(self.base_now())
 
+    def relayed(self):
+        return [c for c in self.calls() if c[0] == "copy" and "relay" in c]
+
+    def remote_box(self, remote, name):
+        return self.root / (".remote-" + remote) / name
+
+    def test_a_new_template_is_copied_to_each_node_that_answers_and_one_that_does_not_is_named(self):
+        self.configure(cache={"enabled": False},
+                       nodes={"vm": {"slots": 1}, "w1": {"remote": "w1", "slots": 1, "memory_total": "8GiB"},
+                              "w2": {"remote": "w2", "slots": 1, "memory_total": "8GiB",
+                                     "power": {"start": ["false"], "stop": ["false"], "idle_stop_min": 20}}})
+        os.environ["FAKE_INCUS_DOWN"] = "w2"  # stopped: it does not answer
+        p = self.up("--rebuild-template")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        new = self.built()
+        self.assertEqual(self.relayed(), [["copy", "-q", new, "w1:" + new, "--mode", "relay"]], "one copy, to the node that answers")
+        self.assertTrue((self.remote_box("w1", new) / "home").is_dir())
+        self.assertEqual((self.remote_box("w1", new) / "state").read_text().strip(), "stopped", "a template stays stopped there too")
+        self.assertFalse(self.remote_box("w2", new).exists())
+        self.assertIn("template: skipped node w2 (remote w2): it does not answer (stopped or unreachable); "
+                      "its first run copies %s there\n" % new, p.stdout)
+        self.assertIn("template: %s is on this machine and on node(s) w1; skipped, not answering: w2\n" % new, p.stdout)
+        # Nothing was asked of w2 but whether it answers: it is not started for this.
+        self.assertEqual([c[0] for c in self.calls() if any(w.startswith("w2:") for w in c)][:1], ["list"])
+        self.assertFalse([c for c in self.calls() if c[0] == "start" and any(w.startswith("w2:") for w in c)])
+        self.assertEqual(self.base_now(), new)
+        self.assertLess(p.stdout.index("template: copying %s to node w1" % new), p.stdout.index("template: engineers are now copies of %s" % new),
+                        "copied before engineers are switched to it")
+
+    def test_a_copy_that_fails_is_said_and_the_new_template_is_still_used(self):
+        self.configure(cache={"enabled": False}, nodes={"vm": {"slots": 1}, "w1": {"remote": "w1", "slots": 1, "memory_total": "8GiB"}})
+        os.environ["FAKE_INCUS_COPY_FAILS"] = "w1"
+        p = self.up("--rebuild-template")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        new = self.built()
+        self.assertEqual(len(self.relayed()), 1)
+        self.assertIn("template: the copy to node w1 failed (above); its first run copies %s there" % new, p.stdout)
+        self.assertIn("template: %s is on this machine; copy failed: w1\n" % new, p.stdout)
+        self.assertFalse(self.remote_box("w1", new).exists())
+        self.assertEqual(self.base_now(), new)
+
+    def test_without_nodes_nothing_is_copied(self):
+        self.configure(cache={"enabled": False})
+        p = self.up("--rebuild-template")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.relayed(), [])
+        self.assertNotIn("is on this machine", p.stdout)
+
     def test_a_setting_of_the_wrong_shape_is_refused_before_anything_is_built(self):
         self.configure(cache={"enabled": False}, template={"packages": ["xvfb; rm -rf /"]})
         p = self.up("--rebuild-template")

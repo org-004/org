@@ -34,7 +34,7 @@ class SshBackend(Backend):
         return {name: {"slots": int(entry["slots"]), "host": entry.get("host")}
                 for name, entry in self._hosts(cfg).items() if entry.get("slots")}
 
-    def provision(self, machine: dict, run_id: str, cfg: dict) -> Transport:
+    def provision(self, machine: dict, run_id: str, cfg: dict, log=lambda message: None) -> Transport:
         return Ssh(machine["name"], machine["host"], machine.get("options"))
 
     def transport(self, machine: dict, cfg: dict) -> Transport:
