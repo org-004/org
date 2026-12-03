@@ -122,7 +122,10 @@ written on the turn's line and in its message:
   or paused, found on two ticks `loop.settle_s` apart. This wakes the manager while other runs
   still run. A run that ended `done` or `partial` beside live ones wakes nothing: that decision
   can wait for the others.
-- `retry`: the last turn failed, and it was the first failure in a row.
+- `retry`: the last turn failed, or was stopped by a signal (an `org upgrade` that restarts the
+  pump, a reboot), and it was the first such end in a row. The retry is given the ended turn's
+  runs again, whatever else of the program is live or queued, and no other program's turn
+  starts before it.
 
 Never sooner than `loop.gap_min` minutes after the last turn ended, never while a turn runs,
 while the loop is paused, at the brake, or when the money for turns is used (below). A time that

@@ -21,8 +21,8 @@ configuration; what bounds the loop is the program's share of the window, `turns
                                        "why": reason, "runs": [run ids concerned],
                                        "detail": str, "log": file name},
                     "reaped": int,                the newest turn whose line `tick` has taken in
-                    "failures": int,              failed turns in a row (an `ok` sets it to 0)
-                    "last_failure": null | str,   why the last failed turn failed, for the next
+                    "failures": int,              turns in a row that failed or were stopped (an `ok` sets it to 0)
+                    "last_failure": null | str,   why the last failed or stopped turn ended so, for the next
                     "paused": null | {"reason": str, "at": wall, "by": "loop" | "hand"},
                     "seen": {run id: signature},  runs whose end (or hold) a turn has been told of
                     "pending": {reason: {"since": wall, "runs": [...]}},  first of two ticks
@@ -94,6 +94,9 @@ PRIORITY = {"retry": 0, "trouble": 1, "settled": 2, "bootstrap": 3, "slot": 4, "
 
 # The outcome of a turn, in its line.
 OUTCOMES = ("ok", "failed", "stopped")
+# The outcomes a turn is taken up again after (`retry`) and that count toward the pause at two in a
+# row: `stopped` is a turn ended by a signal (an upgrade, a restart of the pump, a reboot).
+RETRIED = ("failed", "stopped")
 
 # What a turn may never run, beside what a direct chat may never run (R2). Each command is denied
 # bare and with arguments, in each form a session could type it (`org`, `python3 -m org`, the
@@ -340,9 +343,10 @@ def tick(ledger: Ledger, log=lambda message: None, clock: Optional[Clock] = None
       2. `reap`: take in every turn line newer than `state.reaped`, and a turn whose process is gone
          without a line (it gets a `failed` line, reason "the turn's process ended without a
          line", written here). Each line taken in, once: an `ok` sets `failures` to 0; a
-         `failed` adds one and keeps its reason as `last_failure`; `stopped` changes neither.
-         The answer's `tell` is handed to `tell` once. At two failures in a row the loop pauses
-         itself (`paused.by` "loop", the reason of the second failure) and sends one message:
+         `failed` or a `stopped` adds one and keeps its reason as `last_failure` (a turn ended by
+         a signal is taken up again as a failed one is, and bounded the same way). The answer's
+         `tell` is handed to `tell` once. At two in a row, failed or stopped in any mix, the loop
+         pauses itself (`paused.by` "loop", the reason of the second) and sends one message:
          title `PAUSED_TITLE`, body "<reason through notify.clean>. org talk". The state is
          written as soon as this step is done, so that a later step that fails sends nothing twice.
       3. `notify.flush`, so what step 2 queued leaves now (graph.tick flushes only with a plan).
@@ -509,9 +513,14 @@ def due(ledger: Ledger, state: dict, now: float) -> Optional[dict]:
 
       bootstrap  no turn of it has ever been started. At bootstrap every run of it that has
                  already ended is taken as seen (by `start`): history wakes nothing.
-      retry      the last turn of all was this program's and failed, and `failures` is below two:
-                 1 after a first failure, or 0 when `resume` has lifted the pause that two failures
-                 made, so that the next tick starts a turn. Its runs are the failed turn's as well.
+      retry      the last turn of all was this program's and failed or was stopped (a signal ended
+                 it: an upgrade, a restart of the pump, a reboot), and `failures` is below two: 1
+                 after a first one, or 0 when `resume` has lifted the pause that two in a row made,
+                 so that the next tick starts a turn. Its runs are the ended turn's as well, whatever
+                 else of the program is live or queued. While a retry waits for its program's gap,
+                 no other program's turn starts: one would make the line no longer the newest, and
+                 the retry, with the runs it carries, would be lost. (A program with no room is not
+                 waited for.)
       trouble    a run not in `seen` has ended `failed` or `stopped`, or is `dispatch_failed`, or
                  is queued and `held` or `paused`; found on two ticks at least `loop.settle_s`
                  apart (`pending["trouble"].since`); the condition gone on a tick clears it.
@@ -557,6 +566,9 @@ def due(ledger: Ledger, state: dict, now: float) -> Optional[dict]:
                                 for r, (_, kind, sig) in runs.items()),
     }
     found, no_room = [], {}
+    newest = max(lines, key=lambda line: line["turn"]) if lines else None
+    owed = _line_program(newest) if named and newest and newest.get("outcome") in RETRIED \
+        and int(state.get("failures") or 0) < 2 and _line_program(newest) in keys else None
     for i, key in enumerate(keys or [""]):
         mine = {r: v for r, v in runs.items() if not named or owner.get(r) == key}
         got = _due_one(ledger, state, now, key, named, mine, lines, used, world)
@@ -572,6 +584,8 @@ def due(ledger: Ledger, state: dict, now: float) -> Optional[dict]:
         state["no_room"] = no_room
     else:
         state.pop("no_room", None)
+    if owed is not None and owed not in no_room and not any(f[3]["program"] == owed for f in found):
+        return None  # the owed retry waits for its gap, and nothing starts before it
     return min(found, key=lambda f: f[:3])[3] if found else None
 
 
@@ -633,10 +647,11 @@ def _due_one(ledger: Ledger, state: dict, now: float, key: str, named: bool, run
         end = min(end, now)
     if end is not None and now - end < float(setting(ledger, "gap_min")) * 60:
         return None
-    if is_newest and last.get("outcome") == "failed" and int(state.get("failures") or 0) < 2:
+    if is_newest and last.get("outcome") in RETRIED and int(state.get("failures") or 0) < 2:
         told = [r for r in last.get("runs") or [] if r in runs]
+        how = "was stopped by a signal" if last.get("outcome") == "stopped" else "failed"
         return {"why": "retry", "runs": told + [r for r in unseen if r not in told],
-                "detail": "turn %d failed: %s" % (last["turn"], last.get("reason") or "no reason was recorded")}
+                "detail": "turn %d %s: %s" % (last["turn"], how, last.get("reason") or "no reason was recorded")}
     for reason, these, words in (("trouble", trouble, "ended badly or is held"),
                                  ("settled", ended, "ended" if named else "ended, and nothing runs")):
         if not holds[reason]:
@@ -802,7 +817,10 @@ def reap(ledger: Ledger, state: dict, now: float) -> None:
         # history, not news, and are not taken in a second time.
         state["reaped"] = max([0] + [line["turn"] for line in turns(ledger)])
     reaped = int(state.get("reaped") or 0)
+    before, previous = None, None  # `previous`: the outcome of the manager's line before this one, for the pause's words
     for line in sorted(turns(ledger), key=lambda line: line["turn"]):
+        if not _is_audit(line):
+            previous, before = before, line.get("outcome")
         if line["turn"] <= reaped:
             continue
         reaped = line["turn"]
@@ -815,11 +833,15 @@ def reap(ledger: Ledger, state: dict, now: float) -> None:
             answer = line.get("answer") if isinstance(line.get("answer"), dict) else {}
             if isinstance(answer.get("tell"), str) and answer["tell"].strip():
                 tell(ledger, line["turn"], answer["tell"], now)
-        elif outcome == "failed":
+        elif outcome in RETRIED:  # failed, or stopped by a signal: counted alike
             state["failures"] = int(state.get("failures") or 0) + 1
-            state["last_failure"] = "turn %d: %s" % (line["turn"], line.get("reason") or "no reason was recorded")
+            why = line.get("reason") or "no reason was recorded"
+            state["last_failure"] = "turn %d: %s" % (line["turn"], why)
+            if outcome == "failed" and previous != "stopped":
+                reason = "two turns in a row failed; the last, turn %d: %s" % (line["turn"], why)
+            else:
+                reason = "two turns in a row failed or were stopped; the last, turn %d (%s): %s" % (line["turn"], outcome, why)
             if state["failures"] >= 2 and not state.get("paused"):
-                reason = "two turns in a row failed; the last, turn %d: %s" % (line["turn"], line.get("reason") or "no reason was recorded")
                 state["paused"] = {"reason": reason, "at": now, "by": "loop"}
                 tail = ". org talk"
                 body = notify.clean(reason, max(notify.BODY_MAX - len(tail), 1)) + tail
@@ -1192,7 +1214,8 @@ def message(ledger: Ledger, running: dict, now: float) -> str:
       - the last three turns of the same program (when, why, cost, outcome, `did`) and when the
         last asked to be woken;
       - the paths of the desk's `directives/`, `library/` and journal;
-      - after a failed turn, why it failed (`state.last_failure`).
+      - after a failed turn, why it failed (`state.last_failure`); after a turn stopped by a signal,
+        that it was stopped and the reason its line records.
 
     Everything an engineer or a model wrote (reports, reviews, `did`, `tell`, a failure's reason
     that quotes a session) stands in a fence (`review._fenced`) and is called data. A section that
@@ -1240,7 +1263,12 @@ def message(ledger: Ledger, running: dict, now: float) -> str:
                  "- the library: `%s/` (README.md is its index)\n- the journal: `%s/` (today's file is `%s.md`)" % (
                      ledger.desk / "directives", ledger.desk / "library", journal, time.strftime("%Y-%m-%d", lt)))
     last = _last_line(ledger)
-    if last and last.get("outcome") == "failed":
+    if last and last.get("outcome") == "stopped":
+        parts.append("## The last turn was stopped by a signal\n\nTurn %d did not fail: its process was told to end (an upgrade, a restart "
+                     "of the pump, a reboot or a person) before it gave its answer, and what it had done may be unfinished. "
+                     "The runs it was woken for are given again above. What org recorded (data):\n\n%s" % (
+                         last["turn"], _fenced(str(last.get("reason") or "no reason was recorded"))))
+    elif last and last.get("outcome") == "failed":
         failure = read_state(ledger).get("last_failure") or "turn %d: %s" % (last["turn"], last.get("reason") or "no reason was recorded")
         parts.append("## The last turn failed\n\nWhy, as org recorded it (data):\n\n" + _fenced(str(failure)))
     parts.append("## Your answer\n\nEnd the turn with the structured answer: `did`, a list of plain sentences saying what this turn did; "
@@ -1543,7 +1571,7 @@ def pause(ledger: Ledger, reason: str = "", by: str = "hand") -> dict:
 
 def resume(ledger: Ledger) -> dict:
     """`org loop resume`: lift any pause and set `failures` to 0, so the next due tick may start a
-    turn: after the loop's own pause the last turn failed, and that makes `retry` due at once
+    turn: after the loop's own pause the last turn failed or was stopped, and that makes `retry` due at once
     (see `due`). Takes the lock as `pause` does. Returns the state."""
     with _lock(ledger, wait=10) as got:
         if not got:

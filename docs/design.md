@@ -1093,7 +1093,7 @@ only for a reason, which the turn's line records: `bootstrap` (no turn has ever 
 time the last turn named has passed, or it named none, nothing is live or queued, and
 `loop.idle_wake_h` has passed); `settled` (a run has ended since the last turn began and nothing is
 live, or queued and able to start); `trouble` (a run ended `failed` or `stopped`, a dispatch failed,
-or a queued run became held or paused); `retry` (the first failed turn in a row). The reasons are
+or a queued run became held or paused); `retry` (the first failed or stopped turn in a row). The reasons are
 few because a turn costs dollars from the same weekly limit as the engineers, and a turn for every
 run that ended would spend them on decisions that can wait: a run that ends `done` or `partial`
 beside a live one wakes nothing. `settled` and `trouble` are found on two ticks at least
@@ -1107,6 +1107,15 @@ its process ends without leaving a line. The next turn is told why. After two fa
 the loop pauses itself, sends one message and starts nothing until `org loop resume`: a turn that
 fails the same way a third time would only spend money to learn it again, and nobody is there to
 look. A pause by hand is `org loop pause`; a running turn is left to end.
+
+A turn whose process is told to end (SIGTERM: `org upgrade` restarting the pump, a reboot) writes
+the outcome `stopped`. Until task 114 nothing took such a turn up again, and the runs it had been
+woken for were already marked seen: turn 34, ended by the upgrade it ran, left 88.6 hours idle
+with budget left. A `stopped` turn is now retried as a failed one is, with its runs, and counts
+with failures toward the pause at two in a row, so a turn that is ended every time cannot spin.
+While the retry waits out `loop.gap_min`, no other program's turn starts, since that would make
+the stopped line no longer the newest and lose the retry. The next turn's message says the last
+was stopped by a signal, not that it failed.
 
 **Two numbers bound it (R12).** Both are the owner's, set with `org config set`. The brake,
 `graph.pause_above_weekly_pct`: at or above it no turn starts, and `org approve`, `org dispatch`
