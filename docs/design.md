@@ -88,7 +88,7 @@ These are the decisions the rest follows from.
 | `runner.py` | engineer | the three phases, recovery, caps, status |
 | `stream.py` | engineer | read the CLI's event stream: spend, activity, limit state |
 | `schemas.py`, `prompts/` | engineer | what each turn must return, and the engineer's instructions |
-| `bin/org`, `incus/` | the VM | the wrapper, `org up` and `org down`, the template's setup and the build cache's (`cache.sh`) |
+| `bin/org`, `incus/` | the VM | the wrapper, `org up` and `org down`, the template's setup (`bootstrap.sh`, with the installation's own tools from `machines.incus.template` through `template_env.py`) and the build cache's (`cache.sh`) |
 | `docker/` | | the Docker plugin's image and host script; unmaintained |
 
 The engineer's side is the same package: dispatch copies it into the run directory, so a run

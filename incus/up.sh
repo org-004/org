@@ -120,6 +120,11 @@ case "$(get manager.model)" in ""|null) cfg manager.model '"fable"'; cfg manager
 base=$(get machines.incus.base | tr -d '"'); base=${base:-org-base}
 prefix=$(get machines.incus.prefix | tr -d '"'); prefix=${prefix:-org-eng-}
 case "$base" in "$prefix"*) die "the template \`$base\` starts with the engineers' prefix \`$prefix\`" ;; esac
+# The installation's own tools for the template (machines.incus.template: apt packages and setup
+# commands), as shell lines written above bootstrap.sh in step 4. Nothing configured is nothing
+# written. A setting of the wrong shape is refused here, before anything is built.
+template_env=$(get machines.incus.template | python3 "$rel/incus/template_env.py") \
+  || die "machines.incus.template cannot be built from (above); fix it with \`org config set machines.incus.template ...\`"
 # The build cache (step 5). The prefix marks what a run may be asked to delete, and the cache is never that.
 cache_on=$(get machines.incus.cache.enabled)
 if [ "$cache_on" != false ]; then
@@ -144,7 +149,7 @@ for c in json.load(sys.stdin):
     if c.get("name") == sys.argv[1]: print(c.get("status") or "?")' "$1"; }
 exists() { [ -n "$(status_of "$1")" ]; }
 build_template() {
-  local name="$1" facts
+  local name="$1" facts failed
   say "template: building $name (a few minutes)"
   inc init -q images:debian/13 "$name" -c security.nesting=true
   # Its network card: a port the other engineers' containers cannot reach, and an address it cannot change.
@@ -152,10 +157,15 @@ build_template() {
   inc start -q "$name"
   incus exec "$name" -T -- sh -c 'for i in $(seq 1 60); do ip -4 -o addr show scope global 2>/dev/null | grep -q inet && exit 0; sleep 0.5; done; exit 1' </dev/null \
     || die "template: $name got no network address"
-  facts=$(incus exec "$name" -T -- sh -s < "$rel/incus/bootstrap.sh") || die "template: the bootstrap did not finish in $name"
+  facts=$( { [ -z "$template_env" ] || printf '%s\n' "$template_env"; cat "$rel/incus/bootstrap.sh"; } | incus exec "$name" -T -- sh -s) \
+    || die "template: the bootstrap did not finish in $name"
   inc stop -q "$name"
   missing=$(printf '%s\n' "$facts" | sed -n 's/^missing=//p')
   [ -z "$missing" ] || die "template: $name is missing $missing"
+  # A package or command the installation named that did not finish: a template without it is not used.
+  failed=$(printf '%s\n' "$facts" | sed -n 's/^failed=/  /p')
+  [ -z "$failed" ] || die "template: $name is not used: these from machines.incus.template did not finish:
+$failed"
   [ "$(printf '%s\n' "$facts" | sed -n 's/^login=//p')" = no ] || die "template: $name has a login in it; a template must be blank"
   say "template: $name ready ($(printf '%s\n' "$facts" | sed -n 's/^claude=//p'); docker $(printf '%s\n' "$facts" | sed -n 's/^docker=//p'))"
 }

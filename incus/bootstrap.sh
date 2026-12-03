@@ -32,6 +32,32 @@ if ! have claude; then
   curl -fsSL https://claude.ai/install.sh | bash >/dev/null 2>&1 || note "bootstrap: Claude Code did not install"
 fi
 
+# ---- the installation's own tools (machines.incus.template in config.json)
+# `org up` writes ORG_TEMPLATE_PACKAGES (apt packages, one word each) and ORG_TEMPLATE_SETUP
+# (shell commands, one a line) above this script when the installation names any
+# (incus/template_env.py); with neither, nothing here runs. Each package or command that does
+# not finish is a `failed=` fact, and `org up` refuses the template. This comes before the
+# machine id is blanked below: a package may write one.
+if [ -n "${ORG_TEMPLATE_PACKAGES:-}" ]; then
+  note "installing the installation's packages: $ORG_TEMPLATE_PACKAGES"
+  apt-get update -qq >/dev/null 2>&1 || note "bootstrap: apt-get update did not finish"
+  # shellcheck disable=SC2086  # one word a package, as template_env.py checked
+  if ! apt-get install -y -qq $ORG_TEMPLATE_PACKAGES >/dev/null 2>&1; then
+    # apt installs all or none: one at a time, to name each that does not install.
+    for p in $ORG_TEMPLATE_PACKAGES; do
+      apt-get install -y -qq "$p" >/dev/null || { note "bootstrap: package $p did not install"; say "failed=package $p"; }
+    done
+  fi
+fi
+if [ -n "${ORG_TEMPLATE_SETUP:-}" ]; then
+  printf '%s\n' "$ORG_TEMPLATE_SETUP" | while IFS= read -r cmd; do
+    [ -n "$cmd" ] || continue
+    note "running: $cmd"
+    sh -ec "$cmd" </dev/null >&2 || { note "bootstrap: command did not finish: $cmd"; say "failed=command $cmd"; }
+  done
+fi
+# ---- end of the installation's own tools
+
 # Claude Code's settings for an engineer: no attribution lines, no memory carried between
 # engineers, and no MCP servers or claude.ai connectors. An engineer is root here and could
 # undo the last part; what keeps it from the person's accounts is that the token it is given
