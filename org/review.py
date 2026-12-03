@@ -92,6 +92,26 @@ def _fenced(body: str) -> str:
     return "%s\n%s\n%s" % (fence, body.rstrip("\n"), fence)
 
 
+def fit(answer):
+    """The answer with a reason longer than REASON_MAX and each note longer than NOTE_MAX cut to
+    its limit, the last character an ellipsis; anything that is not such an answer unchanged.
+    A model does not count characters: two reviews of run 090 (2026-12-02) wrote a note of 616
+    characters against 600, and the three runs that waited were held for it."""
+    if not isinstance(answer, dict):
+        return answer
+
+    def cut(text, most):
+        return text if not isinstance(text, str) or len(text) <= most else text[:most - 1].rstrip() + "\u2026"
+
+    fitted = dict(answer)
+    if "reason" in fitted:
+        fitted["reason"] = cut(fitted["reason"], REASON_MAX)
+    if isinstance(fitted.get("notes"), list):
+        fitted["notes"] = [dict(e, note=cut(e["note"], NOTE_MAX)) if isinstance(e, dict) and "note" in e else e
+                           for e in fitted["notes"]]
+    return fitted
+
+
 def check(answer, waiting: List[str]) -> List[str]:
     """Why an answer cannot be used, [] when it can: `schemas.problems` against `schemas.REVIEW`;
     a reason longer than REASON_MAX or empty; and for `continue`, a note missing for a spec in
@@ -253,9 +273,10 @@ def run(ledger: Ledger, run_id: str, attempt: int = 1) -> int:
     elif got["answer"] is None:
         kind = "error"
     else:
-        problems = check(got["answer"], graph.waiters(ledger, spec_id))
+        fitted = fit(got["answer"])
+        problems = check(fitted, graph.waiters(ledger, spec_id))
         kind = "invalid" if problems else "answer"
-        answer = got["answer"] if kind == "answer" else None
+        answer = fitted if kind == "answer" else None
     write_json(outcome_path(ledger, run_id), {"attempt": attempt, "kind": kind, "answer": answer, "problems": problems,
                                               "error": got["error"], "cost_usd": got["cost_usd"], "at": now()})
     return 0

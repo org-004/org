@@ -250,6 +250,23 @@ class TheCheck(ReviewCase):
 
 
 class TheOutcome(ReviewCase):
+    def test_a_note_or_reason_a_little_too_long_is_cut_not_refused(self):
+        run_id = self.finish()
+        long_answer = {"verdict": "continue", "reason": "r" * (review.REASON_MAX + 9),
+                       "notes": [{"spec": "002-second", "note": "n" * (review.NOTE_MAX + 16)}]}
+        self.script({"structured": long_answer, "cost": 0.4}, key="review:" + run_id)
+        self.assertEqual(review.run(self.ledger, run_id, 1), 0)
+        got = review.outcome(self.ledger, run_id, 1)
+        self.assertEqual(got["kind"], "answer", got["problems"])
+        self.assertEqual(len(got["answer"]["reason"]), review.REASON_MAX)
+        self.assertEqual(len(got["answer"]["notes"][0]["note"]), review.NOTE_MAX)
+        self.assertTrue(got["answer"]["notes"][0]["note"].endswith("\u2026"))
+
+    def test_fit_leaves_a_short_answer_and_a_non_answer_alone(self):
+        self.assertEqual(review.fit(GOOD_ANSWER), GOOD_ANSWER)
+        self.assertIsNone(review.fit(None))
+        self.assertEqual(review.fit({"verdict": "pause", "reason": 5}), {"verdict": "pause", "reason": 5})
+
     def test_a_good_answer_is_written_whole_with_its_cost(self):
         run_id = self.finish()
         self.script({"structured": GOOD_ANSWER, "cost": 0.7}, key="review:" + run_id)
