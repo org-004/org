@@ -430,13 +430,87 @@ class TwoFailuresInARow(LoopCase):
             self.assertEqual(self.launches, [1, 2, 3])
             self.assertIn("The last turn failed", loop.message(self.ledger, self.loop_state()["running"], self.now))
 
-    def test_a_stopped_turn_is_not_counted_as_a_failure(self):
+    def test_a_stopped_turn_counts_with_a_failure_and_the_two_in_a_row_pause_the_loop(self):
+        # Until task 114 a stopped turn was not counted and nothing was due after it (turn 34 left 88.6 h idle).
         self.assertEqual(self.tick(), "bootstrap")
         self.end_turn("failed", reason="no answer")
         self.assertEqual(self.tick(6), "retry")
         self.end_turn("stopped", reason="the turn's process was told to end (SIGTERM)")
         self.assertIsNone(self.tick(6))
+        state = self.loop_state()
+        self.assertEqual((state["failures"], state["paused"]["by"]), (2, "loop"))
+        self.assertEqual(state["paused"]["reason"],
+                         "two turns in a row failed or were stopped; the last, turn 2 (stopped): the turn's process was told to end (SIGTERM)")
+        alerts = [json.loads(x) for x in notify.alerts_path(self.ledger).read_text().splitlines() if x.strip()]
+        self.assertEqual([a["kind"] for a in alerts], ["loop_paused"])
+        for minutes in (6, 600):
+            self.assertIsNone(self.tick(minutes))
+        self.assertEqual(self.launches, [1, 2], "no third turn")
+
+    def test_a_stopped_turn_is_taken_up_again_with_its_runs_whatever_is_live_or_queued_and_told_it_was_stopped(self):
+        self.assertEqual(self.tick(), "bootstrap")
+        self.end_turn()
+        self.now += 6 * 60
+        done = self.made("done")
+        self.tick()
+        self.assertEqual(self.tick(3), "settled")
+        live, queued = self.made("executing"), self.made("queued")
+        self.end_turn("stopped", reason="the turn's process was told to end (SIGTERM), and ended its session")
+        self.assertIsNone(self.tick(4), "loop.gap_min applies to it")
+        self.assertEqual(self.tick(1.5), "retry")
+        running = self.loop_state()["running"]
+        self.assertEqual(running["runs"], [done], "the stopped turn's runs, though they were seen when it started")
+        self.assertEqual(running["detail"], "turn 2 was stopped by a signal: the turn's process was told to end (SIGTERM), and ended its session")
+        self.assertEqual(self.loop_state()["failures"], 1)
+        text = loop.message(self.ledger, running, self.now)
+        self.assertIn("## The last turn was stopped by a signal\n\nTurn 2 did not fail", text)
+        self.assertIn("told to end (SIGTERM), and ended its session", text[text.index("## The last turn was stopped"):])
+        self.assertNotIn("The last turn failed", text)
+        self.assertIn("### Run `%s`" % done, text)
+        self.assertNotIn(live, running["runs"] + [queued])
+        # An ok turn resets the count: a second stop later is taken up again, not paused.
+        self.end_turn()
+        self.assertEqual(self.loop_state()["failures"], 1, "taken in at the next tick")
+        self.assertIsNone(self.tick())
+        self.assertEqual(self.loop_state()["failures"], 0)
+        self.assertIsNone(self.tick(60), "the queued run is still there: no heartbeat")
+        self.update(live, state="failed", final=True)
+        self.tick()
+        self.assertEqual(self.tick(3), "trouble")
+        self.end_turn("stopped", reason="the turn's process was told to end (SIGTERM)")
+        self.assertEqual(self.tick(6), "retry")
+        self.assertEqual(self.loop_state()["running"]["runs"], [live])
         self.assertEqual((self.loop_state()["failures"], self.loop_state().get("paused")), (1, None))
+
+    def test_a_failure_then_a_stop_or_a_stop_then_a_failure_pause_the_loop_and_resume_retries_the_stop(self):
+        self.assertEqual(self.tick(), "bootstrap")
+        self.end_turn("stopped", reason="the turn's process was told to end (SIGTERM)")
+        self.assertEqual(self.tick(6), "retry")
+        self.end_turn("failed", reason="the session gave no structured answer")
+        self.assertIsNone(self.tick(6))
+        self.assertEqual(self.loop_state()["paused"]["reason"],
+                         "two turns in a row failed or were stopped; the last, turn 2 (failed): the session gave no structured answer")
+        loop.resume(self.ledger)
+        self.assertEqual(self.tick(), "retry")
+        self.end_turn("stopped", reason="the turn's process was told to end (SIGTERM)")
+        self.assertEqual(self.tick(6), "retry", "after resume the count starts again: one stop, not paused")
+        self.assertEqual((self.loop_state()["failures"], self.loop_state().get("paused")), (1, None))
+        self.assertIn("The last turn was stopped by a signal", loop.message(self.ledger, self.loop_state()["running"], self.now))
+        self.end_turn("stopped", reason="the turn's process was told to end (SIGTERM)")
+        self.assertIsNone(self.tick(6))
+        self.assertEqual(self.loop_state()["paused"]["by"], "loop", "two stops in a row pause it as two failures do")
+        self.assertEqual(self.launches, [1, 2, 3, 4])
+
+    def test_a_hand_pause_holds_the_retry_of_a_stopped_turn_until_resume(self):
+        self.assertEqual(self.tick(), "bootstrap")
+        loop.pause(self.ledger, "the owner is upgrading", by="hand")
+        self.end_turn("stopped", reason="the turn's process was told to end (SIGTERM)")
+        for minutes in (6, 600):
+            self.assertIsNone(self.tick(minutes))
+        self.assertEqual((self.loop_state()["failures"], self.loop_state()["paused"]["by"]), (1, "hand"))
+        loop.resume(self.ledger)
+        self.assertEqual(self.tick(), "retry")
+        self.assertEqual(self.launches, [1, 2])
 
     def test_a_hand_pause_holds_until_resume_and_a_running_turn_is_left_to_end(self):
         self.assertEqual(self.tick(), "bootstrap")
@@ -662,6 +736,43 @@ class ATurnForEachProgram(LoopCase):
         self.end_turn()
         self.assertEqual(self.tick(), "settled")
         self.assertEqual((self.running()["program"], self.running()["runs"]), ("big", [done]))
+
+    def test_a_stopped_turn_of_one_program_is_taken_up_again_with_its_runs_before_the_other_is_woken(self):
+        self.boot_both()
+        done = self.made("done", program="big")
+        self.tick()
+        self.assertEqual(self.tick(3), "settled")
+        self.assertEqual((self.running()["program"], self.running()["runs"]), ("big", [done]))
+        live, queued = self.made("executing", program="big"), self.made("queued", program="big")
+        ended = self.made("done", program="small")
+        self.end_turn("stopped", reason="the turn's process was told to end (SIGTERM), and ended its session")
+        self.assertIsNone(self.tick())
+        self.assertIn("settled:small", self.loop_state()["pending"])
+        self.assertIsNone(self.tick(3), "small has settled and its gap passed long ago, but big's retry is owed first")
+        self.assertEqual(self.tick(2.5), "retry")
+        running = self.running()
+        self.assertEqual((running["program"], running["runs"]), ("big", [done]))
+        self.assertIn("was stopped by a signal", running["detail"])
+        self.assertIn("## The last turn was stopped by a signal", loop.message(self.ledger, running, self.now))
+        self.assertNotIn(live, running["runs"])
+        self.assertNotIn(queued, running["runs"])
+        self.end_turn()
+        self.assertEqual(self.tick(), "settled", "small is woken in its order, after the retry")
+        self.assertEqual((self.running()["program"], self.running()["runs"]), ("small", [ended]))
+        self.assertEqual(self.launches, [1, 2, 3, 4, 5])
+
+    def test_a_retry_owed_to_a_program_with_no_room_does_not_hold_the_other_back(self):
+        self.boot_both()
+        done = self.made("done", program="big")
+        self.tick()
+        self.assertEqual(self.tick(3), "settled")
+        ended = self.made("done", program="small")
+        self.end_turn("stopped", reason="the turn's process was told to end (SIGTERM)")
+        with mock.patch.object(loop, "room", lambda ledger, now, key, used, lines=None: "its money is used" if key == "big" else ""):
+            self.tick()
+            self.assertEqual(self.tick(6), "settled")
+        self.assertEqual((self.running()["program"], self.running()["runs"]), ("small", [ended]))
+        self.assertNotIn(done, self.running()["runs"])
 
     def test_a_free_slot_is_offered_to_the_other_program_once_after_a_run_ended(self):
         self.boot_both()
