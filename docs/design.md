@@ -903,6 +903,28 @@ a freed slot waited for its sibling and for the one manager's attention.
   nothing until a page is read; sending only the named ones would leave an engineer that cannot
   ask without the page it turns out to need.
 
+### A durable copy of the ledger
+
+The ledger is the only record of what was spent and learned, and it lives on one disk. `org/store.py`
+copies it to a Postgres database (a free Supabase project) from the pump service, once a minute.
+
+- **One direction.** org writes and never reads back. The ledger stays the truth; the database is
+  what a dashboard reads and what is left when the machine is gone. A database that is down costs
+  nothing but a log line.
+- **`psql`, not a driver.** org has no dependency beyond the standard library, and a Postgres
+  wire client is not a thing to write for this. The script goes to `psql` on standard input, the
+  password in its environment.
+- **Literals, not parameters.** `psql -f -` takes no parameters, so each value is written as a
+  literal of its column's type by one function (`lit`): text with its quotes doubled (standard
+  strings, where a backslash is itself), numbers only from numbers, times only through
+  `to_timestamp(<float>)`. What an engineer wrote into a report cannot become SQL.
+- **Changed rows only.** `store.json` keeps a hash of every row sent; a row is sent again when
+  its hash differs. The two large sources, a run's `machine.jsonl` and `events.jsonl`, only grow,
+  so they are read from a byte offset and a bounded number of lines a pass.
+- **Closed by default.** Every table has row level security and no policy. The writer connects
+  as the tables' owner; the project's public keys can do nothing until a policy says otherwise.
+- **The address is a secret** and is kept as the tokens are: in `/run/org`, in memory.
+
 ## Confining the manager
 
 The manager must be able to read everything and run anything, and change nothing that matters.

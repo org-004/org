@@ -79,6 +79,11 @@ def one_pass(ledger: Ledger, log: Callable[[str], None] = lambda message: None) 
         from . import manager
 
         manager.record_chats_due(ledger)
+        # What the ledger knows, copied to the database that outlives this machine: once a minute,
+        # only the rows that changed, and only where a database is configured.
+        from . import store
+
+        store.sync_due(ledger, log)
         return None
     except Exception as e:  # noqa: BLE001
         return "%s: %s" % (type(e).__name__, e)

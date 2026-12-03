@@ -15,7 +15,7 @@ from typing import List, Tuple
 from . import backends, budget, dispatch, login, loop, manager, notify, secrets
 from .ledger import Ledger
 from .manager import launch_env
-from .util import fmt_usd, now
+from .util import fmt_clock, fmt_usd, now
 
 BIN = Path(__file__).resolve().parent.parent / "bin" / "org"
 
@@ -106,8 +106,25 @@ def checks(ledger: Ledger) -> List[Tuple[str, str, str, str]]:
     rows.append(("ok", "weekly limit", found, ""))
     add(*notify.doctor_row(cfg), soft=True)
     _program_rows(ledger, add)
+    _store_row(ledger, add)
     _loop_rows(ledger, cfg, add)
     return rows
+
+
+def _store_row(ledger: Ledger, add) -> None:
+    """The `store` row: off, or the database the ledger is copied to, and what stops the copying."""
+    from . import store
+
+    st = store.status(ledger)
+    if not st["on"] and not st["problem"]:
+        add(True, "store", "off: the ledger is kept on this machine only (no %s)" % st["env_file"])
+        return
+    if st["problem"]:
+        add(False, "store", st["problem"], "see the README, \"A durable copy\"", soft=True)
+        return
+    found = "%d row(s) copied, last at %s" % (st["rows"], fmt_clock(st["last_ok_at"])) if st["last_ok_at"] else "nothing copied yet"
+    add(not st["last_error"], "store", found if not st["last_error"] else found + "; last error: " + st["last_error"],
+        "`org store --sync` shows what the database answers" if st["last_error"] else "", soft=True)
 
 
 def _program_rows(ledger: Ledger, add) -> None:

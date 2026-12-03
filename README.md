@@ -898,6 +898,7 @@ org machine ls | rm <run>       org pool                   org pump
 org program [--json]            each program's share of the budget window against what it used
 org board                       write each program's graph.md and scoreboard.md into the desk now
 org chats [--days N] [--json]   the chats held in the desk on this machine and what each cost
+org store [--sync] [--json]     the database the ledger is copied to; --sync copies what changed now
 org drain [--wait] [--reason R] [--status]                 org undrain
 org upgrade <ref> | --rollback  install a commit from the default branch, or go back one
 org config get|set <key> [value]                           org sync [run]
@@ -998,7 +999,8 @@ on the Mac (the org-host repository; nothing of this one):
   the Keychain               the two tokens
 
 in the VM, as the org user:
-  /run/org/                  claude-token and github-token, in memory, readable by org alone
+  /run/org/                  claude-token and github-token, in memory, readable by org alone;
+                             supabase.env too, where the ledger is copied to a database
   ~/.org/                    the ledger
     desk/drafts/<spec>.md    specs under refinement      (the manager may write here)
     desk/projects/<name>.md  project briefs
@@ -1009,6 +1011,8 @@ in the VM, as the org user:
     runs/<run>/mirror/       status.json, plan.frozen.md, report.md, actuals.json, events.jsonl,
                              runner.log (the last 5 MB, copied when the machine is deleted)
     budget.json              weekly-limit readings
+    store.json               what was copied to the database: a hash of each row sent, and how far
+                             into each run's machine.jsonl and events.jsonl the copy has read
     drain.json               there while a drain is in force
     graph.json               there once a spec with `after` was dispatched: this ledger has a plan
     alerts.jsonl             every pause, automatic retry and resume, one line each
@@ -1026,6 +1030,41 @@ in an engineer's container (org-eng-<run>), as its root:
   /etc/bazel.bazelrc         only when the build cache was reachable: four settings, written at dispatch
   tmux session org-<run>     the runner's live feed
 ```
+
+## A durable copy
+
+The ledger is files on one machine, and it goes with that machine. Where a database is
+configured, the pump copies what the ledger knows to it once a minute, so that the history
+outlives the machine and something other than this machine can read it. org never reads the
+database back, and nothing waits for it: a database that cannot be reached is logged once, shown
+by `org doctor`, and the rows are sent when it answers again.
+
+- **Where.** A file `supabase.env` beside the two tokens (`/run/org`, in memory, readable by
+  `org` alone), or the file `store.env_file` names. It holds KEY=VALUE lines, of which
+  `SUPABASE_DB_URL` is used: `postgresql://user:password@host:port/database`, for a Supabase
+  project the session pooler's address. No file means no copy, and the file beside the tokens
+  is used only by the ledger in the user's home: a ledger anywhere else must name its file. The password is given to `psql`
+  in its environment and is never written to the ledger, a log or a command line.
+- **How.** `psql` (Debian's `postgresql-client`), because org itself is standard library only.
+  One script a pass, in one transaction.
+- **What.** Tables in `public`: `org_runs` (state, cost, cost by model, forecast, times, result,
+  the machine's summary), `org_tasks` (each task of a program with its status and what it took),
+  `org_turns`, `org_sessions` (turns, reviews, questions and chats, with their cost),
+  `org_programs` (each program's share against its use in a budget window, and its measure),
+  `org_samples` (what each run's machine measured, about one row a minute), `org_calls` (each
+  model request of a run: its model and what it read), and `org_heartbeat`. A row is sent when
+  its content changed. Samples and calls are read from where the last copy ended, at most 6,000
+  lines a pass, so the history of an old ledger arrives over the first hour.
+- **What is not there.** The transcripts themselves (`events.jsonl`) stay on the machine. A
+  request's output tokens are not in `org_calls`: the stream reports them as they stood when the
+  answer began, which is a fraction of the truth, so a run's output and cost are `org_runs`'.
+- **Who can read it.** Each table has row level security enabled and no policy, so a project's
+  public keys read and write nothing. A dashboard that is to read them needs a policy of its own.
+- **The heartbeat** is written at least every ten minutes, which also keeps a free Supabase
+  project from being paused for a week without activity.
+
+`org store` says whether the copy is on, how many rows were sent and when; `org store --sync`
+copies now and prints what the database answered.
 
 ## The dashboard
 
