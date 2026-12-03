@@ -2,7 +2,8 @@
 # up.sh: `org up` and `org down`, on the Linux machine that holds everything.
 #
 #   org up                      install this copy of org, make what is missing, start the dashboard
-#   org up --rebuild-template   also build a new template for engineers and switch to it
+#   org up --rebuild-template   also build a new template for engineers, switch to it and copy it to
+#                                the remote nodes that answer (it names those it skipped)
 #   org up --slots 6            engineers that may run at once (default 4)
 #   org up --memory 4GiB        each engineer's memory limit: auto (the default), none, or a size
 #   org up --port 9000          the dashboard's port (default 8787)
@@ -50,7 +51,7 @@ while [ $# -gt 0 ]; do
         || die "--memory $memory is not auto, none or a size: write a whole number followed by MiB or GiB, such as 4GiB" ;;
     --port) [ $# -ge 2 ] || die "--port takes a number"; port="$2"; shift 2 ;;
     --owner) [ $# -ge 2 ] || die "--owner takes a GitHub organization or user"; owner="$2"; shift 2 ;;
-    -h|--help) sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option $1 (org up --help)" ;;
   esac
 done
@@ -143,8 +144,8 @@ if [ "$cache_on" != false ]; then
 fi
 
 # ---- 4. the template every engineer is a copy of
-# The status of a container by exact name, or nothing when there is none.
-status_of() { inc list --format json "^$1\$" | python3 -c 'import json,sys
+# The status of a container by exact name (on the remote $2, when given), or nothing when there is none.
+status_of() { inc list --format json ${2:+"$2:"} "^$1\$" | python3 -c 'import json,sys
 for c in json.load(sys.stdin):
     if c.get("name") == sys.argv[1]: print(c.get("status") or "?")' "$1"; }
 exists() { [ -n "$(status_of "$1")" ]; }
@@ -169,10 +170,43 @@ $failed"
   [ "$(printf '%s\n' "$facts" | sed -n 's/^login=//p')" = no ] || die "template: $name has a login in it; a template must be blank"
   say "template: $name ready ($(printf '%s\n' "$facts" | sed -n 's/^claude=//p'); docker $(printf '%s\n' "$facts" | sed -n 's/^docker=//p'))"
 }
+# The template, copied to every remote node that answers (machines.incus.nodes, the ones with a `remote`).
+# A node that does not answer is skipped, not started for this: w1 is usually stopped, and the first run
+# provisioned on a node without the template copies it there (org/backends/incus.py).
+copy_template_to_remotes() {
+  local name="$1" remotes node remote copied="" skipped=""
+  remotes=$(get machines.incus.nodes | python3 -c 'import json,sys
+try: nodes = json.load(sys.stdin)
+except ValueError: nodes = None
+for n in sorted(nodes if isinstance(nodes, dict) else {}):
+    r = nodes[n].get("remote") if isinstance(nodes[n], dict) else None
+    if r: print(n, r)') || remotes=""
+  [ -n "$remotes" ] || return 0
+  while read -r node remote; do
+    # Asked of the remote's own Incus, briefly: a stopped machine does not answer, and is left stopped.
+    if ! timeout 20 incus list --format json "$remote:" '^org-nothing$' </dev/null >/dev/null 2>&1; then
+      say "template: $node (remote $remote) does not answer: skipped. The first run provisioned there copies $name."
+      skipped="$skipped $node"
+      continue
+    fi
+    if [ -n "$(status_of "$name" "$remote")" ]; then
+      say "template: $name is already on $node"
+      copied="$copied $node"
+    elif inc copy -q "$name" "$remote:$name" --mode relay; then
+      say "template: copied $name to $node (remote $remote)"
+      copied="$copied $node"
+    else
+      say "template: could not copy $name to $node (remote $remote): skipped. The first run provisioned there tries again."
+      skipped="$skipped $node"
+    fi
+  done <<< "$remotes"
+  say "template: $name is on:${copied:- none of the remote nodes}; skipped:${skipped:- none}"
+}
 if [ -n "$rebuild" ]; then
   new="org-base-$(date +%Y%m%d%H%M%S)"
   build_template "$new"
   cfg machines.incus.base "\"$new\""
+  copy_template_to_remotes "$new"
   say "template: engineers are now copies of $new. $base is left as it was; delete it when no run needs it: incus delete $base"
 elif exists "$base"; then
   # A template that is running can change under the copies made of it.

@@ -335,6 +335,13 @@ class Incus(Transport):
             raise
 
     @classmethod
+    def copy_to_remote(cls, base: str, remote: str, timeout: float = 1800) -> None:
+        """Copy a stopped container of this machine to a remote's Incus under the same name, through
+        this machine (`--mode relay`: the remote need not reach this one). The copy stays stopped."""
+        target = cls.at(remote, base)
+        cls.ok(["copy", "-q", base, target, "--mode", "relay"], "incus copy %s %s" % (base, target), timeout)
+
+    @classmethod
     def start(cls, container: str, remote: Optional[str] = None) -> "Incus":
         info = cls.info(container, remote=remote)
         if info is None:

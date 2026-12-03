@@ -51,7 +51,7 @@ class DockerBackend(Backend):
         entry = nodes_of(cfg)[node]
         machine.update(node=node, host=entry.get("host"), limits={k: entry[k] for k in ("cpus", "memory") if entry.get(k)})
 
-    def provision(self, machine: dict, run_id: str, cfg: dict) -> Transport:
+    def provision(self, machine: dict, run_id: str, cfg: dict, log=lambda message: None) -> Transport:
         return Docker.create(machine["name"], machine["image"], host=machine.get("host"), node=machine.get("node") or "local",
                              network=machine.get("network"), labels={"org.role": "engineer", "org.run": run_id},
                              limits=machine.get("limits"))

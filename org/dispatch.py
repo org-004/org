@@ -395,7 +395,7 @@ def start(ledger: Ledger, run_id: str, log=print) -> dict:
     made = False
     try:
         log("machine: %s %s%s" % (machine["kind"], machine["name"], (" on " + machine["node"]) if machine.get("node") else ""))
-        tr = backend.provision(machine, run_id, cfg)
+        tr = backend.provision(machine, run_id, cfg, log)
         made = True
         record["facts"] = preflight(tr)
         backend.vet(machine, record["facts"], cfg)

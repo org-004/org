@@ -73,7 +73,7 @@ things, keeps any that already exist, and then runs `org doctor`:
 org up --owner <organization>   # the GitHub organization specs may name repositories in
 org up --slots 6                # engineers that may run at once (default 4)
 org up --memory auto            # each engineer's memory: auto, none or a size such as 4GiB
-org up --rebuild-template       # build a new template and make engineers copies of it
+org up --rebuild-template       # build a new template, make engineers copies of it, copy it to remote nodes that answer
 org up --port 9000              # the dashboard's port in the VM (default 8787)
 ```
 
@@ -463,8 +463,13 @@ process-count limit.
 
 `machines.incus.nodes` spreads the pool over several machines, each with its own Incus. A node
 without `remote` is this machine. A node with `remote` is another machine's Incus, reached as a
-remote of the org user's client. Each machine has its own template and build cache, made by an
-`org up` there, so a copy never crosses the network and an engineer uses the cache beside it.
+remote of the org user's client. Each machine has its own template and build cache, so an
+engineer's copy never crosses the network and uses the cache beside it. The build cache is made by
+an `org up` on that machine. The template is made here and copied to each remote: `org up
+--rebuild-template` copies the new one to every remote node that answers (`incus copy ... --mode
+relay`; a node that is stopped or unreachable is named and skipped, never started for this), and a
+run provisioned on a node that lacks the template copies it there first and says so in the run's
+log, one copy at a time per node. A failed copy fails the dispatch, naming the node and the template.
 
 ```sh
 # on the other machine, as root, after provision.sh and `org up` as org:
@@ -730,7 +735,9 @@ org resume --interrupted               # after the VM restarts: every run whose 
   [A finished run's machine](#a-finished-runs-machine) for turning that off first.
 - **The template.** `org up --rebuild-template` builds `org-base-<timestamp>` from
   `incus/bootstrap.sh` and the installation's own tools ([Tools in the template](#tools-in-the-template)),
-  points `machines.incus.base` at it, and leaves the old template where it was.
+  points `machines.incus.base` at it, copies it to every remote node in `machines.incus.nodes` that
+  answers (naming the ones it skipped, and not starting a stopped one), and leaves the old template
+  where it was. A remote that was skipped is given the template by the first run provisioned there.
 - **After a restart.** The tokens lived in memory, in the VM and in every container. `org-vm up`
   hands them to the VM again. `org resume --interrupted` then starts each stopped container,
   copies the tokens into it again, and restarts its runner, which continues from its last

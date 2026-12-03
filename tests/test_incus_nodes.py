@@ -6,7 +6,10 @@ made here, and a test can see on which machine everything happened.
 """
 import json
 import os
+import shutil
+import subprocess
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -221,6 +224,90 @@ class Nodes(IncusCase):
         self.assertNotIn("remote", rec["machine"])
         self.assertFalse([c for c in self.calls() if any(":" in w for w in c[:4] if not w.startswith("^"))])
         self.wait_final(run_id)
+
+
+class TemplateMissingOnTheRemote(IncusCase):
+    """A remote that has no copy of the template is given one, from this machine, before the run's container is made."""
+
+    def setUp(self):
+        super().setUp()
+        power._ready.clear()
+        self.configure(nodes=TWO)
+        self.relay = ["copy", "-q", TEMPLATE, "w1:" + TEMPLATE, "--mode", "relay"]
+
+    def machine(self, run_id):
+        name = "org-eng-%s-x-r1" % run_id
+        return {"kind": "incus", "name": name, "base": TEMPLATE, "node": "w1", "remote": "w1"}
+
+    def test_the_copy_is_issued_before_the_runs_container_is_made_and_is_logged(self):
+        log = []
+        run_id, rec = dispatch.dispatch(self.ledger, self.approved(), machine_override="incus:w1", log=log.append)
+        self.assertEqual(rec["state"], "dispatched", log)
+        name = rec["machine"]["name"]
+        calls = self.calls()
+        made = [c for c in calls if c[:3] == ["copy", "-q", "w1:" + TEMPLATE] and c[3] == "w1:" + name]
+        self.assertEqual(len(made), 1, calls)
+        self.assertEqual(calls.count(self.relay), 1, calls)
+        self.assertLess(calls.index(self.relay), calls.index(made[0]), "the template is copied there before the run's container")
+        self.assertEqual((self.root / ".remote-w1" / TEMPLATE / "state").read_text().strip(), "stopped")
+        self.assertTrue((self.root / ".remote-w1" / TEMPLATE / "home" / "from-the-template").exists())
+        self.assertTrue(any(m.startswith("template %s is not on w1: copying it from this machine" % TEMPLATE) for m in log), log)
+        self.assertTrue(any(m.startswith("template %s copied to w1" % TEMPLATE) for m in log), log)
+        self.assertEqual(self.wait_final(run_id)["state"], "done")
+        # The next run finds it there and copies nothing.
+        run2, rec2 = dispatch.dispatch(self.ledger, self.approved("Second"), machine_override="incus:w1", log=log.append)
+        self.assertEqual(rec2["state"], "dispatched")
+        self.assertEqual(self.calls().count(self.relay), 1)
+        self.wait_final(run2)
+
+    def test_two_runs_provisioned_at_once_copy_it_once(self):
+        os.environ["FAKE_INCUS_COPY_SECONDS"] = "1.5"
+        cfg, logs, results = self.ledger.config(), {"a": [], "b": []}, {}
+
+        def provision(who, run_id):
+            try:
+                results[who] = IncusBackend().provision(self.machine(run_id), run_id, cfg, logs[who].append)
+            except Exception as e:  # noqa: BLE001
+                results[who] = e
+        threads = [threading.Thread(target=provision, args=("a", "001")), threading.Thread(target=provision, args=("b", "002"))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(60)
+        self.assertTrue(all(isinstance(r, Incus) for r in results.values()), results)
+        self.assertEqual(self.calls().count(self.relay), 1, "one copy of the template, not two")
+        said = sorted(m for log in logs.values() for m in log)
+        self.assertEqual(len([m for m in said if "copying it from this machine" in m]), 1, said)
+        self.assertEqual(len([m for m in said if "by another run" in m]), 1, said)
+
+    def test_a_failed_copy_fails_the_dispatch_naming_the_node_and_the_template(self):
+        os.environ["FAKE_INCUS_COPY_FAILS"] = "w1"
+        with self.assertRaises(dispatch.DispatchError) as ctx:
+            dispatch.dispatch(self.ledger, self.approved(), machine_override="incus:w1", log=lambda m: None)
+        self.assertIn("the template container %s could not be copied to the remote w1" % TEMPLATE, str(ctx.exception))
+        rec = self.ledger.run(self.ledger.run_ids()[0])
+        self.assertEqual(rec["state"], "dispatch_failed")
+        self.assertIn("could not be copied to the remote w1", rec["error"])
+        self.assertFalse((self.root / ".remote-w1" / TEMPLATE).exists(), "no half a template")
+        self.assertEqual([c for c in self.calls() if c[:3] == ["copy", "-q", "w1:" + TEMPLATE]], [], "no container was made")
+
+    def test_a_template_that_is_missing_here_too_fails_with_todays_message(self):
+        shutil.rmtree(self.box(TEMPLATE))
+        with self.assertRaises(dispatch.DispatchError) as ctx:
+            dispatch.dispatch(self.ledger, self.approved(), machine_override="incus:w1", log=lambda m: None)
+        self.assertIn("the template container %s does not exist on the remote w1" % TEMPLATE, str(ctx.exception))
+        self.assertNotIn("`org up` makes it on", str(ctx.exception))
+        self.assertEqual([c for c in self.calls() if c[0] == "copy"], [])
+
+    def test_doctor_names_what_makes_the_template_on_a_remote(self):
+        p = subprocess.run([sys.executable, "-m", "org", "--home", str(self.ledger.root), "doctor"], capture_output=True, text=True,
+                           cwd=str(ROOT), stdin=subprocess.DEVNULL, timeout=60)
+        line = [l for l in p.stdout.splitlines() if "node w1: template" in l]
+        self.assertEqual(len(line), 1, p.stdout)
+        self.assertIn("missing", line[0])
+        text = p.stdout[p.stdout.index(line[0]):]
+        self.assertIn("org up --rebuild-template", text)
+        self.assertNotIn("`org up` on that machine", p.stdout)
 
 
 if __name__ == "__main__":

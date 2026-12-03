@@ -19,7 +19,8 @@ the host's in it); the container is the inner one, and this module is what check
 More machines than this one: machines.incus.nodes names each machine whose Incus holds engineers.
 A node without `remote` is this machine; one with `remote` is another machine's Incus, reached as
 a remote of this user's client (`incus remote add <remote> https://<address>:8443`), with a
-template and a build cache of its own that its own `org up` made:
+template of its own (copied there from this machine by `org up --rebuild-template`, or by the first
+run provisioned there without it: `IncusBackend._seed`) and a build cache that its own `org up` made:
 
     "nodes": {"vm": {"slots": 1},
               "w1": {"remote": "w1", "slots": 1, "memory": "auto", "memory_total": "16GiB"}}
@@ -31,9 +32,12 @@ with `machine: incus:<node>`.
 """
 from __future__ import annotations
 
+import fcntl
 import os
 import re
 import shutil
+import time
+from pathlib import Path
 from typing import Dict, List, Optional
 
 from .. import cache, power
@@ -261,15 +265,16 @@ class IncusBackend(Backend):
         else:
             machine.pop("remote", None)
 
-    def provision(self, machine: dict, run_id: str, cfg: dict) -> Transport:
+    def provision(self, machine: dict, run_id: str, cfg: dict, log=lambda message: None) -> Transport:
         name = self._own(cfg, machine["name"])
         base = machine.get("base") or self._settings(cfg)["base"]
         remote = machine.get("remote")
         # Asked before anything is made: a setting that is wrong fails the dispatch, not the copy.
         limit = memory_limit(cfg, node=self._limit_node(cfg, machine))
         if Incus.info(base, remote=remote) is None:
-            raise TransportError("the template container %s does not exist%s: `org up` makes it"
-                                 % (base, (" on the remote %s" % remote) if remote else ""))
+            if not remote:
+                raise TransportError("the template container %s does not exist: `org up` makes it" % base)
+            self._seed(base, remote, log)
         if limit is None:
             # The record says what the container was given, and it was given no limit.
             limits = machine.pop("limits", None) or {}
@@ -287,6 +292,32 @@ class IncusBackend(Backend):
                 raise
             raise TransportError("%s. The copy was asked for limits.memory=%s; if Incus will not take that key here, %s."
                                  % (str(e).rstrip("."), limit, WITHOUT_A_LIMIT))
+
+    def _seed(self, base: str, remote: str, log) -> None:
+        """The template is missing on a remote: copy it there from this machine, once.
+
+        One copy at a time per remote (a lock on a file of this ledger's): a run that waited its turn
+        finds the template made by the one before it and copies nothing. The copy is the manager's own
+        `incus copy <template> <remote>:<template> --mode relay`, which leaves the template stopped.
+        """
+        if Incus.info(base) is None:
+            raise TransportError("the template container %s does not exist on the remote %s, nor on this machine: `org up --rebuild-template` makes it"
+                                 % (base, remote))
+        home = Path(os.environ.get("ORG_HOME") or (Path.home() / ".org"))
+        home.mkdir(parents=True, exist_ok=True)
+        with open(home / (".template-copy-%s.lock" % remote), "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if Incus.info(base, remote=remote) is not None:
+                log("template %s is on %s now (copied by another run)" % (base, remote))
+                return
+            log("template %s is not on %s: copying it from this machine" % (base, remote))
+            started = time.monotonic()
+            try:
+                Incus.copy_to_remote(base, remote)
+            except TransportError as e:
+                raise TransportError("the template container %s could not be copied to the remote %s: %s"
+                                     % (base, remote, e))
+            log("template %s copied to %s in %.0f s" % (base, remote, time.monotonic() - started))
 
     def _limit_node(self, cfg: dict, machine: dict) -> Optional[str]:
         """The node whose settings size this machine's memory: its own when nodes are configured.
@@ -413,7 +444,7 @@ class IncusBackend(Backend):
             found = problems(info) if info else ["missing"]
             add(not found, "node %s: template `%s`" % (node, s["base"]),
                 "; ".join(found) if found else "%s, isolated" % (info.get("status") or "?").lower(),
-                "`org up` on that machine")
+                "`org up --rebuild-template` copies it to every node that answers; a run copies it to its node when it is missing there")
             cache.doctor(cfg, add, remote=remote)
         if ((cfg.get("machines") or {}).get("incus") or {}).get("nodes"):
             for node, entry in sorted(nodes.items()):

@@ -176,6 +176,42 @@ class RebuildTemplate(base.IncusCase):
         self.assertIn('"xvfb; rm -rf /" is not a Debian package', p.stderr)
         self.assertEqual([c for c in self.calls() if c[0] in ("init", "exec")], [])
 
+    def test_a_rebuilt_template_is_copied_to_each_remote_that_answers_and_the_rest_are_named(self):
+        self.configure(cache={"enabled": False}, nodes={"vm": {"slots": 1}, "w1": {"remote": "w1", "slots": 1},
+                                                        "w2": {"remote": "w2", "slots": 1, "power": {"start": ["true"], "stop": ["true"]}}})
+        os.environ["FAKE_INCUS_DOWN"] = "w2"
+        p = self.up("--rebuild-template")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        new = self.built()
+        copies = [c for c in self.calls() if c[0] == "copy"]
+        self.assertEqual(copies, [["copy", "-q", new, "w1:" + new, "--mode", "relay"]], "one copy, to the one that answers")
+        w1 = self.root / ".remote-w1" / new
+        self.assertEqual((w1 / "state").read_text().strip(), "stopped", "the template stays stopped there")
+        self.assertTrue((w1 / "home").is_dir())
+        self.assertFalse((self.root / ".remote-w2").exists(), "nothing was made on the node that does not answer")
+        self.assertIn("template: copied %s to w1 (remote w1)" % new, p.stdout)
+        self.assertIn("template: w2 (remote w2) does not answer: skipped", p.stdout)
+        self.assertIn("template: %s is on: w1; skipped: w2" % new, p.stdout)
+        self.assertEqual([c for c in self.calls() if c[0] in ("start", "stop") and any(w.startswith(("w1:", "w2:")) for w in c)], [],
+                         "no remote was started for this")
+        self.assertEqual(self.base_now(), new)
+
+    def test_a_remote_that_cannot_take_the_copy_is_named_and_the_rebuild_stands(self):
+        self.configure(cache={"enabled": False}, nodes={"vm": {"slots": 1}, "w1": {"remote": "w1", "slots": 1}})
+        os.environ["FAKE_INCUS_COPY_FAILS"] = "w1"
+        p = self.up("--rebuild-template")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        new = self.built()
+        self.assertIn("template: could not copy %s to w1 (remote w1)" % new, p.stdout)
+        self.assertIn("is on: none of the remote nodes; skipped: w1", p.stdout)
+        self.assertEqual(self.base_now(), new)
+
+    def test_without_remote_nodes_nothing_is_copied_and_nothing_is_said_of_it(self):
+        self.configure(cache={"enabled": False}, nodes={"vm": {"slots": 1}})
+        p = self.up("--rebuild-template")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertNotIn("is on:", p.stdout)
+        self.assertEqual([c for c in self.calls() if c[0] == "copy"], [])
 
 class TheDocumentedExample(unittest.TestCase):
     def test_the_readme_example_is_the_list_tests_use_and_is_accepted(self):

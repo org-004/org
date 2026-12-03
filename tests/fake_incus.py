@@ -12,6 +12,9 @@ from Incus's description of it, the token copy, the bundle transfer, the detache
     incus start|stop [-q] <name>            incus delete [-q] [-f] <name>
     incus list [-f csv|json] [-c ns] [prefix]
     incus exec <name> [-T|-t] [--env K=V] -- <argv...>
+    incus copy <name> <remote>:<name> --mode relay      a container of this machine to a remote's: a whole copy there
+                                          (FAKE_INCUS_COPY_SECONDS: it takes that long; FAKE_INCUS_COPY_FAILS="w1,w2"
+                                          or "1", or a file .copy-fails-<remote> under the root: that copy fails)
     <remote>:<name> anywhere above        the same, on a remote: a directory .remote-<remote> of its own
                                           ($FAKE_INCUS_DOWN="w1,w2", or a file .down-<remote> under
                                           the root: that remote does not answer)
@@ -55,6 +58,7 @@ import os
 import re
 import shutil
 import sys
+import time
 from pathlib import Path
 
 SECRETS = ".run-org"  # under a container's home: what /run/org is in a real one
@@ -102,6 +106,34 @@ def main(argv):
         f.write(json.dumps(argv) + "\n")
     if not argv:
         return 2
+    if argv[0] == "copy":
+        plain, flags = words(argv[1:], COPY_FLAGS_WITH_VALUE)
+        found = [REMOTE_ARG.fullmatch(a) for a in plain]
+        if len(plain) == 2 and found[1] and not found[0]:
+            # This machine's container to a remote's: the one call that reaches a remote and this machine.
+            remote, name = found[1].group(1), found[1].group(2)
+            if remote in os.environ.get("FAKE_INCUS_DOWN", "").split(",") or (root / (".down-" + remote)).exists():
+                sys.stderr.write("Error: Get \"https://%s:8443/1.0\": dial tcp: connect: connection refused\n" % remote)
+                return 1
+            failing = os.environ.get("FAKE_INCUS_COPY_FAILS", "")
+            if failing == "1" or remote in failing.split(",") or (root / (".copy-fails-" + remote)).exists():
+                sys.stderr.write("Error: Failed instance creation: Error transferring instance data: websocket: close 1006\n")
+                return 1
+            source = root / plain[0]
+            if not (source / "home").is_dir():
+                sys.stderr.write("Error: Instance not found: %s\n" % plain[0])
+                return 1
+            there = root / (".remote-" + remote)
+            if (there / name).exists():
+                sys.stderr.write('Error: Instance "%s" already exists\n' % name)
+                return 1
+            if os.environ.get("FAKE_INCUS_COPY_SECONDS"):
+                time.sleep(float(os.environ["FAKE_INCUS_COPY_SECONDS"]))
+            there.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(source, there / (".copying-" + name), symlinks=True)  # whole or absent, as one copy is
+            (there / (".copying-" + name) / "state").write_text("stopped\n")
+            os.rename(there / (".copying-" + name), there / name)
+            return 0
     # `remote:name` (and `remote:` alone, in `list`) is a container of another machine's Incus:
     # here, a directory of its own under the root, .remote-<remote>. One call reaches one remote.
     # Only the words before `--`: what follows is the command run in the container.
