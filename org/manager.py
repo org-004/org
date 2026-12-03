@@ -382,57 +382,166 @@ def sessions(ledger: Ledger) -> list:
 
 
 def sessions_cost(ledger: Ledger, since: float) -> dict:
-    """What the manager's headless sessions that ended at or after `since` cost, by kind:
-    {"turn": $, "review": $, "ask": $, "total": $}."""
-    out = {"turn": 0.0, "review": 0.0, "ask": 0.0}
+    """What the manager's sessions that ended at or after `since` cost, by kind: {"turn": $,
+    "review": $, "ask": $, "chat": $, "total": the headless ones, which is all but the chats}.
+    A chat's lines are what `record_chats` has taken from this machine's transcripts."""
+    out = {"turn": 0.0, "review": 0.0, "ask": 0.0, "chat": 0.0}
     for entry in sessions(ledger):
         if (entry.get("at") or 0) >= since and isinstance(entry.get("cost_usd"), (int, float)):
             kind = entry.get("kind") if entry.get("kind") in out else "other"
             out[kind] = out.get(kind, 0.0) + float(entry["cost_usd"])
-    out["total"] = sum(v for k, v in out.items())
+    out["total"] = sum(v for k, v in out.items() if k != "chat")
     return out
+
+
+def chat_folder(ledger: Ledger, home: Optional[Path] = None) -> Path:
+    """Where Claude Code keeps the transcripts of conversations held in the desk: the directory
+    named after the desk's path with every character that is not a letter or a digit replaced by
+    `-`. `home` is where `.claude` lives, given by a test."""
+    return (home or Path.home()) / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(ledger.desk))
+
+
+def _chat_messages(path: Path, prices: dict):
+    """(session id, wall time, model, dollars) for each assistant message of one transcript of a
+    chat, each message once. Nothing for the transcript of a headless session (`entrypoint`
+    "sdk-cli": a turn, a review or a question, each recorded with its own cost when it ends)."""
+    seen = set()
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return
+    for raw in lines:
+        try:
+            entry = json.loads(raw)
+        except ValueError:
+            continue
+        msg = entry.get("message") if isinstance(entry, dict) else None
+        if not isinstance(msg, dict) or entry.get("type") != "assistant" or not isinstance(msg.get("usage"), dict):
+            continue
+        if entry.get("entrypoint") == "sdk-cli":
+            return
+        try:
+            at = datetime.fromisoformat(str(entry.get("timestamp")).replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            continue
+        key = msg.get("id") or entry.get("uuid")
+        if key in seen:
+            continue  # a message written once for each block of its content is one message
+        seen.add(key)
+        # A subagent's or a fork's transcript lies under its conversation's own directory.
+        session = entry.get("sessionId") or (path.parent.parent.name if path.parent.name == "subagents" else path.stem)
+        yield str(session), at, msg.get("model"), pricing.usage_cost(msg.get("model"), msg["usage"], prices) or 0.0
+
+
+def _chat_files(ledger: Ledger, home: Optional[Path] = None) -> list:
+    folder = chat_folder(ledger, home)
+    return sorted(folder.rglob("*.jsonl")) if folder.is_dir() else []
 
 
 def chat_cost_estimate(ledger: Ledger, since: float, home: Optional[Path] = None) -> Optional[float]:
     """An estimate of what the manager's chats cost since `since` (R21 of spec 016): the token counts
-    of Claude Code's own transcripts of conversations in the desk (`~/.claude/projects/<the desk's
-    path with every / as ->/*.jsonl`), messages at or after `since`, times `org/pricing.py`'s prices.
-    None when there is no transcript to read. Labelled an estimate wherever it is shown.
-
-    The directory name is the desk's path with every character that is not a letter or a digit
-    replaced by `-`. `home` is where `.claude` lives, given by a test."""
-    home = home or Path.home()
-    folder = home / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(ledger.desk))
-    files = sorted(folder.glob("*.jsonl")) if folder.is_dir() else []
+    of Claude Code's own transcripts of conversations in the desk (`chat_folder`, subagents' and
+    forks' included), messages at or after `since`, times `org/pricing.py`'s prices. None when
+    there is no transcript to read. Labelled an estimate wherever it is shown."""
+    files = _chat_files(ledger, home)
     if not files:
         return None
     prices = pricing.table(ledger.config().get("pricing"))
-    seen, total = set(), 0.0
-    for path in files:
+    return sum(cost for path in files for _, at, _, cost in _chat_messages(path, prices) if at >= since)
+
+
+def chats_path(ledger: Ledger) -> Path:
+    return ledger.root / "chats.json"
+
+
+def chat_sessions(ledger: Ledger, home: Optional[Path] = None) -> dict:
+    """Every chat held in the desk on this machine, from its transcripts:
+    {session id: {"cost_usd", "first_at", "last_at", "messages", "model": the one most used}}.
+
+    A transcript whose size and time of change are those of the last call is not read again: what
+    it came to is kept in `<ledger>/chats.json` under "files". Costs are tokens times list prices,
+    so they are estimates, and they are of this machine only: a chat held on another machine (the
+    owner's laptop VM) is counted there."""
+    book = read_json(chats_path(ledger), {}) or {}
+    kept = book.get("files") if isinstance(book.get("files"), dict) else {}
+    prices = pricing.table(ledger.config().get("pricing"))
+    files, out = {}, {}
+    for path in _chat_files(ledger, home):
         try:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            stat = path.stat()
         except OSError:
             continue
-        for raw in lines:
-            try:
-                entry = json.loads(raw)
-            except ValueError:
+        had = kept.get(str(path))
+        if isinstance(had, dict) and had.get("size") == stat.st_size and had.get("mtime") == stat.st_mtime:
+            got = had
+        else:
+            got = {"size": stat.st_size, "mtime": stat.st_mtime, "sessions": {}}
+            for session, at, model, cost in _chat_messages(path, prices):
+                row = got["sessions"].setdefault(session, {"cost_usd": 0.0, "first_at": at, "last_at": at, "messages": 0, "models": {}})
+                row["cost_usd"] += cost
+                row["first_at"], row["last_at"] = min(row["first_at"], at), max(row["last_at"], at)
+                row["messages"] += 1
+                row["models"][str(model)] = row["models"].get(str(model), 0) + 1
+        files[str(path)] = got
+        for session, row in (got.get("sessions") or {}).items():
+            total = out.setdefault(session, {"cost_usd": 0.0, "first_at": row["first_at"], "last_at": row["last_at"], "messages": 0, "models": {}})
+            total["cost_usd"] += row["cost_usd"]
+            total["first_at"], total["last_at"] = min(total["first_at"], row["first_at"]), max(total["last_at"], row["last_at"])
+            total["messages"] += row["messages"]
+            for model, n in (row.get("models") or {}).items():
+                total["models"][model] = total["models"].get(model, 0) + n
+    book["files"] = files
+    try:
+        write_json(chats_path(ledger), book)
+    except OSError:
+        pass
+    for row in out.values():
+        models = row.pop("models")
+        row["model"] = max(models, key=models.get) if models else None
+        row["cost_usd"] = round(row["cost_usd"], 6)
+    return out
+
+
+CHAT_MIN_USD = 0.01  # a chat is recorded again when it has cost this much more
+
+
+def record_chats(ledger: Ledger, home: Optional[Path] = None) -> float:
+    """Append a line of kind `chat` to manager.jsonl for every chat of this machine that has cost
+    more since it was last recorded: {"at": its last message, "cost_usd": what it cost since,
+    "what": "chat <id>: <n> messages"}. What has been recorded of each chat is kept in
+    `<ledger>/chats.json` under "recorded". Returns the dollars recorded by this call; never raises."""
+    try:
+        sessions = chat_sessions(ledger, home)
+        book = read_json(chats_path(ledger), {}) or {}
+        recorded = book.get("recorded") if isinstance(book.get("recorded"), dict) else {}
+        added = 0.0
+        for session, row in sorted(sessions.items(), key=lambda kv: kv[1]["last_at"]):
+            more = row["cost_usd"] - float(recorded.get(session) or 0.0)
+            if more < CHAT_MIN_USD:
                 continue
-            msg = entry.get("message") if isinstance(entry, dict) else None
-            if not isinstance(msg, dict) or entry.get("type") != "assistant" or not isinstance(msg.get("usage"), dict):
-                continue
-            try:
-                at = datetime.fromisoformat(str(entry.get("timestamp")).replace("Z", "+00:00")).timestamp()
-            except ValueError:
-                continue
-            if at < since:
-                continue
-            key = msg.get("id") or entry.get("uuid")
-            if key in seen:
-                continue  # a message written once for each block of its content is one message
-            seen.add(key)
-            total += pricing.usage_cost(msg.get("model"), msg["usage"], prices) or 0.0
-    return total
+            record_session(ledger, "chat", row.get("model"), more, "chat %s: %d messages" % (session[:8], row["messages"]), at=row["last_at"])
+            recorded[session] = row["cost_usd"]
+            added += more
+        if added:
+            book["recorded"] = recorded
+            write_json(chats_path(ledger), book)
+        return round(added, 6)
+    except Exception:  # noqa: BLE001  metering a chat must never stop what called it
+        return 0.0
+
+
+_chats_last = {"at": 0.0}
+CHATS_EVERY_S = 300.0
+
+
+def record_chats_due(ledger: Ledger, every: float = CHATS_EVERY_S) -> float:
+    """`record_chats`, at most once every `every` seconds in this process: what the pump service calls."""
+    import time as _time
+
+    if _chats_last["at"] and _time.monotonic() - _chats_last["at"] < every:
+        return 0.0
+    _chats_last["at"] = _time.monotonic()
+    return record_chats(ledger)
 
 
 def machines_help(cfg: dict) -> str:

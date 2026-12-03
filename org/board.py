@@ -265,6 +265,8 @@ def scoreboard_md(ledger: Ledger, t: Optional[float] = None) -> str:
         lines.append("- Manager turns started in this window: %d, costing %s." % (count, _usd(cost)))
     except Exception:  # noqa: BLE001  the loop's files cannot be read: the rest still stands
         lines.append("- Manager turns: not readable.")
+    lines.append("- Chats with the manager in this window, on the machine that keeps this ledger: %s (tokens at list prices; a chat held "
+                 "on another machine is not counted here)." % _usd(used["unassigned"].get("chats_usd") or 0.0))
     return "\n".join(lines) + "\n"
 
 

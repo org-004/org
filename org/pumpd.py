@@ -75,6 +75,10 @@ def one_pass(ledger: Ledger, log: Callable[[str], None] = lambda message: None) 
         from . import board
 
         board.write_due(ledger, log)
+        # What the chats held on this machine have cost since they were last recorded: every five minutes.
+        from . import manager
+
+        manager.record_chats_due(ledger)
         return None
     except Exception as e:  # noqa: BLE001
         return "%s: %s" % (type(e).__name__, e)

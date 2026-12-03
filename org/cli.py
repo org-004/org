@@ -20,6 +20,7 @@
     org pool                       how many engineers may run at once, and what is queued
     org program                    each program's share of the budget window against what it used
     org board                      write each program's graph.md and scoreboard.md into the desk now
+    org chats [--days N]           the chats held in the desk on this machine and what each cost
     org project add <name> --repo  name a project's repositories   org project ls
     org clone <owner/name>         a copy of a repository in the manager's scratch space
     org config get|set <key>       read or change config.json
@@ -640,6 +641,28 @@ def cmd_program(args) -> int:
     return 0
 
 
+def cmd_chats(args) -> int:
+    """The chats held in the desk on this machine and what each cost, from Claude Code's transcripts."""
+    from . import manager, programs
+
+    ledger = Ledger(args.home)
+    sessions = manager.chat_sessions(ledger)
+    since = programs.window(ledger)["start"] if args.days is None else now() - args.days * 86400
+    rows = sorted((r for r in sessions.items() if r[1]["last_at"] >= since), key=lambda kv: kv[1]["last_at"])
+    if args.json:
+        print(json.dumps({"since": since, "sessions": dict(rows)}, indent=2, sort_keys=True))
+        return 0
+    if not rows:
+        print("No chat in %s has a message since %s." % (manager.chat_folder(ledger), fmt_clock(since)))
+        return 0
+    for session, row in rows:
+        print("%s  %s to %s  %5d messages  %9s  %s" % (session[:8], fmt_clock(row["first_at"]), fmt_clock(row["last_at"]), row["messages"],
+                                                      fmt_usd(row["cost_usd"]), row.get("model") or ""))
+    print("%d chat(s) with a message since %s: %s for the whole of each, tokens at list prices (an estimate)" % (
+        len(rows), fmt_clock(since), fmt_usd(sum(r["cost_usd"] for _, r in rows))))
+    return 0
+
+
 def cmd_board(args) -> int:
     """Write each program's graph.md and the scoreboard into the desk now, and say which changed."""
     from . import board, programs
@@ -1122,6 +1145,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("pool", help="how many engineers may run at once, where, and what is queued").set_defaults(fn=cmd_pool)
 
     sub.add_parser("board", help="write each program's graph.md and scoreboard.md into the desk now").set_defaults(fn=cmd_board)
+
+    s = sub.add_parser("chats", help="the chats held in the desk on this machine and what each cost")
+    s.add_argument("--days", type=float, help="chats with a message in the last N days (default: since the budget window began)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_chats)
 
     s = sub.add_parser("program", help="each program's share of this budget window against what it has used")
     s.add_argument("--json", action="store_true")

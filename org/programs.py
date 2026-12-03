@@ -217,6 +217,7 @@ def usage(ledger: Ledger, t: Optional[float] = None) -> dict:
 
     rows: Dict[str, dict] = {p["key"]: blank(p["key"], p["name"], p["usd_share"], p["slot_share"]) for p in table["programs"]}
     unassigned = blank(NONE, "(no program)", None, None)
+    unassigned["chats_usd"] = 0.0  # of its sessions, the chats: the owner's conversations with the manager
 
     def row_of(key: str) -> dict:
         return rows.get(key, unassigned)
@@ -246,6 +247,8 @@ def usage(ledger: Ledger, t: Optional[float] = None) -> dict:
             row = row_of(str(entry.get("program") or NONE))
             row["turns_usd"] += float(cost)
             row["committed_usd"] += float(cost)
+            if entry.get("kind") == "chat" and row is unassigned:
+                unassigned["chats_usd"] += float(cost)
     for row in list(rows.values()) + [unassigned]:
         row["spent_usd"] = row["runs_usd"] + row["turns_usd"]
         row["standing"] = _standing(row)

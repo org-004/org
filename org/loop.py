@@ -1033,10 +1033,12 @@ def _budget_section(ledger: Ledger, now: float) -> str:
         _when(win["start"]), fmt_usd(since.get("total", 0.0)), fmt_usd(since.get("turn", 0.0)), fmt_usd(since.get("review", 0.0)),
         fmt_usd(since.get("ask", 0.0))))
     try:
-        chats = manager.chat_cost_estimate(ledger, win["start"])
+        manager.record_chats(ledger)
+        chats = manager.sessions_cost(ledger, win["start"]).get("chat") if manager._chat_files(ledger) else None
     except Exception:  # noqa: BLE001  an estimate that cannot be made is said to be missing
         chats = None
-    lines.append("- the chats in this window: %s" % (("about %s, an estimate from the transcripts" % fmt_usd(chats)) if _num(chats) else "no estimate"))
+    lines.append("- the chats in this window: %s" % (("about %s, an estimate from this machine's transcripts at list prices" % fmt_usd(chats))
+                                                    if _num(chats) else "no estimate"))
     return "\n".join(lines)
 
 

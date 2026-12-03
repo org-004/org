@@ -862,6 +862,13 @@ and check it with `org notify test`.
 - **The manager's own sessions** (turns, reviews, questions) each append a line to
   `manager.jsonl` with their cost, and with their program when they are one's; `org program` and
   `org loop status` show what they cost in this budget window.
+- **Chats** (`org talk`, or Claude Code started in the desk) are metered from Claude Code's own
+  transcripts on the machine that keeps the ledger: tokens at list prices, each message once, a
+  chat's forks and subagents included, headless sessions left out. The pump service appends what
+  each chat has cost since it was last recorded to `manager.jsonl` as kind `chat`, every five
+  minutes; they are no program's, and `scoreboard.md` shows them apart. `org chats [--days N]`
+  lists the chats of the machine it is run on. A chat held on another machine is counted only
+  there.
 - **A run's share of the weekly limit** needs the exchange rate between the two, which is not
   published. org learns it from finished runs (the largest dollars-per-point any run observed,
   since other activity only inflates the movement), or you set `budget.usd_per_weekly_pct`.
@@ -890,6 +897,7 @@ org loop status|pause [reason]|resume                    the manager's loop
 org machine ls | rm <run>       org pool                   org pump
 org program [--json]            each program's share of the budget window against what it used
 org board                       write each program's graph.md and scoreboard.md into the desk now
+org chats [--days N] [--json]   the chats held in the desk on this machine and what each cost
 org drain [--wait] [--reason R] [--status]                 org undrain
 org upgrade <ref> | --rollback  install a commit from the default branch, or go back one
 org config get|set <key> [value]                           org sync [run]
