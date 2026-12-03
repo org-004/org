@@ -433,23 +433,10 @@ function kpiCard(k, band) {
     el("p", { class: "kpi-about" }, k.description || ""), table);
 }
 
-// Until a program's KPIs are computed from its code, its plan's "Measure:" line stands in: the
-// chosen cycle's copy, else the newest.
-function measureOf(data, program, c) {
-  const rows = data.org_programs.filter((p) => p.program === program && p.measure);
-  const p = rows.find((x) => Date.parse(x.window_start) === c.start) || rows[0];
-  return p ? p.measure : null;
-}
-function measureLine(data, program, c) {
-  const text = measureOf(data, program, c);
-  return [el("p", { class: "muted" }, "No KPI of this program is computed from its code yet, so there is no graph. Its plan states its measure as:"),
-    el("p", { class: "kpi-about" }, text || "not stated yet")];
-}
-
 function kpiSection(data, program, c) {
   const kpis = kpisOf(data, program);
   return el("section", null, el("h2", null, "KPIs"),
-    kpis.length ? kpis.map((k) => kpiCard(k, [c.start, c.end])) : measureLine(data, program, c));
+    kpis.length ? kpis.map((k) => kpiCard(k, [c.start, c.end])) : el("p", { class: "muted" }, "No KPI of this program is computed yet."));
 }
 
 // The same picture as programs/<p>/graph.md in the desk (org/board.py).
@@ -625,7 +612,7 @@ function kpiOverview(data, programs, c) {
           el("div", null, el("div", { class: "label" }, k.name), el("div", { class: "value" }, lt ? fmt(lt.last.value, k.unit) : "—"),
             el("div", { class: "note" }, lt ? (k.columns ? "on " + day(lt.last.t) : lt.moved ? "from " + fmt(lt.first.value, k.unit) : lt.last.run ? "run " + lt.last.run : "") : "no value yet")),
           sparkline(k));
-      }) : el("div", { class: "note" }, clip(measureOf(data, pr.key, c) || "no KPI computed yet", 220)));
+      }) : el("div", { class: "note" }, "no KPI computed yet"));
   });
   return el("section", null, el("h2", null, "KPIs"), el("div", { class: "muted", style: "margin:-6px 0 10px" }, "Each program's latest values. Choose one for its graphs."),
     el("div", { class: "kcards" }, cards));
