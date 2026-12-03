@@ -895,7 +895,7 @@ and check it with `org notify test`.
 org up | down | login | doctor | init                      set up, stop the dashboard, what is in place
 org talk [message]              talk to the manager        org ask "question"
 org status [--watch|--json]     every run                  org dash [--url]
-org spec new|check|show|ls|revise
+org spec new|check|show|ls|revise    drafts (`org task ...` is the same command)
 org approve <spec> [--sha <8+>] freeze and dispatch        org dispatch <spec> [--machine M]
 org peek <run>                  one run, in words          org logs <run> [-f]
 org plan|report|review <run>
