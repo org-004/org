@@ -53,7 +53,8 @@ These are the decisions the rest follows from.
    ┌────────────▼─────────────────────────────────────────────┐
    │ manager                                                  │
    │   org talk     Claude Code + persona, confined to a desk │
-   │   org dash     status page, chat box, sync loop          │
+   │   org pump     the timer: queue, caps, the loop's tick   │
+   │   org dash     status page, chat box                     │
    │   ledger       drafts · approved specs · runs · budget   │
    │   dispatch     place ▸ provision ▸ vet ▸ bundle ▸ start  │
    │   sync         one read-only snapshot per run            │
@@ -970,6 +971,15 @@ fourteen attempted actions judged by outcome). The rules that came of it are unc
   are denied.
 
 ## The loop
+
+**What ticks.** `org pump --serve` (`org/pumpd.py`), installed by `org up` as `org-pump.service`
+with `Restart=always`: every ten seconds it pumps (queue, host caps, the plan, this loop, telemetry,
+teardown) and syncs, then stamps `<ledger>/pump.json`. Until 2026-12-02 only the dashboard did this,
+so a dashboard that was down stopped the whole organization: on org-main nothing ran from
+2026-11-28 18:16 to 2026-12-02 11:02 although `loop.idle_wake_h` was 6. The dashboard now leaves
+the pumping to the service while that stamp is younger than a minute, and pumps as before when
+there is no service (a machine without a user service manager) or it has gone quiet. Both units
+have `KillMode=process`, for the reason given in `incus/up.sh`. `org down` stops both.
 
 Until 2026-11-25 nothing was read, planned or started unless the owner opened the manager's chat
 and asked. The owner's words that day were "I'm imagining you more as a long running process or

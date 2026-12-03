@@ -176,12 +176,12 @@ class LoopRows(Case):
     def test_the_doctor_warns_when_nothing_has_pumped_for_ten_minutes(self):
         self.config(loop={"enabled": True}, notify={"url": "http://127.0.0.1:9/x"})
         self.pumped(time.time() - 700)
-        self.assertIn("is the dashboard's service running?", self.row()[2])
+        self.assertIn("is org's pump service running?", self.row()[2])
 
     def test_the_doctor_warns_when_the_loop_is_on_and_nothing_has_ever_pumped(self):
         self.config(loop={"enabled": True}, notify={"url": "http://127.0.0.1:9/x"})
         with mock.patch.object(loop, "pumped_at", lambda ledger: None):
-            self.assertIn("is the dashboard's service running?", self.row()[2])
+            self.assertIn("is org's pump service running?", self.row()[2])
 
     def test_a_loop_that_pumped_a_minute_ago_adds_no_pumping_warning(self):
         self.config(loop={"enabled": True}, notify={"url": "http://127.0.0.1:9/x"})

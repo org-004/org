@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import parse_qs, urlparse
 
-from . import dispatch, manager, spec, status, view
+from . import dispatch, manager, pumpd, spec, status, view
 from .ledger import Ledger
 from .stream import feed
 from .sync import sync_all, sync_run
@@ -248,8 +248,11 @@ class Handler(BaseHTTPRequestHandler):
 def _sync_loop(server) -> None:
     while not server.stopping:
         try:
-            dispatch.pump(server.ledger)  # a slot freed since the last pass goes to the next queued run
-            sync_all(server.ledger)
+            # With org's pump service at work (org/pumpd.py) the dashboard only shows what the
+            # ledger holds; without one (a machine with no service manager) it pumps as before.
+            if not pumpd.fresh(server.ledger, mine=os.getpid()):
+                dispatch.pump(server.ledger)  # a slot freed since the last pass goes to the next queued run
+                sync_all(server.ledger)
             server.sync_error = None
         except Exception as e:  # a bad machine must not stop the loop
             server.sync_error = "%s: %s" % (type(e).__name__, e)

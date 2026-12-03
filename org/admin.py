@@ -7,7 +7,8 @@ ledger, so it is a decision of the person's and it is made on an exact commit:
      commit that exists only on some other branch, or in a fork, is refused.
   2. the person is shown what changed since the release in use, and says yes.
   3. the new commit's own tests run in a throwaway container that holds no token.
-  4. dispatch is drained, the release is switched, the dashboard restarts, the drain is lifted.
+  4. dispatch is drained, the release is switched, the pump and the dashboard restart, the drain
+     is lifted.
 
 Going back is moving a link: every release stays on disk.
 """
@@ -285,6 +286,7 @@ def rollback(ledger: Ledger, log=print) -> int:
         tmp2.unlink()
     os.symlink(now_, tmp2)
     os.replace(tmp2, prev)
-    subprocess.run(["systemctl", "--user", "restart", "org-dash.service"], capture_output=True)
-    log("back on %s (was %s); the dashboard was restarted" % (current_release() or target, now_.replace("releases/", "")))
+    for unit in ("org-pump.service", "org-dash.service"):
+        subprocess.run(["systemctl", "--user", "restart", unit], capture_output=True)
+    log("back on %s (was %s); the pump and the dashboard were restarted" % (current_release() or target, now_.replace("releases/", "")))
     return 0

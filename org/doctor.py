@@ -109,7 +109,7 @@ def checks(ledger: Ledger) -> List[Tuple[str, str, str, str]]:
     return rows
 
 
-PUMP_STALE_S = 600.0  # a dashboard pumps every few seconds; ten minutes of silence means it is not running
+PUMP_STALE_S = 600.0  # the pump service pumps every few seconds; ten minutes of silence means it is not running
 
 
 def _loop_rows(ledger: Ledger, cfg: dict, add) -> None:
@@ -129,10 +129,10 @@ def _loop_rows(ledger: Ledger, cfg: dict, add) -> None:
     except Exception:
         pumped = None
     if pumped is None or now() - pumped > PUMP_STALE_S:
-        problems.append("nothing has pumped for ten minutes: is the dashboard's service running?"
-                        if pumped is not None else "nothing has pumped yet: is the dashboard's service running?")
+        problems.append("nothing has pumped for ten minutes: is org's pump service running?"
+                        if pumped is not None else "nothing has pumped yet: is org's pump service running?")
     add(not problems, "loop", "on" if not problems else "on; " + "; ".join(problems),
-        "org config set the settings named above (see `org loop status`), and keep `org dashboard` running" if problems else "", soft=True)
+        "org config set the settings named above (see `org loop status`), and keep the pump running (`systemctl --user status org-pump.service`; `org up` installs it)" if problems else "", soft=True)
 
 
 def run(ledger: Ledger) -> int:

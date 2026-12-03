@@ -19,6 +19,7 @@ Standard library Python around the `claude` CLI. No database: the state is files
  │                                                                             │
  │  the org user     no sudo; holds the ledger (~/.org) and two tokens         │
  │    org talk       refine a spec with you, confined to its desk              │
+ │    org pump       starts queued runs, wakes the loop; a service of its own  │
  │    org dash       status page + chat, a service of this user                │
  │         │ copy the template / run a command in / delete      (incus)        │
  │         ▼                                                                   │
@@ -102,7 +103,7 @@ login or asks `gh` for one: a login made there would be the whole account, not t
 ## The flow
 
 ```sh
-org up                       # once; the dashboard's service starts and pumps every ten seconds
+org up                       # once; org-pump.service starts and pumps every ten seconds, the dashboard beside it
 org config set loop.enabled true
 org talk "this week, move the build time of acme/web down"     # whenever you want to say something
 ```

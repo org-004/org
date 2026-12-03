@@ -1,4 +1,4 @@
-"""The dashboard's unit, as incus/up.sh writes it: an unquoted here-document that bash expands.
+"""The pump's and the dashboard's units, as incus/up.sh writes them: unquoted here-documents that bash expands.
 
 A backquoted `org down` once sat in a comment inside it, so every `org up` and `org upgrade` with
 `org` on PATH ran `org down` halfway through writing the unit: the dashboard was stopped, the turn
@@ -15,9 +15,11 @@ UP = Path(__file__).resolve().parent.parent / "incus" / "up.sh"
 
 
 def unit_block() -> str:
+    """Both units' here-documents: the pump's, then the dashboard's."""
     text = UP.read_text()
-    m = re.search(r'^unit="\$HOME/\.config/systemd/user/org-dash\.service"\n.*?^UNIT\n', text, re.S | re.M)
-    assert m, "the unit's here-document was not found in up.sh"
+    m = re.search(r'^pump_unit="\$HOME/\.config/systemd/user/org-pump\.service"\n.*?^UNIT\n.*?'
+                  r'^unit="\$HOME/\.config/systemd/user/org-dash\.service"\n.*?^UNIT\n', text, re.S | re.M)
+    assert m, "the units' here-documents were not found in up.sh"
     return m.group(0)
 
 
@@ -38,6 +40,18 @@ class UnitHereDocument(unittest.TestCase):
             self.assertIn("ExecStart=%s/.local/bin/org dash --no-open" % home, unit)
             self.assertIn("KillMode=process", unit)
             self.assertNotIn("`", unit)
+            pump = (Path(home) / ".config/systemd/user/org-pump.service").read_text()
+            self.assertIn("ExecStart=%s/.local/bin/org pump --serve" % home, pump)
+            self.assertIn("Restart=always", pump)
+            self.assertIn("KillMode=process", pump)
+            self.assertNotIn("`", pump)
+
+    def test_up_starts_and_down_stops_both(self):
+        text = UP.read_text()
+        for unit in ("org-pump.service", "org-dash.service"):
+            self.assertIn("systemctl --user enable -q %s" % unit, text)
+            self.assertIn("systemctl --user restart %s" % unit, text)
+            self.assertIn("systemctl --user disable --now %s" % unit, text)
 
 
 if __name__ == "__main__":

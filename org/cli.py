@@ -809,6 +809,13 @@ def cmd_repos(args) -> int:
 def cmd_pump(args) -> int:
     from . import dispatch
 
+    if getattr(args, "serve", False):
+        from . import pumpd
+
+        # The service: one line when it starts, then only what changes (systemd keeps the output).
+        print("org pump: serving every %g s for %s" % (args.interval, args.home), flush=True)
+        pumpd.serve(Ledger(args.home), interval=args.interval, log=lambda m: print(m, flush=True))
+        return 0
     started = dispatch.pump(Ledger(args.home), log=lambda m: print("  " + m))
     print("started: %s" % (", ".join(started) or "nothing"))
     return 0
@@ -1097,7 +1104,10 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--no-build", action="store_true", help="the image is already on that host")
     ss.add_parser("rm").add_argument("name")
     s.set_defaults(fn=cmd_node)
-    sub.add_parser("pump", help="start queued runs that can now be placed").set_defaults(fn=cmd_pump)
+    s = sub.add_parser("pump", help="start queued runs that can now be placed; --serve keeps doing it (org's service)")
+    s.add_argument("--serve", action="store_true", help="pump every --interval seconds until stopped: what org-pump.service runs")
+    s.add_argument("--interval", type=float, default=10.0, help="seconds between two passes of --serve (default 10)")
+    s.set_defaults(fn=cmd_pump)
 
     s = sub.add_parser("release", help="start a held run of a plan whatever it waited for")
     s.add_argument("run", help="a run, or a spec (its latest run)")

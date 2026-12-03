@@ -21,6 +21,9 @@
 #   org-cache                          the build cache: a container of its own that every engineer
 #                                      reads and writes, with no login. Left running.
 #                                      (machines.incus.cache.enabled false: not made, not used)
+#   org-pump.service                   the pump, a service of this user: it starts queued runs,
+#                                      enforces caps and wakes the manager's loop every ten
+#                                      seconds, whether or not anyone looks (org/pumpd.py)
 #   org-dash.service                   the dashboard, a service of this user
 #
 # Run it again after fetching a new version; it takes a few seconds when everything exists.
@@ -54,7 +57,8 @@ done
 
 if [ -n "$down" ]; then
   systemctl --user disable --now org-dash.service >/dev/null 2>&1 || true
-  say "the dashboard is stopped. Engineers that were running keep running; \`org up\` brings the view of them back."
+  systemctl --user disable --now org-pump.service >/dev/null 2>&1 || true
+  say "the dashboard and the pump are stopped. Engineers that were running keep running; nothing queued starts and the loop sleeps until \`org up\`."
   exit 0
 fi
 
@@ -217,13 +221,32 @@ if [ "$cache_on" != false ]; then
   fi
 fi
 
-# ---- 6. the dashboard, as a service of this user
-# Turns and reviews that the pump starts are children of the dashboard, so they sit in this unit's cgroup. A
-# restart, as `org upgrade` does, must end the dashboard only: with the default KillMode=control-group it would
-# kill the turn that runs the upgrade before the upgrade lifts its drain. The price is that stopping the unit
-# (`org down`) leaves a running turn alive; a turn ends at its own limits.
-# The text below is an unquoted here-document, so bash expands it: it must hold no backquote and no $( ),
-# or the command in it runs. The comment above sat inside it once, and every `org upgrade` ran `org down`.
+# ---- 6. the pump and the dashboard, each a service of this user
+# The pump is what keeps the organization moving: it is its own unit, restarted whenever it ends, so that a
+# dashboard that is down stops nothing. Turns and reviews that a pump starts are children of the unit that
+# pumped, so they sit in its cgroup. A restart, as `org upgrade` does, must end the service's own process
+# only: with the default KillMode=control-group it would kill the turn that runs the upgrade before the
+# upgrade lifts its drain. The price is that stopping a unit (`org down`) leaves a running turn alive; a
+# turn ends at its own limits.
+# The texts below are unquoted here-documents, so bash expands them: they must hold no backquote and no
+# $( ), or the command in it runs. The comment above sat inside one once, and every `org upgrade` ran
+# `org down`.
+pump_unit="$HOME/.config/systemd/user/org-pump.service"
+mkdir -p "$(dirname "$pump_unit")"
+cat > "$pump_unit" <<UNIT
+[Unit]
+Description=org pump: starts queued runs, enforces caps, wakes the manager's loop
+
+[Service]
+ExecStart=$HOME/.local/bin/org pump --serve
+Restart=always
+RestartSec=5
+KillMode=process
+Environment=PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=default.target
+UNIT
 unit="$HOME/.config/systemd/user/org-dash.service"
 mkdir -p "$(dirname "$unit")"
 cat > "$unit" <<UNIT
@@ -241,12 +264,15 @@ Environment=PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
 WantedBy=default.target
 UNIT
 if systemctl --user daemon-reload 2>/dev/null; then
-  # Restarted, so that it runs the release just installed and not the one it started from.
+  # Restarted, so that each runs the release just installed and not the one it started from.
+  systemctl --user enable -q org-pump.service
+  systemctl --user restart org-pump.service
   systemctl --user enable -q org-dash.service
   systemctl --user restart org-dash.service
+  say "pump: org-pump.service is running"
   say "dashboard: $("$org" dash --url)"
 else
-  say "warning: no user service manager here (is lingering enabled for $(id -un)?). Start the dashboard by hand: org dash --no-open"
+  say "warning: no user service manager here (is lingering enabled for $(id -un)?). Start both by hand: org pump --serve, and org dash --no-open"
 fi
 
 # ---- 7. what is still missing
