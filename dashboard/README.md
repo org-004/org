@@ -7,7 +7,9 @@ page that can approve and stop.
 
 - **Where.** GitHub Pages, published from this directory by `.github/workflows/dashboard.yml` on
   every push to `main` that touches it.
-- **What it shows.** The budget cycles with what each cost; for the chosen cycle the spend against
+- **What it shows.** The budget cycles with what each cost; for the chosen cycle each program's
+  measure as its plan's "Measure:" line states it (the current cycle's live, a past cycle's as it
+  ended), the spend against
   each program's share, each program's task graph (the picture of `programs/<p>/graph.md`) with
   its table, the runs, and the manager's turns. It reads again once a minute.
 - **Who sees it.** The page and its script are public; the rows are not. `read-policy.sql` is the

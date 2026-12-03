@@ -182,6 +182,19 @@ function spendSection(c) {
       el("tbody", null, rows)));
 }
 
+// Each program's measure as its plan states it (the "Measure:" line of programs/<p>/program.md),
+// as last copied in the chosen cycle: the current cycle's is live, a past cycle's is where it ended.
+function measuresSection(c) {
+  const rows = [...c.programs].sort((a, b) => String(a.name || a.program).localeCompare(String(b.name || b.program)))
+    .map((p) => el("tr", null, el("td", null, p.name || p.program), el("td", { class: "wide" }, p.measure || "not stated yet")));
+  return el("section", null,
+    el("h2", null, "Measures, " + day(c.start) + " – " + day(c.end)),
+    rows.length ? el("table", null,
+      el("thead", null, el("tr", null, el("th", null, "Program"), el("th", null, "Measure, as its plan states it"))),
+      el("tbody", null, rows))
+      : el("p", { class: "muted" }, "No program was recorded in this cycle."));
+}
+
 // The same picture as programs/<p>/graph.md in the desk (org/board.py).
 const LIGHT = ["classDef planned fill:#f6f8fa,stroke:#8c959f,stroke-dasharray: 4 3,color:#24292f", "classDef queued fill:#ddf4ff,stroke:#54aeff,color:#24292f",
   "classDef held fill:#fff8c5,stroke:#d4a72c,color:#24292f", "classDef running fill:#54aeff,stroke:#0969da,color:#ffffff",
@@ -230,7 +243,7 @@ function graphsSection(c, data) {
     return found.length ? found.includes(c.i) : c.current; // a task with no run yet is the current cycle's
   };
   const keys = new Map();
-  for (const p of data.org_programs) if (!keys.has(p.program)) keys.set(p.program, p); // newest first: the newest name and measure
+  for (const p of data.org_programs) if (!keys.has(p.program)) keys.set(p.program, p); // newest first: the newest name
   for (const t of data.org_tasks) if (!keys.has(t.program)) keys.set(t.program, null);
   const parts = [];
   for (const [key, p] of [...keys.entries()].sort((a, b) => String((a[1] && a[1].name) || a[0]).localeCompare(String((b[1] && b[1].name) || b[0])))) {
@@ -238,7 +251,6 @@ function graphsSection(c, data) {
     const counts = {};
     for (const t of tasks) counts[t.status] = (counts[t.status] || 0) + 1;
     parts.push(el("h3", null, (p && p.name) || key || "(no program)"));
-    if (p && p.measure) parts.push(el("div", { class: "muted" }, "Measure: " + p.measure));
     if (!tasks.length) { parts.push(el("p", { class: "muted" }, "No task of this program in this cycle.")); continue; }
     parts.push(el("div", null, tasks.length + " task(s): " + Object.entries(counts).map(([s, n]) => n + " " + s).join(", ") + "."));
     const box = el("div", { class: "graph" });
@@ -340,7 +352,7 @@ function render() {
   const list = cycles(data);
   const chosen = list.find((c) => c.i === state.chosen) || list.find((c) => c.current) || list[0];
   chosen.all = list;
-  main.replaceChildren(cyclesSection(list, chosen), spendSection(chosen), graphsSection(chosen, data), runsSection(chosen), turnsSection(chosen));
+  main.replaceChildren(cyclesSection(list, chosen), measuresSection(chosen), spendSection(chosen), graphsSection(chosen, data), runsSection(chosen), turnsSection(chosen));
 }
 
 /* The sign-in library takes a browser lock (navigator.locks) around every use of the
