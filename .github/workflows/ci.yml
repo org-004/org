@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "org/094-*"]
   pull_request:
   # By hand, from the Actions page or `gh workflow run CI --ref <branch>`.
   workflow_dispatch:
