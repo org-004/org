@@ -65,7 +65,7 @@ things, keeps any that already exist, and then runs `org doctor`:
 |---|---|---|
 | a release | this copy of org, in `~/.local/share/org/releases/<commit>` | `current` points at the one in use and `~/.local/bin/org` at `current`; earlier releases stay on disk |
 | Claude Code | installed for the `org` user when it is missing | for the manager's sessions; no login is made |
-| `org-base` | the template: an unprivileged Incus container (Debian 13) with python3, git, gh, tmux, Docker and Claude Code, and no login in it | every engineer is a copy of it, and it is left stopped |
+| `org-base` | the template: an unprivileged Incus container (Debian 13) with python3, git, gh, tmux, Docker and Claude Code, the tools `machines.incus.template` names, and no login in it | every engineer is a copy of it, and it is left stopped |
 | `org-cache` | the build cache: an unprivileged Incus container (Debian 13) running `bazel-remote` 2.6.4 | left running; see [The build cache](#the-build-cache) |
 | `org-dash.service` | the dashboard, a systemd service of the `org` user | restarted by every `org up`, so it runs the release just installed |
 
@@ -641,6 +641,67 @@ by `org up`, which makes a new and empty one, is how to empty the cache. It is a
 port or size takes effect, because an existing container is not reconfigured. Engineers
 dispatched in between build without the cache.
 
+## Tools in the template
+
+What a project builds with can be in the template, so every engineer starts with it instead of
+installing it at the start of each run. An installation names those tools in its own
+`config.json`, under `machines.incus.template`, not in org's code:
+
+- `packages`: Debian packages, installed with `apt-get install -y` after org's own tools.
+- `setup`: shell commands, one line each, run in order as root by `sh -ec` after the packages.
+  Something every user needs on PATH goes in `/usr/local/bin`.
+
+The settings take effect when a template is built: `org up --rebuild-template` builds a new
+`org-base-<timestamp>` with them and makes engineers copies of it (the machine's first `org up`
+builds its template with them too). A template already built is not changed. With more than one
+machine, run it on each. A package that does not install or a command that does not finish
+fails the build with its name, as in `template: org-base-... is not used: these from
+machines.incus.template did not finish: package clang-tidy-18`, and engineers stay copies of
+the template they were; the failed container is left stopped for a look, and `incus delete` removes
+it. A setting of the wrong shape is refused by `org up` before anything is built. Nothing set,
+or empty lists, builds the template as before. Tokens are never there: a command must not log in.
+
+The tools `org-004/solar-bay-assembly` builds and checks with (Bazelisk as `bazel`, `clang-tidy-18`,
+and Xvfb, ffmpeg and Mesa for its pictures), as they stand in `config.json`:
+
+```json
+{
+  "machines": {
+    "incus": {
+      "template": {
+        "packages": [
+          "clang-tidy-18",
+          "xvfb",
+          "libgl1",
+          "libglx-mesa0",
+          "libgl1-mesa-dri",
+          "libxrandr2",
+          "libxinerama1",
+          "libxcursor1",
+          "libxi6",
+          "libxext6",
+          "ffmpeg",
+          "mesa-utils"
+        ],
+        "setup": [
+          "curl -fsSL -o /usr/local/bin/bazel https://github.com/bazelbuild/bazelisk/releases/latest/download/bazelisk-linux-$(dpkg --print-architecture) && chmod 755 /usr/local/bin/bazel"
+        ]
+      }
+    }
+  }
+}
+```
+
+The same, set from the command line and applied:
+
+```sh
+org config set machines.incus.template '{"packages": ["clang-tidy-18", "xvfb", "libgl1", "libglx-mesa0", "libgl1-mesa-dri", "libxrandr2", "libxinerama1", "libxcursor1", "libxi6", "libxext6", "ffmpeg", "mesa-utils"], "setup": ["curl -fsSL -o /usr/local/bin/bazel https://github.com/bazelbuild/bazelisk/releases/latest/download/bazelisk-linux-$(dpkg --print-architecture) && chmod 755 /usr/local/bin/bazel"]}'
+org up --rebuild-template
+```
+
+`incus/template_env.py` turns the setting into shell lines that `org up` writes above
+`incus/bootstrap.sh`; `tests/test_template_tools.py` holds this example to the README.
+
 ## Running the installation
 
 ```sh
@@ -668,8 +729,8 @@ org resume --interrupted               # after the VM restarts: every run whose 
   the container of every run that was already finished, after one last measurement of each; see
   [A finished run's machine](#a-finished-runs-machine) for turning that off first.
 - **The template.** `org up --rebuild-template` builds `org-base-<timestamp>` from
-  `incus/bootstrap.sh`, points `machines.incus.base` at it, and leaves the old template where
-  it was.
+  `incus/bootstrap.sh` and the installation's own tools ([Tools in the template](#tools-in-the-template)),
+  points `machines.incus.base` at it, and leaves the old template where it was.
 - **After a restart.** The tokens lived in memory, in the VM and in every container. `org-vm up`
   hands them to the VM again. `org resume --interrupted` then starts each stopped container,
   copies the tokens into it again, and restarts its runner, which continues from its last
@@ -962,6 +1023,9 @@ Everything is optional; these are the values `org up` sets and the defaults arou
 and do not change an existing one. The memory limit's settings, `machines.incus.memory` and
 `machines.incus.memory_reserve`, are described under [The memory limit](#the-memory-limit); both
 are absent from the file above because they have defaults.
+
+`machines.incus.template` (`packages` and `setup`, absent by default) names the installation's own
+tools for the template, read when `org up` builds one; see [Tools in the template](#tools-in-the-template).
 
 `machines.after_finish` (`delete` or `keep`, default `delete`) is described under
 [A finished run's machine](#a-finished-runs-machine).
