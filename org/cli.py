@@ -664,31 +664,50 @@ def cmd_chats(args) -> int:
 
 
 def cmd_store(args) -> int:
-    """The database the ledger is copied to: whether it is on, what was sent, and, with --sync, a copy now."""
+    """The database the ledger is copied to and the bucket the transcripts are: whether each is on,
+    what was sent, and, with --sync, a copy now."""
     from . import store
 
     ledger = Ledger(args.home)
     if args.sync:
-        if not store.on(ledger):
+        if not store.on(ledger) and store.storage(ledger) is None:
             print("The store is off: %s" % (store.problem(ledger) or "no %s" % store.env_file(ledger)), file=sys.stderr)
             return 1
-        try:
-            got = store.sync(ledger)
-        except store.StoreError as e:
-            print("The database refused: %s" % e, file=sys.stderr)
-            return 1
-        sent = ", ".join("%s %d" % (k, n) for k, n in sorted(got["sent"].items())) or "no row changed"
-        print("Sent: %s%s." % (sent, "; heartbeat written" if got["heartbeat"] else ""))
+        if store.on(ledger):
+            try:
+                got = store.sync(ledger)
+            except store.StoreError as e:
+                print("The database refused: %s" % e, file=sys.stderr)
+                return 1
+            sent = ", ".join("%s %d" % (k, n) for k, n in sorted(got["sent"].items())) or "no row changed"
+            print("Sent: %s%s." % (sent, "; heartbeat written" if got["heartbeat"] else ""))
+        if store.storage(ledger) is not None:
+            try:
+                up = store.upload_due(ledger)
+            except store.StoreError as e:
+                print("The bucket refused: %s" % e, file=sys.stderr)
+                return 1
+            print("Uploaded: %d file(s); %d file(s) wait for the next pass." % (up["uploaded"], up["waiting"]))
     st = store.status(ledger)
     if args.json:
         print(json.dumps(st, indent=2, sort_keys=True))
         return 0
-    if not st["on"]:
+    tr = st["transcripts"]
+    if not st["on"] and not tr["on"]:
         print("The store is off: %s." % (st["problem"] or "no %s" % st["env_file"]))
         return 0
-    print("The store is on (%s): %d row(s) copied, last at %s%s." % (
-        st["env_file"], st["rows"], fmt_clock(st["last_ok_at"]) if st["last_ok_at"] else "never",
-        "; last error: %s" % st["last_error"] if st["last_error"] else ""))
+    if st["on"]:
+        print("The store is on (%s): %d row(s) copied, last at %s%s." % (
+            st["env_file"], st["rows"], fmt_clock(st["last_ok_at"]) if st["last_ok_at"] else "never",
+            "; last error: %s" % st["last_error"] if st["last_error"] else ""))
+    else:
+        print("The database copy is off: %s." % (st["problem"] or "no %s" % st["env_file"]))
+    if tr["on"]:
+        print("Transcripts (bucket %s): %d uploaded, %d waiting, last at %s%s." % (
+            tr["bucket"], tr["uploaded"], tr["waiting"], fmt_clock(tr["last_at"]) if tr["last_at"] else "never",
+            "; last error: %s" % tr["last_error"] if tr["last_error"] else ""))
+    else:
+        print("Transcripts: not uploaded (no storage key in %s)." % st["env_file"])
     return 0
 
 
@@ -1187,8 +1206,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("board", help="write each program's graph.md and scoreboard.md into the desk now").set_defaults(fn=cmd_board)
 
-    s = sub.add_parser("store", help="the database the ledger is copied to, and --sync to copy what changed now")
-    s.add_argument("--sync", action="store_true", help="send every row that changed since it was last sent")
+    s = sub.add_parser("store", help="the database the ledger is copied to and the transcripts' bucket, and --sync to copy what changed now")
+    s.add_argument("--sync", action="store_true", help="send every row and upload every ended run's transcript that changed since it was last sent")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_store)
     s = sub.add_parser("chats", help="the chats held in the desk on this machine and what each cost")
