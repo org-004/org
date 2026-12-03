@@ -170,6 +170,18 @@ turn is one line of `loop/turns.jsonl`, its log is beside it, and its cost is a 
 `manager.jsonl`. A turn is killed at `loop.turn_max_usd` or `loop.turn_timeout_min`; two failed
 turns in a row pause the loop and send one message.
 
+**The spend audit.** Once a budget window, after the reset that closes it, the loop starts one
+more session that no manager runs (`org/audit.py`): a fresh one, given what org's code collected
+about the window just closed (each program's dollars and slot-hours against its share, its share
+left unspent at the reset, each run's forecast against what it took, the chains of tasks and the
+measure, idle slots while budget remained, and what the managers' turns cost), and asked whether
+each program's dollars bought results. It changes nothing: it may only read, org writes its answer
+to `audit/<YYYY-MM-DD>.md` in the desk (the window's end date), commits that one file and pushes.
+It costs at most `loop.audit_max_pct` points of the weekly limit (1), off the top: its line of
+`scoreboard.md` is its own and it is in no program's row. It runs at most once a window, also
+after a restart or a lost `loop/state.json`, and a failed one is not tried again.
+`org audit --dry-run` prints the message it would get for the last closed window.
+
 **Your part.**
 
 1. `org up` starts everything. Nothing starts by itself until `loop.enabled` is true.
@@ -894,6 +906,7 @@ org graph                       every plan: specs, runs, what waits, each review
 org release <run or spec>       start a held run of a plan anyway
 org notify test                 send one test message to notify.url
 org loop status|pause [reason]|resume                    the manager's loop
+org audit --dry-run             the spend audit's message for the last closed budget window
 org machine ls | rm <run>       org pool                   org pump
 org program [--json]            each program's share of the budget window against what it used
 org board                       write each program's graph.md and scoreboard.md into the desk now
@@ -935,7 +948,8 @@ Everything is optional; these are the values `org up` sets and the defaults arou
   "graph": {"max_retries": 1, "max_resumes": 2, "dead_after_min": 5, "review_timeout_min": 15,
             "pause_above_weekly_pct": 80},
   "loop": {"enabled": false, "gap_min": 5, "settle_s": 120, "idle_wake_h": 6, "turn_max_usd": 10,
-           "turn_timeout_min": 60, "turns_max_share": 0.4, "window_max_usd": 150, "tells_per_day": 6},
+           "turn_timeout_min": 60, "turns_max_share": 0.4, "window_max_usd": 150, "tells_per_day": 6,
+           "audit": true, "audit_max_pct": 1},
   "notify": {"url": null, "headers": {}}
 }
 ```
@@ -972,7 +986,9 @@ least; `settle_s`, how long a run's end must stand, over two ticks, before it wa
 looks again; `turn_max_usd` and `turn_timeout_min`, the cost and the minutes at which a turn is
 killed; `turns_max_share`, the part of a program's dollars of a window that its manager's turns
 may cost; `window_max_usd`, what the turns of a window may cost where there are no programs or
-their dollars are not known; and `tells_per_day`, how many lines of a turn's `tell` are sent to you in a local day.
+their dollars are not known; `tells_per_day`, how many lines of a turn's `tell` are sent to you in a local day;
+and `audit` and `audit_max_pct`, whether the spend audit runs once a window and the points of the
+weekly limit it may cost.
 `manager.turn_model` and `manager.turn_effort` are a turn's model and effort, and `null` means the
 chat's own. A turn starts only with `manager.direct` true and `manager.permission_mode`
 `bypassPermissions`. `org doctor` has a `loop` row, and warns when the loop is on and

@@ -29,7 +29,9 @@ configuration; what bounds the loop is the program's share of the window, `turns
                     "brake_told": null | resets_at of the reading the brake message was sent for,
                     "begun": [program],           programs that have had their first turn started
                     "slot_told": {program: n},    how many runs had ended when its last turn started
-                    "no_room": {program: why}}    programs no turn starts for: their money is used
+                    "no_room": {program: why},    programs no turn starts for: their money is used
+                    "audited": [date],            windows whose spend audit was started (org/audit.py)
+                    "audit_wait": str}            why a due audit waits
                  With programs (org/programs.py) every turn belongs to one, `running.program`,
                  and the keys of `pending` are "<reason>:<program>". Without them the one
                  program is "" and the keys are the bare reasons.
@@ -44,6 +46,13 @@ configuration; what bounds the loop is the program's share of the window, `turns
   turn-<n>.md    the message the turn was given, written by the turn process before it starts
                  the session, for whoever reads the log later.
   pumped.json    {"at": wall}: stamped by `tick` on every call while the loop is on (R22).
+  audit-<date>.json  the spend audit of the window that ended on <date> was started (org/audit.py):
+                 written once, before its turn's process starts, and never removed.
+
+The spend audit is a turn too (reason "audit", no program; see org/audit.py): numbered with the
+others and one at a time with them, but not a manager's. Its line has `audit` {"window", "cap_usd",
+"report", "commit", "pushed"}; it counts in no program's turns, its failure neither pauses the loop
+nor is retried, and it has no `tell`.
 
 Every time here is a wall-clock time, as a person reads it, except the limits of a running turn,
 which the turn process measures with `time.monotonic()` (R24). A wall time that jumped while the
@@ -259,7 +268,8 @@ def _started(ledger: Ledger, state: dict) -> int:
 
 
 def _last_line(ledger: Ledger) -> Optional[dict]:
-    lines = turns(ledger)
+    """The newest manager's turn line (the spend audit's are not)."""
+    lines = [line for line in turns(ledger) if not _is_audit(line)]
     return max(lines, key=lambda line: line["turn"]) if lines else None
 
 
@@ -383,6 +393,22 @@ def _tick(ledger: Ledger, log, clock: Clock) -> Optional[str]:
     step("notify", lambda: notify.flush(ledger))
     if state.get("paused") or state.get("running"):
         return None
+    from . import audit
+
+    owed = step("audit", lambda: audit.due(ledger, state, now))
+    if owed:
+        # Before any program's reason: it waits for no gap and, as every turn, for the one running.
+        held = step("budget", lambda: _held_back(ledger, state, now))
+        if held is None or held:
+            step("state", lambda: _write_state(ledger, state))
+            step("notify", lambda: notify.flush(ledger))
+            return None
+        try:
+            start(ledger, state, owed, now, clock_offset=now - time.time())
+            return owed["why"]
+        except Exception as e:  # noqa: BLE001
+            log("loop: starting the spend audit failed: %s: %s" % (type(e).__name__, e))
+            return None
     if step("problems", lambda: manager.turn_problems(ledger)) != []:
         return None
     why = step("due", lambda: due(ledger, state, now))
@@ -519,7 +545,7 @@ def due(ledger: Ledger, state: dict, now: float) -> Optional[dict]:
     keys = _program_keys(ledger)
     named = bool(keys)
     runs = _runs(ledger)
-    lines = turns(ledger)
+    lines = [line for line in turns(ledger) if not _is_audit(line)]
     used = _usage(ledger, now) if named else None
     owner = {r: _program_of(ledger, rec) for r, (rec, _, _) in runs.items()} if named else {}
     seen = state.get("seen") or {}
@@ -655,6 +681,8 @@ def start(ledger: Ledger, state: dict, why: dict, now: float, clock_offset: floa
     # A number whose log or message is already on disk is never used again, whatever the state says.
     while log_path(ledger, n).exists() or message_path(ledger, n).exists():
         n += 1
+    if why["why"] == "audit":
+        return _start_audit(ledger, state, why, now, n, clock_offset)
     runs = _runs(ledger)
     seen = state.setdefault("seen", {})
     key = str(why.get("program") or "")
@@ -679,6 +707,26 @@ def start(ledger: Ledger, state: dict, why: dict, now: float, clock_offset: floa
     else:
         pending = {}
     state.update(turns=n, running=running, pending=pending)
+    _write_state(ledger, state)
+    running["pid"] = _launch(ledger, n, clock_offset)
+    _write_state(ledger, state)
+    return running
+
+
+def _start_audit(ledger: Ledger, state: dict, why: dict, now: float, n: int, clock_offset: float) -> dict:
+    """`start` for the spend audit (org/audit.py): its window's marker first (once, O_EXCL: a
+    second process, or a state that was lost, finds it there and starts nothing), then the state
+    with the turn running and the window in `audited`, then the process. No run is marked seen and
+    no program's settling is cleared: the audit is told of no run."""
+    from . import audit, dispatch
+
+    a = dict(why["audit"])
+    if not audit.mark(ledger, a["window"], n, now):
+        raise RuntimeError("the spend audit of the window ending %s was started already" % a["window"])
+    running = {"turn": n, "pid": None, "boot": dispatch._boot_id(), "started_at": now, "why": "audit", "runs": [],
+               "detail": why.get("detail") or "", "log": log_path(ledger, n).name, "audit": a}
+    audited = [d for d in (state.get("audited") or []) if d != a["window"]][-9:] + [a["window"]]
+    state.update(turns=n, running=running, audited=audited)
     _write_state(ledger, state)
     running["pid"] = _launch(ledger, n, clock_offset)
     _write_state(ledger, state)
@@ -744,7 +792,7 @@ def reap(ledger: Ledger, state: dict, now: float) -> None:
         if gone and not has_line:
             _append_line(ledger, turn_line(n, running.get("started_at") or now, now, running.get("why") or "?",
                                            running.get("runs") or [], _logged_cost(ledger, n), "failed", NO_LINE, None, None,
-                                           running.get("program")))
+                                           running.get("program"), extra=_audit_extra(running)))
         if gone or has_line:
             state["running"] = None
     elif running is not None:
@@ -759,6 +807,8 @@ def reap(ledger: Ledger, state: dict, now: float) -> None:
             continue
         reaped = line["turn"]
         state["reaped"] = reaped
+        if _is_audit(line):
+            continue  # the spend audit tells nothing, and its failure is not the managers' (org/audit.py)
         outcome = line.get("outcome")
         if outcome == "ok":
             state["failures"], state["last_failure"] = 0, None
@@ -830,7 +880,7 @@ def window_cost(ledger: Ledger, now: float, program: Optional[str] = None, lines
 
     win = programs.window(ledger, now)
     return round(sum(float(line.get("cost_usd") or 0) for line in (turns(ledger) if lines is None else lines)
-                     if _num(line.get("started_at")) and win["start"] <= line["started_at"] <= win["end"]
+                     if _num(line.get("started_at")) and not _is_audit(line) and win["start"] <= line["started_at"] <= win["end"]
                      and (program is None or _line_program(line) == program)), 6)
 
 
@@ -858,6 +908,20 @@ def room(ledger: Ledger, now: float, key: str, used: Optional[dict], lines: Opti
     if cost >= float(setting(ledger, "window_max_usd")):
         return "the turns of this window have cost %s, loop.window_max_usd (%s)" % (fmt_usd(cost), fmt_usd(float(setting(ledger, "window_max_usd"))))
     return ""
+
+
+def _is_audit(line: dict) -> bool:
+    """A line of the spend audit (org/audit.py): no manager's turn, and counted as none."""
+    return line.get("why") == "audit"
+
+
+def audit_cost(ledger: Ledger, now: float) -> Tuple[int, float]:
+    """How many spend audits started in the budget window of `now`, and what they cost."""
+    from . import programs
+
+    win = programs.window(ledger, now)
+    mine = [line for line in turns(ledger) if _is_audit(line) and _num(line.get("started_at")) and win["start"] <= line["started_at"] <= win["end"]]
+    return len(mine), round(sum(float(line.get("cost_usd") or 0) for line in mine), 6)
 
 
 def _line_program(line: dict) -> str:
@@ -1081,7 +1145,7 @@ def _program_section(ledger: Ledger, key: str, now: float) -> str:
 def _turns_section(ledger: Ledger, now: float, program: str = "") -> str:
     """The last three turns: of `program` when the turn is one program's, else of all."""
     lines = ["## The last turns%s" % ((" of `%s`" % program) if program else ""), ""]
-    last = sorted((line for line in turns(ledger) if not program or _line_program(line) == program), key=lambda line: line["turn"])[-3:]
+    last = sorted((line for line in turns(ledger) if not _is_audit(line) and (not program or _line_program(line) == program)), key=lambda line: line["turn"])[-3:]
     if not last:
         return "\n".join(lines + ["No turn%s has run before this one." % ((" of this program" if program else ""))])
     for line in last:
@@ -1286,6 +1350,8 @@ def run_turn(ledger: Ledger, turn: int, clock_offset: float = 0.0) -> int:
     started_at = running.get("started_at") if _num(running.get("started_at")) else wall()
     why, runs = running.get("why") or "?", list(running.get("runs") or [])
     program = str(running.get("program") or "")
+    # The spend audit runs here as a turn does, with its own message, session, cap and answer (org/audit.py).
+    spend_audit = why == "audit"
     mgr = ledger.config().get("manager") or {}
     model = mgr.get("turn_model") or mgr.get("model")
     meter = stream.Meter(pricing.table(ledger.config().get("pricing")))
@@ -1304,15 +1370,26 @@ def run_turn(ledger: Ledger, turn: int, clock_offset: float = 0.0) -> int:
     main = threading.current_thread() is threading.main_thread()
     before = signal.signal(signal.SIGTERM, on_term) if main else None
     try:
-        text = message(ledger, running, wall())
-        write_text(message_path(ledger, turn), text)
-        cmd = command(ledger, text)
-        cap_usd = float(setting(ledger, "turn_max_usd"))
+        if spend_audit:
+            from . import audit
+
+            cap_usd = float((running.get("audit") or {}).get("cap_usd") or 0)
+            if cap_usd <= 0:
+                raise RuntimeError("the spend audit has no cap")
+            cap_name = "the spend audit's cap, loop.audit_max_pct"
+            text = audit.message(ledger, running, wall())
+            write_text(message_path(ledger, turn), text)
+            cmd, session_env = audit.command(ledger), audit.env(ledger)
+        else:
+            cap_usd, cap_name = float(setting(ledger, "turn_max_usd")), "loop.turn_max_usd"
+            text = message(ledger, running, wall())
+            write_text(message_path(ledger, turn), text)
+            cmd, session_env = command(ledger, text), manager.turn_env(ledger)
         limit_s = float(setting(ledger, "turn_timeout_min")) * 60
         log_path(ledger, turn).parent.mkdir(parents=True, exist_ok=True)
         with open(log_path(ledger, turn), "ab") as log:
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    cwd=str(ledger.desk), env=manager.turn_env(ledger), start_new_session=True)
+                                    cwd=str(ledger.desk), env=session_env, start_new_session=True)
             procs.append(proc)
 
             def kill(why_killed: str) -> None:
@@ -1372,7 +1449,7 @@ def run_turn(ledger: Ledger, turn: int, clock_offset: float = 0.0) -> int:
                     except Exception:  # noqa: BLE001  a reading that cannot be kept does not end the turn
                         pass
                 if meter.total_usd() >= cap_usd:
-                    kill("killed at loop.turn_max_usd (%s): it had cost %s" % (fmt_usd(cap_usd), fmt_usd(meter.total_usd())))
+                    kill("killed at %s (%s): it had cost %s" % (cap_name, fmt_usd(cap_usd), fmt_usd(meter.total_usd())))
             rc = proc.wait()
             threads[2].join(timeout=5)
             for pipe in (proc.stdout, proc.stderr, proc.stdin):
@@ -1392,7 +1469,7 @@ def run_turn(ledger: Ledger, turn: int, clock_offset: float = 0.0) -> int:
         elif not isinstance(final.get("structured"), dict):
             reason = "the session gave no structured answer"
         else:
-            problems = check_answer(final["structured"])
+            problems = audit.check_answer(final["structured"]) if spend_audit else check_answer(final["structured"])
             if problems:
                 reason = "its answer is not valid: %s" % clip("; ".join(problems), 300)
             else:
@@ -1407,15 +1484,29 @@ def run_turn(ledger: Ledger, turn: int, clock_offset: float = 0.0) -> int:
             signal.signal(signal.SIGTERM, before)
     cost = meter.total_usd()
     used = model or meter.model
+    extra = _audit_extra(running)
+    if spend_audit and outcome == "ok":
+        # org writes, commits and pushes the report; the session could do none of it.
+        try:
+            got = audit.deliver(ledger, extra["audit"]["window"], turn, answer["report"], cost, extra["audit"]["cap_usd"])
+        except Exception as e:  # noqa: BLE001
+            got = {"report": None, "commit": None, "pushed": False, "problem": "%s: %s" % (type(e).__name__, clip(e, 300)), "note": None}
+        extra["audit"].update(report=got["report"], commit=got["commit"], pushed=got["pushed"])
+        if got.get("note"):
+            extra["audit"]["note"] = got["note"]
+        if got["problem"]:
+            outcome, reason = "failed", "its report could not be delivered: %s" % got["problem"]
+        # The report is in its file; the line keeps the one-line summary.
+        answer = {"summary": answer.get("summary")} if isinstance(answer, dict) else answer
     ended = wall()
-    _append_line(ledger, turn_line(turn, started_at, ended, why, runs, cost, outcome, reason, answer, used, program))
-    manager.record_session(ledger, "turn", used, cost, "turn %d: %s" % (turn, why), at=ended, program=program)
+    _append_line(ledger, turn_line(turn, started_at, ended, why, runs, cost, outcome, reason, answer, used, program, extra=extra))
+    manager.record_session(ledger, "audit" if spend_audit else "turn", used, cost, "turn %d: %s" % (turn, why), at=ended, program=program)
     return 0
 
 
 def turn_line(turn: int, started_at: float, ended_at: float, why: str, runs: List[str], cost_usd: float,
               outcome: str, reason: Optional[str], answer: Optional[dict], model: Optional[str],
-              program: Optional[str] = None) -> dict:
+              program: Optional[str] = None, extra: Optional[dict] = None) -> dict:
     """One line of turns.jsonl: {"turn", "started_at", "ended_at", "why", "runs", "cost_usd",
     "outcome" (one of OUTCOMES), "reason" (why it failed or stopped, else null), "answer" (the
     valid answer or null), "model", "log": "turn-<n>.log"}, and "program" for a turn of one."""
@@ -1424,7 +1515,15 @@ def turn_line(turn: int, started_at: float, ended_at: float, why: str, runs: Lis
             "model": model, "log": "turn-%04d.log" % turn}
     if program:
         line["program"] = str(program)
+    for k, v in (extra or {}).items():
+        line.setdefault(k, v)
     return line
+
+
+def _audit_extra(running: dict) -> dict:
+    """What the line of a spend audit carries beside a turn's: its window and its cap."""
+    a = running.get("audit") if isinstance(running.get("audit"), dict) else None
+    return {"audit": {"window": a.get("window"), "cap_usd": a.get("cap_usd")}} if a else {}
 
 
 # ---------------------------------------------------------------- the person's commands and the views
@@ -1503,7 +1602,10 @@ def status(ledger: Ledger, clock: Optional[Clock] = None) -> dict:
         out["last"] = lines[-3:]
         runs = _runs(ledger)
         quiet = not any(kind in ("live", "queued", "held", "paused") for _, kind, _ in runs.values())
-        out["next_wake_at"] = _next_wake(ledger, lines[-1] if lines else None, quiet)
+        managers = [line for line in lines if not _is_audit(line)]
+        out["next_wake_at"] = _next_wake(ledger, managers[-1] if managers else None, quiet)
+        if state.get("audit_wait"):
+            out["audit_wait"] = state["audit_wait"]
         if not on:
             out["waits_for"] = "nothing: loop.enabled is not true"
         elif out["paused"]:
@@ -1602,5 +1704,7 @@ def render_status(st: dict) -> str:
     out.append("this budget window: turns cost %s" % fmt_usd(st.get("window_cost_usd") or 0.0))
     for key, why in sorted((st.get("no_room") or {}).items()):
         out.append("no turn starts%s: %s" % ((" for %s" % key) if key else "", why))
+    if st.get("audit_wait"):
+        out.append("spend audit: %s" % st["audit_wait"])
     out.append("brake: %s" % (st["brake"] if st.get("brake") else "not holding"))
     return "\n".join(out)

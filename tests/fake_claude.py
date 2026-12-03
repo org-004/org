@@ -61,6 +61,8 @@ def parse(argv):
 
 # The first words of a turn of the manager's loop: org/loop.py, OPENING. A test checks that the two agree.
 TURN_OPENING = "A turn of the manager's loop"
+# The first words of the spend audit's message: org/audit.py, OPENING. Its turn is "audit".
+AUDIT_OPENING = "The spend audit of a budget window"
 
 
 def label_of(prompt, turns=None):
@@ -69,6 +71,8 @@ def label_of(prompt, turns=None):
 
     # A turn of the loop is known by its start alone: its message quotes reports, reviews and `org status`, which may hold
     # any of the markers below, and nothing else begins with these words.
+    if prompt.startswith(AUDIT_OPENING):
+        return "audit"
     if prompt.startswith(TURN_OPENING):
         m = re.match(re.escape(TURN_OPENING) + r" \(turn (\d+)\)", prompt)
         if m and "turn:" + m.group(1) in (turns or {}):
@@ -127,7 +131,7 @@ def main():
                             "flags": sorted(flags), "prompt": prompt, "cwd": os.getcwd(),
                             "system_prompt": opts.get("--append-system-prompt", "")[:200],
                             "env": {k: os.environ.get(k) for k in ("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", "IS_SANDBOX", "ORG_RUN_DIR",
-                                                                 "CLAUDE_CODE_SHELL_PREFIX", "ORG_ACTOR")}}) + "\n")
+                                                                 "CLAUDE_CODE_SHELL_PREFIX", "ORG_ACTOR", "GH_TOKEN")}}) + "\n")
 
     resume = opts.get("--resume")
     sid = resume or opts.get("--session-id") or str(uuid.uuid4())
