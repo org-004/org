@@ -3,13 +3,18 @@
 No database is reached here. `psql` is a script of this file's own that writes down what it was
 given: its arguments, the PG* variables of its environment, and the script on its standard input.
 """
+import gzip
 import io
 import json
 import os
+import socket
 import stat
 import sys
+import threading
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -54,7 +59,7 @@ class StoreCase(Case):
         self.old = {k: os.environ.get(k) for k in ("PATH", "FAKE_PSQL_OUT")}
         os.environ["PATH"] = "%s%s%s" % (self.bin, os.pathsep, os.environ.get("PATH", ""))
         os.environ["FAKE_PSQL_OUT"] = str(self.out)
-        store._state.update(at=0.0, schema=False, error=None)
+        store._state.update(at=0.0, schema=False, error=None, upload_error=None)
 
     def tearDown(self):
         for k, v in self.old.items():
@@ -359,6 +364,262 @@ class Commands(StoreCase):
         self.assertIn("The store is off", err)
         code, out, _ = self.run_cli("store")
         self.assertIn("The store is off: no %s." % self.env_path, out)
+
+
+KEY = "sb_secret_Zq9-tEsT-kEy_0123456789"
+
+
+class Bucket(BaseHTTPRequestHandler):
+    """A stand-in for the storage API: buckets and objects in memory, every request written down.
+    `server.answer(method, path)` may return (status, body) to answer instead; `server.delay` slows every answer."""
+
+    def _serve(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(n) if n else b""
+        srv = self.server
+        srv.requests.append({"method": self.command, "path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()}, "body": body})
+        time.sleep(srv.delay)
+        got = srv.answer(self.command, self.path)
+        if got is None:
+            if self.command == "GET" and self.path.startswith("/storage/v1/bucket/"):
+                name = self.path.rsplit("/", 1)[1]
+                got = (200, {"id": name, "name": name, "public": srv.buckets[name]}) if name in srv.buckets else (400, {"statusCode": "404", "error": "Bucket not found", "message": "Bucket not found"})
+            elif self.command == "POST" and self.path == "/storage/v1/bucket":
+                made = json.loads(body)
+                srv.buckets[made["id"]] = made["public"]
+                got = (200, {"name": made["id"]})
+            elif self.command == "POST" and self.path.startswith("/storage/v1/object/"):
+                srv.objects[self.path[len("/storage/v1/object/"):]] = body
+                got = (200, {"Key": self.path, "Id": "x"})
+            else:
+                got = (404, {"message": "no such route"})
+        data = json.dumps(got[1]).encode()
+        try:
+            self.send_response(got[0])
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except OSError:  # the client gave up waiting
+            pass
+
+    do_GET = do_POST = _serve
+
+    def log_message(self, *args):
+        pass
+
+
+class Transcripts(StoreCase):
+    def setUp(self):
+        super().setUp()
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), Bucket)
+        self.srv.daemon_threads = True
+        self.srv.requests, self.srv.buckets, self.srv.objects, self.srv.delay = [], {}, {}, 0.0
+        self.srv.answer = lambda method, path: None
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.addCleanup(self.srv.server_close)
+        self.addCleanup(self.srv.shutdown)
+        old = os.environ.get("no_proxy")
+        self.addCleanup(lambda: os.environ.pop("no_proxy", None) if old is None else os.environ.__setitem__("no_proxy", old))
+        os.environ["no_proxy"] = "127.0.0.1,localhost"
+        self.base = "http://127.0.0.1:%d" % self.srv.server_address[1]
+        self.env_path.write_text("SUPABASE_DB_URL='%s'\nSUPABASE_URL=%s\nSUPABASE_SECRET_KEY=\"%s\"\n" % (URL, self.base, KEY))
+        self.host = socket.gethostname()
+
+    def ended(self, state="done", log=True):
+        run = self.run_of("platform", state, began=self.t - 5 * HOUR, ended=self.t - 3 * HOUR, cost=2.0)
+        write_text(self.ledger.mirror_dir(run) / "events.jsonl", "".join('{"type": "assistant", "n": %d}\n' % i for i in range(500)))
+        if log:
+            write_text(self.ledger.mirror_dir(run) / "runner.log", "the runner's log of %s\n" % run)
+        return run
+
+    def objects(self):
+        return [r for r in self.srv.requests if r["path"].startswith("/storage/v1/object/")]
+
+    def test_without_the_key_nothing_is_attempted_and_nothing_is_wrong(self):
+        self.ended()
+        self.env_path.write_text("SUPABASE_DB_URL='%s'\nSUPABASE_URL=%s\n" % (URL, self.base))
+        self.assertIsNone(store.storage(self.ledger))
+        self.assertIsNone(store.upload_due(self.ledger, self.t))
+        said = []
+        store.sync_due(self.ledger, said.append, every=0)
+        self.assertEqual((self.srv.requests, said), ([], []))
+        self.assertFalse(store.status(self.ledger)["transcripts"]["on"])
+        (row,) = [r for r in doctor.checks(self.ledger) if r[1] == "store"]
+        self.assertEqual(row[0], "ok")
+        self.assertIn("transcripts: off", row[2])
+        # Plain http to anywhere but this machine would carry the key unencrypted: not attempted.
+        self.env_path.write_text("SUPABASE_URL=http://abc.example.test\nSUPABASE_SECRET_KEY=%s\n" % KEY)
+        self.assertIsNone(store.storage(self.ledger))
+
+    def test_an_ended_run_s_files_go_gzipped_to_a_private_bucket_made_once(self):
+        run = self.ended()
+        running = self.run_of("platform", "executing", began=self.t - HOUR, cost=1.0)
+        write_text(self.ledger.mirror_dir(running) / "events.jsonl", '{"type": "assistant"}\n')
+        self.assertEqual(store.upload_due(self.ledger, self.t), {"uploaded": 2, "waiting": 0})
+        made = [r for r in self.srv.requests if "/bucket" in r["path"]]
+        self.assertEqual([(r["method"], r["path"]) for r in made], [("GET", "/storage/v1/bucket/org-transcripts"), ("POST", "/storage/v1/bucket")])
+        self.assertEqual(json.loads(made[1]["body"]), {"id": "org-transcripts", "name": "org-transcripts", "public": False})
+        events = "org-transcripts/%s/%s/events.jsonl.gz" % (self.host, run)
+        self.assertEqual(sorted(self.srv.objects), sorted([events, "org-transcripts/%s/%s/runner.log.gz" % (self.host, run)]))
+        self.assertEqual(gzip.decompress(self.srv.objects[events]), (self.ledger.mirror_dir(run) / "events.jsonl").read_bytes())
+        self.assertLess(len(self.srv.objects[events]), (self.ledger.mirror_dir(run) / "events.jsonl").stat().st_size)
+        h = self.objects()[0]["headers"]
+        self.assertEqual((h["apikey"], h["authorization"], h["x-upsert"], h["content-type"]), (KEY, "Bearer " + KEY, "true", "application/gzip"))
+        self.assertFalse(any(running in name for name in self.srv.objects))  # a run that has not ended waits
+        # A second run ends: its files are uploaded, and the bucket is not asked for again.
+        other = self.ended(state="failed", log=False)
+        n = len(self.srv.requests)
+        self.assertEqual(store.upload_due(self.ledger, self.t + 60), {"uploaded": 1, "waiting": 0})
+        self.assertEqual([r["path"] for r in self.srv.requests[n:]], ["/storage/v1/object/org-transcripts/%s/%s/events.jsonl.gz" % (self.host, other)])
+
+    def test_a_file_is_uploaded_once_and_again_only_after_it_changed(self):
+        run = self.ended()
+        store.upload_due(self.ledger, self.t)
+        n = len(self.srv.requests)
+        self.assertEqual(store.upload_due(self.ledger, self.t + 60), {"uploaded": 0, "waiting": 0})
+        self.assertEqual(len(self.srv.requests), n)
+        path = self.ledger.mirror_dir(run) / "events.jsonl"
+        kept = read_json(store.book_path(self.ledger))["transcripts"][run + "/events.jsonl"]
+        self.assertEqual((kept["size"], kept["mtime"], kept["at"]), (path.stat().st_size, path.stat().st_mtime, self.t))
+        self.assertEqual(kept["path"], "org-transcripts/%s/%s/events.jsonl.gz" % (self.host, run))
+        with open(path, "a") as f:
+            f.write('{"type": "result"}\n')
+        self.assertEqual(store.status(self.ledger)["transcripts"]["waiting"], 1)
+        self.assertEqual(store.upload_due(self.ledger, self.t + 120), {"uploaded": 1, "waiting": 0})
+        (again,) = self.srv.requests[n:]
+        self.assertTrue(again["path"].endswith("/%s/events.jsonl.gz" % run))
+        self.assertTrue(gzip.decompress(again["body"]).endswith(b'{"type": "result"}\n'))
+        self.assertEqual(read_json(store.book_path(self.ledger))["transcripts"][run + "/events.jsonl"]["at"], self.t + 120)
+
+    def test_a_pass_uploads_a_bounded_number_of_files_in_a_bounded_time(self):
+        for _ in range(3):
+            self.ended()
+        self.assertEqual(store.upload_due(self.ledger, self.t, uploads=4), {"uploaded": 4, "waiting": 2})
+        self.assertEqual(store.upload_due(self.ledger, self.t, uploads=4), {"uploaded": 2, "waiting": 0})
+        self.assertEqual(len(self.srv.objects), 6)
+        # A server that answers slowly: the pass ends at its bound, and what it did not upload waits.
+        self.ended()
+        self.srv.delay = 2.0
+        began = time.monotonic()
+        with self.assertRaises(store.StoreError) as caught:
+            store.upload_due(self.ledger, self.t, seconds=0.4)
+        self.assertLess(time.monotonic() - began, 1.5)
+        self.assertIn("timed out", str(caught.exception))
+        self.assertEqual(store.status(self.ledger)["transcripts"]["waiting"], 1)
+        # A request that ends within the bound is let finish; the next is given what is left of it,
+        # and once that is spent the pass ends quietly, with the rest waiting for the next one.
+        self.srv.delay = 0.6
+        began = time.monotonic()
+        self.assertEqual(store.upload_due(self.ledger, self.t, seconds=1.0), {"uploaded": 1, "waiting": 1})
+        self.assertLess(time.monotonic() - began, 1.6)
+        self.srv.delay = 0.0
+        self.assertEqual(store.upload_due(self.ledger, self.t), {"uploaded": 1, "waiting": 0})
+
+    def test_a_refused_request_hides_the_key_is_said_once_and_is_tried_again(self):
+        run = self.ended()
+        self.srv.answer = lambda method, path: (403, {"statusCode": "403", "error": "Unauthorized",
+                                                      "message": "invalid signature for apikey %s" % KEY}) if "/object/" in path else None
+        with self.assertRaises(store.StoreError) as caught:
+            store.upload_due(self.ledger, self.t)
+        self.assertIn("403 invalid signature for apikey ***", str(caught.exception))
+        self.assertNotIn(KEY, str(caught.exception))
+        said = []
+        store.sync_due(self.ledger, said.append, every=0)
+        store.sync_due(self.ledger, said.append, every=0)
+        self.assertEqual([w for w in said if "transcripts" in w], ["store: transcripts: StoreError: POST object/org-transcripts/%s/%s/events.jsonl.gz: "
+                                                                   "403 invalid signature for apikey ***" % (self.host, run)])
+        book = read_json(store.book_path(self.ledger))
+        self.assertIn("403", book["last_upload_error"])
+        self.assertNotIn("transcripts", book)
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(out):
+            cli.main(["--home", str(self.ledger.root), "store"])
+            cli.main(["--home", str(self.ledger.root), "store", "--sync"])
+            cli.main(["--home", str(self.ledger.root), "store", "--json"])
+        (row,) = [r for r in doctor.checks(self.ledger) if r[1] == "store"]
+        self.assertIn("last upload error", row[2])
+        self.assertNotEqual(row[0], "ok")
+        self.assertIn("The bucket refused: POST object/", out.getvalue())
+        for text in [json.dumps(book), out.getvalue(), " ".join(said), " ".join(row)] + [" ".join(c["argv"]) for c in self.calls()]:
+            self.assertNotIn(KEY, text)
+        # A server that is not there: the same, without the key.
+        self.env_path.write_text("SUPABASE_URL=http://127.0.0.1:9\nSUPABASE_SECRET_KEY=%s\n" % KEY)
+        with self.assertRaises(store.StoreError) as caught:
+            store.upload_due(self.ledger, self.t)
+        self.assertNotIn(KEY, str(caught.exception))
+        # The bucket answers again: the next pass uploads, and says so.
+        self.env_path.write_text("SUPABASE_URL=%s\nSUPABASE_SECRET_KEY=%s\n" % (self.base, KEY))
+        self.srv.answer = lambda method, path: None
+        store.sync_due(self.ledger, said.append, every=0)
+        self.assertEqual(said[-1], "store: transcripts: uploading again")
+        self.assertEqual(len(self.srv.objects), 2)
+        self.assertIsNone(read_json(store.book_path(self.ledger))["last_upload_error"])
+
+    def test_a_bucket_that_is_public_is_refused(self):
+        self.ended()
+        self.srv.buckets["org-transcripts"] = True
+        with self.assertRaises(store.StoreError) as caught:
+            store.upload_due(self.ledger, self.t)
+        self.assertIn("not private", str(caught.exception))
+        self.assertEqual((self.objects(), self.srv.buckets), ([], {"org-transcripts": True}))
+
+    def test_a_ledger_that_is_not_the_home_s_sends_nothing(self):
+        self.ended()
+        cfg = self.ledger.config()
+        cfg.pop("store")
+        write_json(self.ledger.config_path, cfg)
+        held = self.tmp / "run-org"
+        held.mkdir()
+        (held / "supabase.env").write_text(self.env_path.read_text())
+        old = os.environ.get("ORG_SECRETS_DIR")
+        self.addCleanup(lambda: os.environ.pop("ORG_SECRETS_DIR", None) if old is None else os.environ.__setitem__("ORG_SECRETS_DIR", old))
+        os.environ["ORG_SECRETS_DIR"] = str(held)
+        self.assertIsNone(store.storage(self.ledger))
+        self.assertIsNone(store.upload_due(self.ledger, self.t))
+        store.sync_due(self.ledger, every=0)
+        self.assertIsNone(pumpd.one_pass(self.ledger))
+        self.assertEqual(self.srv.requests, [])
+
+    def test_org_runs_carries_the_object_s_path_and_upload_time(self):
+        self.assertIn("alter table public.org_runs add column if not exists transcript_path text;", store.schema_sql())
+        self.assertIn("alter table public.org_runs add column if not exists transcript_at timestamptz;", store.schema_sql())
+        run = self.ended()
+        row = next(r for r in store.rows(self.ledger, self.t)["org_runs"] if r["run_id"] == run)
+        self.assertEqual((row["transcript_path"], row["transcript_at"]), (None, None))
+        # The pump's pass: rows, then the upload; the next pass sends the run's row with its path.
+        self.assertIsNone(pumpd.one_pass(self.ledger))
+        self.assertEqual(len(self.srv.objects), 2)
+        store._state["at"] = 0.0
+        self.assertIsNone(pumpd.one_pass(self.ledger))
+        sql = self.calls()[-1]["sql"]
+        self.assertIn("'org-transcripts/%s/%s/events.jsonl.gz'" % (self.host, run), sql)
+        self.assertNotIn(KEY, sql)
+
+    def test_org_store_and_the_doctor_count_what_is_uploaded_and_what_waits(self):
+        self.ended()
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(cli.main(["--home", str(self.ledger.root), "store"]), 0)
+        self.assertIn("Transcripts (bucket org-transcripts): 0 uploaded, 1 waiting, last at never.", out.getvalue())
+        (row,) = [r for r in doctor.checks(self.ledger) if r[1] == "store"]
+        self.assertIn("transcripts: 0 uploaded, 1 waiting", row[2])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(cli.main(["--home", str(self.ledger.root), "store", "--sync"]), 0)
+        self.assertIn("Uploaded: 2 file(s); 0 file(s) wait for the next pass.", out.getvalue())
+        self.assertIn("Transcripts (bucket org-transcripts): 1 uploaded, 0 waiting", out.getvalue())
+        (row,) = [r for r in doctor.checks(self.ledger) if r[1] == "store"]
+        self.assertEqual(row[0], "ok")
+        self.assertIn("transcripts: 1 uploaded, 0 waiting", row[2])
+        # The bucket alone, without the database: still uploaded and counted.
+        self.ended()
+        self.env_path.write_text("SUPABASE_URL=%s\nSUPABASE_SECRET_KEY=%s\n" % (self.base, KEY))
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(cli.main(["--home", str(self.ledger.root), "store", "--sync"]), 0)
+        self.assertIn("Uploaded: 2 file(s)", out.getvalue())
+        self.assertIn("2 uploaded, 0 waiting", out.getvalue())
 
 
 if __name__ == "__main__":

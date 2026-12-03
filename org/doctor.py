@@ -112,19 +112,30 @@ def checks(ledger: Ledger) -> List[Tuple[str, str, str, str]]:
 
 
 def _store_row(ledger: Ledger, add) -> None:
-    """The `store` row: off, or the database the ledger is copied to, and what stops the copying."""
+    """The `store` row: off, or the database the ledger is copied to and the transcripts uploaded,
+    and what stops the copying."""
     from . import store
 
     st = store.status(ledger)
-    if not st["on"] and not st["problem"]:
+    tr = st["transcripts"]
+    if not st["on"] and not st["problem"] and not tr["on"]:
         add(True, "store", "off: the ledger is kept on this machine only (no %s)" % st["env_file"])
         return
-    if st["problem"]:
+    if st["problem"] and not tr["on"]:
         add(False, "store", st["problem"], "see the README, \"A durable copy\"", soft=True)
         return
-    found = "%d row(s) copied, last at %s" % (st["rows"], fmt_clock(st["last_ok_at"])) if st["last_ok_at"] else "nothing copied yet"
-    add(not st["last_error"], "store", found if not st["last_error"] else found + "; last error: " + st["last_error"],
-        "`org store --sync` shows what the database answers" if st["last_error"] else "", soft=True)
+    found = st["problem"] or ("%d row(s) copied, last at %s" % (st["rows"], fmt_clock(st["last_ok_at"])) if st["last_ok_at"]
+                              else "nothing copied yet")
+    if st["last_error"]:
+        found += "; last error: " + st["last_error"]
+    if tr["on"]:
+        found += "; transcripts: %d uploaded, %d waiting" % (tr["uploaded"], tr["waiting"])
+        if tr["last_error"]:
+            found += "; last upload error: " + tr["last_error"]
+    else:
+        found += "; transcripts: off (no storage key)"
+    bad = bool(st["problem"] or st["last_error"] or tr["last_error"])
+    add(not bad, "store", found, "`org store --sync` shows what the database and the bucket answer" if bad else "", soft=True)
 
 
 def _program_rows(ledger: Ledger, add) -> None:

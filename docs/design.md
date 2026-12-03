@@ -924,6 +924,22 @@ copies it to a Postgres database (a free Supabase project) from the pump service
 - **Closed by default.** Every table has row level security and no policy. The writer connects
   as the tables' owner; the project's public keys can do nothing until a policy says otherwise.
 - **The address is a secret** and is kept as the tokens are: in `/run/org`, in memory.
+- **Transcripts in a bucket, not in rows.** A run's `events.jsonl` is the only full record of how
+  its result was reached, up to about 5 MB a run (216 MB for 82 runs at 2026-12-02): too much for
+  a free database's 500 MB, and nothing a dashboard queries. Each ended run's transcript and
+  `runner.log` are uploaded gzip-compressed to the private storage bucket `org-transcripts`, as
+  `<machine>/<run>/<file>.gz`, by `urllib` with the project's secret key (the S3-compatible endpoint
+  would need hand-written request signing). The row keeps the way to it: `org_runs.transcript_path`.
+- **What is kept where.** The ledger on this machine is the truth for both. The database holds the
+  rows; the bucket holds the transcripts. Neither is read back or deleted from by org: one way.
+- **Who can read the bucket.** Nobody with the public keys: it is made with `public: false`, has no
+  storage policy, and a bucket of that name found public is refused (nothing is uploaded). The
+  secret key reads and writes it; it is in the same file as the database's address, goes only into
+  request headers, and is replaced by `***` in every error kept or logged.
+- **Bounded.** A file is uploaded again only when its size or time changed (`store.json`, not a
+  listing of the bucket). A pass uploads at most 4 files in at most 20 seconds, each request given
+  the lesser of 20 seconds and what the pass has left, after dispatch has had its turn; a failure
+  is logged once, kept for `org store` and `org doctor`, and tried again the next minute.
 
 ## Confining the manager
 

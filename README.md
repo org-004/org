@@ -1071,17 +1071,33 @@ by `org doctor`, and the rows are sent when it answers again.
   model request of a run: its model and what it read), and `org_heartbeat`. A row is sent when
   its content changed. Samples and calls are read from where the last copy ended, at most 6,000
   lines a pass, so the history of an old ledger arrives over the first hour.
-- **What is not there.** The transcripts themselves (`events.jsonl`) stay on the machine. A
-  request's output tokens are not in `org_calls`: the stream reports them as they stood when the
-  answer began, which is a fraction of the truth, so a run's output and cost are `org_runs`'.
+- **Transcripts.** When the same file also holds `SUPABASE_URL` and the project's secret key
+  (`SUPABASE_SECRET_KEY`), the pump uploads each ended run's transcript (`events.jsonl`, all its
+  engineer read, said and ran) and its `runner.log`, gzip-compressed, to the storage bucket
+  `org-transcripts` (`store.bucket` in `config.json` to name another) as
+  `<machine>/<run>/events.jsonl.gz` and `runner.log.gz`. The bucket is made private when it is
+  not there; one that turns out public gets nothing. A file is uploaded once, and again only when
+  its size or time changed since: `store.json` keeps both, and `org_runs` gains the object's path
+  and upload time (`transcript_path`, `transcript_at`). At most 4 files and 20 seconds a pass,
+  each request given at most 20 seconds and never more than the pass has left; what is not
+  uploaded waits for the next pass. Without the key nothing is attempted. The key goes only into
+  the requests' headers (`urllib`, no child process); an error that echoes it has it replaced.
+- **What is not there.** The manager's own turns and chats as transcripts. A request's output
+  tokens are not in `org_calls`: the stream reports them as they stood when the answer began,
+  which is a fraction of the truth, so a run's output and cost are `org_runs`'.
 - **Who can read it.** Each table has row level security enabled and no policy, so a project's
   public keys read and write nothing. `dashboard/read-policy.sql`, applied by hand, lets the
   GitHub accounts listed in a table read them, and nobody write.
+  The bucket is private: storage's own row level security has no policy for it, so only the
+  secret key (the owner's, and this pump's) reads it, through the storage API or the project's
+  dashboard. org never reads it back, nor deletes from it or from the machine: the copy is one way.
 - **The heartbeat** is written at least every ten minutes, which also keeps a free Supabase
   project from being paused for a week without activity.
 
-`org store` says whether the copy is on, how many rows were sent and when; `org store --sync`
-copies now and prints what the database answered.
+`org store` says whether the copy is on, how many rows were sent and when, and how many
+transcripts are uploaded and how many wait; so does the `store` row of `org doctor`, with the last
+error of either. `org store --sync` copies and uploads now, within the same bounds, and prints the
+counts and what the database and the bucket answered.
 
 ## The dashboard
 

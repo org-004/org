@@ -32,22 +32,35 @@ module copies rows there; it never reads from it, and nothing in org depends on 
             the heartbeat is sent at least every ten minutes, which also keeps a free project
             from being paused for a week without activity.
 
-Nothing here raises out of `sync_due`: a database that cannot be reached is logged once, and
-the rows wait for the next pass.
+Transcripts are not rows. When the same file also holds SUPABASE_URL and the project's secret key
+(read in `storage`, and nowhere else), the pump uploads each ended run's `events.jsonl` and
+`runner.log`, gzip-compressed, to a private storage bucket (`org-transcripts`, made when it is
+not there, never public) as `<machine>/<run>/<file>.gz`, with urllib. A file is uploaded again
+only when its size or time changed since (`store.json` keeps both, and the object's path, which
+org_runs carries as `transcript_path`). At most `UPLOADS_PER_PASS` files and `UPLOAD_PASS_S`
+seconds a pass. One way, like the rows: nothing is read back or deleted. The key goes only into
+two request headers; an error's text has it replaced.
+
+Nothing here raises out of `sync_due`: a database or bucket that cannot be reached is logged
+once, and the rows and files wait for the next pass.
 """
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from . import secrets
 from .ledger import Ledger
@@ -57,7 +70,7 @@ ENV_NAME = "supabase.env"
 EVERY_S = 60.0
 HEARTBEAT_S = 600.0
 PSQL_TIMEOUT_S = 90
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 APPEND_LINES = 6000   # lines of machine.jsonl and events.jsonl read in one sync; what is left waits for the next
 MANY = 400            # rows in one insert statement
 
@@ -68,7 +81,8 @@ TABLES: Dict[str, Tuple[List[str], Dict[str, str]]] = {
                               "created_at": "timestamptz", "dispatched_at": "timestamptz", "finished_at": "timestamptz",
                               "cost_usd": "double precision", "cost_cap_usd": "double precision", "cost_by_model": "jsonb",
                               "expect_usd": "double precision", "expect_hours": "double precision", "elapsed_s": "double precision",
-                              "model": "text", "node": "text", "machine": "jsonb", "result": "text", "detail": "text"}),
+                              "model": "text", "node": "text", "machine": "jsonb", "result": "text", "detail": "text",
+                              "transcript_path": "text", "transcript_at": "timestamptz"}),
     "org_tasks": (["spec_id"], {"spec_id": "text", "program": "text", "title": "text", "status": "text", "needs": "text[]",
                                 "expect_usd": "double precision", "expect_hours": "double precision", "spent_usd": "double precision",
                                 "hours": "double precision", "runs": "text[]", "result": "text"}),
@@ -92,7 +106,7 @@ TABLES: Dict[str, Tuple[List[str], Dict[str, str]]] = {
     "org_heartbeat": (["machine"], {"machine": "text", "at": "timestamptz", "release": "text", "ledger": "text", "loop": "text"}),
 }
 
-_state = {"at": 0.0, "schema": False, "error": None}
+_state = {"at": 0.0, "schema": False, "error": None, "upload_error": None}
 
 
 # ---------------------------------------------------------------- where
@@ -235,7 +249,9 @@ def rows(ledger: Ledger, t: Optional[float] = None) -> Dict[str, List[dict]]:
 
     t = now() if t is None else t
     out: Dict[str, List[dict]] = {name: [] for name in TABLES}
+    kept = _uploaded(read_json(book_path(ledger), {}) or {})
     for run_id in ledger.run_ids():
+        up = kept.get("%s/%s" % (run_id, FILES[0])) or {}
         rec = ledger.run(run_id)
         v = status.run_view(ledger, run_id, None)
         elapsed = v.get("elapsed_s")
@@ -247,7 +263,8 @@ def rows(ledger: Ledger, t: Optional[float] = None) -> Dict[str, List[dict]]:
             # To the minute: a running run's row is then sent once a minute and not once a pass.
             "elapsed_s": (int(elapsed) // 60 * 60) if isinstance(elapsed, (int, float)) and not v.get("terminal") else elapsed,
             "model": v.get("model"), "node": (v.get("machine") or {}).get("node"), "machine": v.get("telemetry") or None,
-            "result": (v.get("result") or {}).get("msg") if isinstance(v.get("result"), dict) else None, "detail": v.get("detail")})
+            "result": (v.get("result") or {}).get("msg") if isinstance(v.get("result"), dict) else None, "detail": v.get("detail"),
+            "transcript_path": up.get("path"), "transcript_at": up.get("at")})
     table = programs.load(ledger)
     for p in table["programs"]:
         for task in board.tasks(ledger, p["key"]):
@@ -476,35 +493,222 @@ def _loop_line(ledger: Ledger) -> str:
 
 
 def sync_due(ledger: Ledger, log=lambda message: None, every: float = EVERY_S) -> Optional[dict]:
-    """`sync`, at most once every `every` seconds in this process, only when the store is on.
-    Never raises: a failure is logged when it starts and when it is over, and kept in store.json."""
+    """`sync` when the database is on, then `upload_due` when the bucket is, at most once every
+    `every` seconds in this process. Never raises: a failure of either is logged when it starts and
+    when it is over, and kept in store.json."""
     if _state["at"] and time.monotonic() - _state["at"] < every:
         return None
     _state["at"] = time.monotonic()
+    got = _guarded(ledger, log, "error", "", "writing again", lambda: sync(ledger) if on(ledger) else None)
+    _guarded(ledger, log, "upload_error", "transcripts: ", "transcripts: uploading again", lambda: upload_due(ledger))
+    return got
+
+
+def _guarded(ledger: Ledger, log, slot: str, prefix: str, again: str, work):
+    """`work()`, with whatever it raises logged once (`slot` of `_state` and `last_<slot>` of store.json)."""
     try:
-        if not on(ledger):
-            return None
-        got = sync(ledger)
-        if _state["error"]:
-            log("store: writing again")
-            _state["error"] = None
+        got = work()
+        if got is not None and _state[slot]:
+            log("store: " + again)
+            _state[slot] = None
         return got
-    except Exception as e:  # noqa: BLE001  whatever it is, the rows wait for the next pass
+    except Exception as e:  # noqa: BLE001  whatever it is, the rows and files wait for the next pass
         words = "%s: %s" % (type(e).__name__, e)
-        if _state["error"] != words:
-            log("store: %s" % words)
-            _state["error"] = words
+        if _state[slot] != words:
+            log("store: %s%s" % (prefix, words))
+            _state[slot] = words
         try:
             book = read_json(book_path(ledger), {}) or {}
-            book.update(last_error=words, last_error_at=now())
+            book.update({"last_" + slot: words, "last_" + slot + "_at": now()})
             write_json(book_path(ledger), book)
         except Exception:  # noqa: BLE001
             pass
         return None
 
 
-def status(ledger: Ledger) -> dict:
-    """{"on", "problem", "env_file", "last_ok_at", "last_error", "rows": how many are sent}"""
+# ---------------------------------------------------------------- transcripts
+
+BUCKET = "org-transcripts"
+FILES = ("events.jsonl", "runner.log")  # of a run's mirror: the transcript, and the last 5 MB of the runner's log
+UPLOADS_PER_PASS = 4    # files uploaded in one pass at most
+UPLOAD_PASS_S = 20.0    # no request starts after this many seconds of a pass, and none is given longer than what is left
+HTTP_TIMEOUT_S = 20.0   # one request's timeout at most
+
+
+def storage(ledger: Ledger) -> Optional[Tuple[str, str]]:
+    """(the project's URL, its secret key) from the env file, or None: no upload is attempted.
+    Plain http only to this machine (a test's stand-in), so that the key never crosses a network unencrypted."""
+    if not applies(ledger):
+        return None
+    env = read_env(env_file(ledger))
+    url, key = (env.get("SUPABASE_URL") or "").rstrip("/"), env.get("SUPABASE_SECRET_KEY") or ""
+    host = urlsplit(url).hostname or ""
+    if not key or not (url.startswith("https://") and host or url.startswith("http://") and host in ("127.0.0.1", "localhost")):
+        return None
+    return url, key
+
+
+def bucket(ledger: Ledger) -> str:
+    return str((ledger.config().get("store") or {}).get("bucket") or BUCKET)
+
+
+def object_name(run_id: str, name: str, machine: Optional[str] = None) -> str:
+    """Where a run's file goes in the bucket: `<machine>/<run>/<file>.gz`."""
+    seg = lambda text: re.sub(r"[^A-Za-z0-9._-]+", "_", str(text)).strip(".") or "_"  # noqa: E731
+    return "%s/%s/%s.gz" % (seg(machine or socket.gethostname()), seg(run_id), name)
+
+
+def _uploaded(book: dict) -> Dict[str, dict]:
+    return book.get("transcripts") if isinstance(book.get("transcripts"), dict) else {}
+
+
+def _ended(ledger: Ledger, run_id: str) -> bool:
+    from .runner import TERMINAL_STATES
+
+    st = read_json(ledger.mirror_dir(run_id) / "status.json") or {}
+    return ledger.run(run_id).get("state") in TERMINAL_STATES or (isinstance(st, dict) and st.get("state") in TERMINAL_STATES)
+
+
+def waiting(ledger: Ledger) -> Tuple[List[Tuple[str, str, Path, dict]], int]:
+    """The files of ended runs not uploaded as they are now, oldest run first: [(run, file, path,
+    {"size", "mtime"})]; and how many transcripts are uploaded as they are."""
+    kept = _uploaded(read_json(book_path(ledger), {}) or {})
+    out, done = [], 0
+    for run_id in ledger.run_ids():
+        if not _ended(ledger, run_id):
+            continue
+        for name in FILES:
+            try:
+                s = (ledger.mirror_dir(run_id) / name).stat()
+            except OSError:
+                continue
+            mark = {"size": s.st_size, "mtime": s.st_mtime}
+            had = kept.get("%s/%s" % (run_id, name)) or {}
+            if (had.get("size"), had.get("mtime")) == (mark["size"], mark["mtime"]):
+                done += name == FILES[0]
+            else:
+                out.append((run_id, name, ledger.mirror_dir(run_id) / name, mark))
+    return out, done
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):  # the key is not handed on to wherever a redirect points
+        return None
+
+
+def _call(where: Tuple[str, str], method: str, path: str, body: Optional[bytes], headers: Dict[str, str],
+          timeout: float) -> Tuple[int, str]:
+    """One request of the storage API: (status, the answer's text). A request that gets no answer
+    raises StoreError, with the key taken out of its text."""
+    base, key = where
+    req = urllib.request.Request(base + "/storage/v1/" + path, data=body, method=method,
+                                 headers=dict({"apikey": key, "Authorization": "Bearer " + key}, **headers))
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout) as r:
+            return r.status, r.read(65536).decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        try:
+            text = e.read(4000).decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001
+            text = ""
+        return e.code, text
+    except Exception as e:  # noqa: BLE001  URLError, a timeout, a reset connection
+        raise StoreError(_hide("%s %s: %s" % (method, path, getattr(e, "reason", None) or e or type(e).__name__), key))
+
+
+def _refused(where: Tuple[str, str], method: str, path: str, code: int, text: str) -> StoreError:
+    try:
+        said = json.loads(text)
+        said = said.get("message") or said.get("error") or text if isinstance(said, dict) else text
+    except ValueError:
+        said = text
+    return StoreError(_hide("%s %s: %d %s" % (method, path, code, " ".join(str(said).split())), where[1]))
+
+
+def _hide(text: str, key: str) -> str:
+    return _clean(text, {"PGPASSWORD": key})
+
+
+def _make_bucket(where: Tuple[str, str], name: str, timeout) -> None:
+    """The bucket as a private one: made when it is not there; one that is public is refused."""
+    code, text = _call(where, "GET", "bucket/" + quote(name, safe=""), None, {}, timeout())
+    if code == 200:
+        try:
+            public = json.loads(text).get("public")
+        except (ValueError, AttributeError):
+            public = None
+        if public is not False:
+            raise StoreError("the bucket %s is not private (public: %s): nothing is uploaded to it" % (name, public))
+        return
+    body = json.dumps({"id": name, "name": name, "public": False}).encode()
+    code, text = _call(where, "POST", "bucket", body, {"Content-Type": "application/json"}, timeout())
+    if code != 200:
+        raise _refused(where, "POST", "bucket", code, text)
+
+
+def upload_due(ledger: Ledger, t: Optional[float] = None, uploads: int = UPLOADS_PER_PASS, seconds: float = UPLOAD_PASS_S,
+               clock=time.monotonic) -> Optional[dict]:
+    """Upload the files of ended runs that changed since they were last uploaded, at most `uploads`
+    of them and for at most `seconds`. Returns {"uploaded": n, "waiting": files left}, or None when
+    there is no key. Raises StoreError at the first request refused; what was uploaded is kept."""
+    where = storage(ledger)
+    if where is None:
+        return None
+    t = now() if t is None else t
+    end = clock() + seconds
+    todo, _ = waiting(ledger)
     book = read_json(book_path(ledger), {}) or {}
+    if not todo:
+        if book.get("last_upload_error"):
+            book.update(last_upload_error=None)
+            write_json(book_path(ledger), book)
+        return {"uploaded": 0, "waiting": 0}
+
+    def timeout() -> float:
+        left = end - clock()
+        if left <= 0:
+            raise StoreError("the pass's %g s are spent" % seconds)
+        return min(HTTP_TIMEOUT_S, left)
+
+    name = bucket(ledger)
+    if book.get("bucket") != name:
+        _make_bucket(where, name, timeout)
+        book["bucket"] = name
+        write_json(book_path(ledger), book)
+    made = 0
+    for run_id, file, path, mark in todo:
+        if made >= uploads or clock() >= end:
+            break
+        try:
+            body = gzip.compress(path.read_bytes())
+        except OSError:
+            continue
+        obj = object_name(run_id, file)
+        target = "object/%s/%s" % (quote(name, safe=""), quote(obj))
+        limit = timeout()
+        try:
+            code, text = _call(where, "POST", target, body, {"Content-Type": "application/gzip", "x-upsert": "true",
+                                                             "cache-control": "max-age=3600"}, limit)
+        except StoreError:
+            if made and limit < HTTP_TIMEOUT_S and clock() >= end:
+                break  # cut short by the pass's bound after something went through: it waits for the next pass
+            raise
+        if code != 200:
+            raise _refused(where, "POST", target, code, text)
+        book["transcripts"] = dict(_uploaded(book), **{"%s/%s" % (run_id, file): dict(mark, path="%s/%s" % (name, obj), at=t)})
+        book.update(last_upload_at=t, last_upload_error=None)
+        write_json(book_path(ledger), book)
+        made += 1
+    return {"uploaded": made, "waiting": len(todo) - made}
+
+
+def status(ledger: Ledger) -> dict:
+    """{"on", "problem", "env_file", "last_ok_at", "last_error", "rows": how many are sent,
+    "transcripts": {"on", "bucket", "uploaded", "waiting", "last_at", "last_error"}}"""
+    book = read_json(book_path(ledger), {}) or {}
+    todo, done = waiting(ledger)
     return {"on": on(ledger), "problem": problem(ledger), "env_file": str(env_file(ledger)), "last_ok_at": book.get("last_ok_at"),
-            "last_error": book.get("last_error"), "rows": len(book.get("rows") or {})}
+            "last_error": book.get("last_error"), "rows": len(book.get("rows") or {}),
+            "transcripts": {"on": storage(ledger) is not None, "bucket": bucket(ledger), "uploaded": done,
+                            "waiting": len([1 for _, name, _, _ in todo if name == FILES[0]]),
+                            "last_at": book.get("last_upload_at"), "last_error": book.get("last_upload_error")}}
