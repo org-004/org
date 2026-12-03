@@ -18,13 +18,15 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy:
-    name: publish the page
+  # Two jobs, as GitHub's own Pages workflow has them: deploy-pages lists the run's artifacts
+  # right after the upload, and in the same job it found none 0.2 s after a finished upload
+  # (run 47168374380, twice). The gap between jobs lets the listing catch up.
+  build:
+    name: build the page
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+    outputs:
+      on: ${{ steps.pages.outputs.on }}
     steps:
       # Pages is turned on in the repository's settings (Pages, source "GitHub Actions"),
       # which this workflow's token cannot do. While it is off there is nothing to publish
@@ -48,6 +50,16 @@ jobs:
         if: steps.pages.outputs.on == 'true'
         with:
           path: dashboard
+
+  deploy:
+    name: publish the page
+    needs: build
+    if: needs.build.outputs.on == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - id: deployment
-        if: steps.pages.outputs.on == 'true'
         uses: actions/deploy-pages@v4
