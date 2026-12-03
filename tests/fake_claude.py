@@ -131,7 +131,8 @@ def main():
                             "flags": sorted(flags), "prompt": prompt, "cwd": os.getcwd(),
                             "system_prompt": opts.get("--append-system-prompt", "")[:200],
                             "env": {k: os.environ.get(k) for k in ("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", "IS_SANDBOX", "ORG_RUN_DIR",
-                                                                 "CLAUDE_CODE_SHELL_PREFIX", "ORG_ACTOR", "GH_TOKEN")}}) + "\n")
+                                                                 "CLAUDE_CODE_SHELL_PREFIX", "ORG_ACTOR", "GH_TOKEN",
+                                                                 "BASH_DEFAULT_TIMEOUT_MS", "BASH_MAX_TIMEOUT_MS")}}) + "\n")
 
     resume = opts.get("--resume")
     sid = resume or opts.get("--session-id") or str(uuid.uuid4())

@@ -178,6 +178,7 @@ class RunnerCase(unittest.TestCase):
         self.assertTrue(all("--resume" in c["opts"] for c in calls[1:]))
         self.assertEqual(len({c["opts"].get("--resume") for c in calls[1:]}), 1, "every later turn resumes the one session")
         self.assertEqual(calls[0]["env"]["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"], "0")
+        self.assertEqual((calls[0]["env"]["BASH_DEFAULT_TIMEOUT_MS"], calls[0]["env"]["BASH_MAX_TIMEOUT_MS"]), ("600000", "3600000"))
         self.assertEqual(json.loads(calls[0]["opts"]["--json-schema"]), schemas.PLAN)
         self.assertNotIn("--max-budget-usd", calls[0]["opts"], "no cap in the spec, no budget flag")
         # the plan is frozen for later review, and the measured figures are written out

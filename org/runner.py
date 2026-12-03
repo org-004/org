@@ -397,6 +397,11 @@ class Runner:
         env.setdefault("IS_SANDBOX", "1")
         # Headless runs drop background subagents after ten idle minutes unless told not to.
         env["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] = "0"
+        # A foreground wait may last an hour (the tool's own ceiling is ten minutes, and its default
+        # two): a 45 min suite was being waited on in five to twenty calls, each one re-reading
+        # the whole context (back-to-back waits were 3 to 21% of runs 100 to 135's tokens).
+        env["BASH_DEFAULT_TIMEOUT_MS"] = "600000"
+        env["BASH_MAX_TIMEOUT_MS"] = "3600000"
         # The two tokens dispatch copied into this machine's memory: the Claude one for the
         # session's own requests, the GitHub one as GH_TOKEN, which gh reads and git asks gh for.
         secrets.process_env(env)
