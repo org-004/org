@@ -7,10 +7,11 @@ on:
   # By hand, from the Actions page or `gh workflow run CI --ref <branch>`.
   workflow_dispatch:
 
-# A newer push to the same branch cancels the run still in progress.
+# A newer push cancels a pull request's run still in progress. On main every commit keeps
+# its result, since org is installed only at a commit CI passed.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
