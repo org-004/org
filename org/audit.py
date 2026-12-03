@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import time
 import uuid
@@ -37,6 +38,7 @@ from statistics import median
 from typing import Dict, List, Optional, Tuple
 
 from .ledger import Ledger
+from .review import _fenced
 from .util import clip, fmt_dur, fmt_usd, read_json, read_text, write_text
 
 PROMPTS = Path(__file__).parent / "prompts"
@@ -274,11 +276,14 @@ def _sessions_in(ledger: Ledger, win: dict) -> List[dict]:
     return [e for e in manager.sessions(ledger) if _num(e.get("at")) and win["start"] <= e["at"] <= win["end"]]
 
 
+DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")  # a journal file's name: only a date reaches the message, never words
+
+
 def _journal_files(ledger: Ledger, key: str, win: dict) -> List[str]:
     folder = ledger.desk / "programs" / key / "journal"
     first, last = time.strftime("%Y-%m-%d", time.localtime(win["start"])), time.strftime("%Y-%m-%d", time.localtime(win["end"]))
     try:
-        return sorted(p.name for p in folder.glob("*.md") if first <= p.stem[:10] <= last)
+        return sorted(p.name for p in folder.glob("*.md") if DAY_RE.fullmatch(p.stem) and first <= p.stem <= last)
     except OSError:
         return []
 
@@ -369,7 +374,8 @@ def facts(ledger: Ledger, win: dict, now: float) -> str:
         mine = [r for r in runs if r["program"] == key]
         out.append("### `%s`" % key)
         out.append("")
-        out.append("- Measure now: %s" % (board.measure(ledger, key) or "not stated"))
+        said = board.measure(ledger, key)  # a manager's words: fenced, as data
+        out.append("- Measure now:\n\n" + _fenced(said) + "\n" if said else "- Measure now: not stated")
         out.append("- Journal files in the window: %s" % (", ".join("`programs/%s/journal/%s`" % (key, n) for n in _journal_files(ledger, key, win)) or "none"))
         touched = {r["spec_id"] for r in mine}
         try:
