@@ -16,7 +16,7 @@ These read from the engineers' machines without touching their sessions:
 | `org ls <run> [path]`, `org cat <run> <path>` | the files on the engineer's machine, read-only |
 | `org pool` | the machines engineers run on, their slots, and what is queued |
 | `org program` | each program's share of the budget window against what it has used, in dollars and slot-hours; what of it runs, waits and is held |
-| `org graph` | every plan: specs in order, runs, what each waits for, review verdicts |
+| `org graph` | every plan: tasks in order, runs, what each waits for, review verdicts |
 
 - `org diff`, `org ls`, `org cat` and `org exec` reach a run only until it ends: the machine of a finished run is deleted. After that, work from the report, `org review` (peak memory beside the limit, CPU, kills for memory, restarts are kept) and the git remote.
 - While a run is going, leave it alone. Look when there is a reason: it is far past its plan, it is close to a cap, or something else waits on it.

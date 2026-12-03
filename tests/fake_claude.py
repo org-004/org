@@ -89,9 +89,9 @@ def label_of(prompt, turns=None):
         return "plan-repair"
     if "The run is ending." in prompt:
         return "report"
-    if "Plan the implementation of the spec" in prompt:
+    if "Plan the implementation of the task" in prompt:
         return "plan"
-    if "Do the spec, all of it, in this turn." in prompt:
+    if "Do the task, all of it, in this turn." in prompt:
         return "work"
     if "Question:" in prompt:
         return "ask"

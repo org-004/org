@@ -1,12 +1,13 @@
 """The `org` command.
 
-    org talk                       talk to the manager: refine a spec, or ask about runs
+    org talk                       talk to the manager: refine a task, or ask about runs
     org status [--watch]           what every run is doing, time, ETA, spend
     org dash                       the same as a local web page, with the manager chat beside it
     org ask "question"             one answer from the manager about the current state
 
-    org spec new "<title>"         start a draft            org spec check <spec>
-    org spec show <spec>           print a draft or spec    org spec ls
+    org task new "<title>"         start a draft            org task check <task>
+    org task show <task>           print a draft or task    org task ls
+                                   (org spec ... is the same command)
     org approve <spec> [--sha <8+>]  freeze the draft and dispatch an engineer
     org dispatch <spec>            run an approved spec again
 
@@ -1085,7 +1086,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("question", nargs="+")
     s.set_defaults(fn=cmd_ask)
 
-    s = sub.add_parser("spec", help="drafts and approved specs")
+    # `org task` is the same command: "task" is the organization's word for the unit of work.
+    s = sub.add_parser("spec", aliases=["task"], help="drafts and approved tasks (org task is the same)")
     ss = s.add_subparsers(dest="action", required=True)
     a = ss.add_parser("new")
     a.add_argument("title")

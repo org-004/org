@@ -522,7 +522,9 @@ class ManagerSide(unittest.TestCase):
         spec_id, path = out[0], out[1]
         self.assertEqual(org("spec", "check", spec_id, ok=False).returncode, 1)
         Path(path).write_text(GOOD)
-        check = org("spec", "check", "1").stdout
+        # `org task` is `org spec` under the organization's word for it, every subcommand included.
+        self.assertEqual(org("task", "--help").stdout.splitlines()[0], org("spec", "--help").stdout.splitlines()[0])
+        check = org("task", "check", "1").stdout
         self.assertIn("ready to approve", check)
         sha = check.split("sha256 ")[1].split()[0]
         self.assertIn("draft", org("status", "--no-sync").stdout)

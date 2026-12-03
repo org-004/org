@@ -112,7 +112,7 @@ class WhatATurnRunsUnder(Base):
 
     def test_what_a_turn_runs_under_allows_a_verb_that_only_stands_inside_an_argument(self):
         deny = manager.turn_settings(self.ledger)["permissions"]["deny"]
-        for command in ('org spec new "Fix the login page"', "org loop pause waiting for the owner to login",
+        for command in ('org spec new "Fix the login page"', 'org task new "Fix the login page"', "org loop pause waiting for the owner to login",
                         "org exec 012 -- docker compose down"):
             self.assertFalse(listed(deny, command), command)
 
@@ -135,7 +135,7 @@ class WhatATurnRunsUnder(Base):
     def test_what_a_turn_runs_under_leaves_the_rest_free(self):
         p = manager.turn_settings(self.ledger)["permissions"]
         for command in ("git push origin main", "incus list", "docker ps", "org approve 001-x", "org upgrade abc",
-                        "org --home /x approve 001-x", "org loop status", "org node ls", "org spec check 1",
+                        "org --home /x approve 001-x", "org loop status", "org node ls", "org spec check 1", "org task check 1",
                         "org config set notify.url x", "org loop pause", "org loop resume", "org --home=/x approve x"):
             self.assertFalse(listed(p["deny"], command), command)
             self.assertFalse(listed(p["ask"], command), command)

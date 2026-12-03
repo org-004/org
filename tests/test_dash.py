@@ -346,12 +346,14 @@ class ManagerSettings(unittest.TestCase):
         # says or does anything, and to carry on from there without asking.
         for said in ("%s/directives/" % self.ledger.desk, "%s/journal/" % self.ledger.desk, 'journal\'s "Next" list',
                      "%s/programs/<program>/program.md" % self.ledger.desk, "%s/library/" % self.ledger.desk,
-                     "A step that is already decided needs no permission.", "They are the only standing direction there is",
+                     "A step that is already decided needs no permission.", "are the only standing direction there is",
+                     "a share left unspent at the reset is a miss", "research miss",
                      "The window is the weekly limit's, from one reset to the next, and it is the only cycle.",
                      "Do not work on an outside contribution"):
             self.assertIn(said, text)
         # Nothing of the day's plan or of the files that were retired is left to contradict the directives.
-        for gone in ("roadmap.md", "day's plan", "Each day", "projects/<name>.md"):
+        for gone in ("roadmap.md", "day's plan", "Each day", "projects/<name>.md", "owner's own computer", "date it was set",
+                     "editing them is the owner's", "written as a spec"):
             self.assertNotIn(gone, text)
         guide = manager.PROMPTS / "manager"
         for name in ("specs.md", "runs.md"):
