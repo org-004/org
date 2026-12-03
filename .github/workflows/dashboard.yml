@@ -1,0 +1,53 @@
+name: Dashboard
+
+# Publishes dashboard/ as this repository's GitHub Pages site (dashboard/README.md).
+on:
+  push:
+    branches: [main]
+    paths: ["dashboard/**", ".github/workflows/dashboard.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# One deployment at a time, and one that has started is let finish.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: publish the page
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      # Pages is turned on in the repository's settings (Pages, source "GitHub Actions"),
+      # which this workflow's token cannot do. While it is off there is nothing to publish
+      # to, and that is said here and is not a failure of the commit.
+      - id: pages
+        name: is Pages on
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/pages" --silent 2>/dev/null; then
+            echo "on=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "on=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::GitHub Pages is not enabled for $GITHUB_REPOSITORY, so the page was not published."
+          fi
+      - uses: actions/checkout@v5
+        if: steps.pages.outputs.on == 'true'
+      - uses: actions/configure-pages@v5
+        if: steps.pages.outputs.on == 'true'
+      - uses: actions/upload-pages-artifact@v3
+        if: steps.pages.outputs.on == 'true'
+        with:
+          path: dashboard
+      - id: deployment
+        if: steps.pages.outputs.on == 'true'
+        uses: actions/deploy-pages@v4

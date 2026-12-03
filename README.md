@@ -1059,7 +1059,8 @@ by `org doctor`, and the rows are sent when it answers again.
   request's output tokens are not in `org_calls`: the stream reports them as they stood when the
   answer began, which is a fraction of the truth, so a run's output and cost are `org_runs`'.
 - **Who can read it.** Each table has row level security enabled and no policy, so a project's
-  public keys read and write nothing. A dashboard that is to read them needs a policy of its own.
+  public keys read and write nothing. `dashboard/read-policy.sql`, applied by hand, lets the
+  GitHub accounts listed in a table read them, and nobody write.
 - **The heartbeat** is written at least every ten minutes, which also keeps a free Supabase
   project from being paused for a week without activity.
 
@@ -1067,6 +1068,11 @@ by `org doctor`, and the rows are sent when it answers again.
 copies now and prints what the database answered.
 
 ## The dashboard
+
+There are two. `dashboard/` is a static page for the internet, published by GitHub Pages, that
+signs in with GitHub and only reads the durable copy above: budget cycles, spend against each
+program's share, task graphs, runs and turns (`dashboard/README.md`). The other is local and can
+act:
 
 On the Mac, `org-vm dash` opens it. The page is served by `org-dash.service` on the VM's
 loopback, port 8787, which is the one port the VM forwards to the Mac's `127.0.0.1`; engineers'
