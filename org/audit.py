@@ -54,7 +54,7 @@ READ_COMMANDS = ["status", "peek", "logs", "plan", "report", "review", "pool", "
 # The `org` commands its deny rules name, each bare and with arguments, in every form a session
 # could type it: every command that changes state. The spec named approve, dispatch, stop,
 # release, exec, upgrade, loop and spec; the rest are here because they write as well.
-DENY_ORG = ["approve", "dispatch", "stop", "release", "exec", "upgrade", "loop", "loop-run", "spec", "resume", "sync",
+DENY_ORG = ["approve", "dispatch", "stop", "release", "exec", "upgrade", "loop", "loop-run", "spec", "task", "resume", "sync",
             "talk", "ask", "init", "clone", "project", "machine", "node", "config", "board", "store", "chats", "pump",
             "drain", "undrain", "up", "down", "login", "view", "notify", "review-run", "program", "engineer", "dash",
             "audit"]

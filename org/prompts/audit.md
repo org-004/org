@@ -15,7 +15,7 @@ Numbers, each with where it came from and how fresh it is (the time of the readi
 1. **Dollars and slot-hours against its share**: what it spent of its dollars and used of its slot-hours.
 2. **Unspent share at the reset**, reported as a miss: dollars the program was given and did not use. Say why, from its journal and its manager's turns: nothing worth running, held, blocked, or nobody started it.
 3. **Forecast against actual, per run**: cost and time against what its task forecast, with the ratio; name the runs whose ratio is furthest from 1 and what the report says caused it.
-4. **Each chain whose measure did not move as its tasks forecast**: for each chain of tasks (`after:`) run in the window, what the specs said the work would do to the program's measure and what the reports and the journal show it did. Name every chain where the measure did not move as forecast and the dollars it took.
+4. **Each chain whose measure did not move as its tasks forecast**: for each chain of tasks (`after:`) run in the window, what the tasks said the work would do to the program's measure and what the reports and the journal show it did. Name every chain where the measure did not move as forecast and the dollars it took.
 5. **Idle slots while budget remained**: the slot-hours and the longest stretch with nothing running while dollars were left, and which program had work it could have run.
 6. **Manager turns' cost as a share of the program's spend**, and whether the turns bought decisions (read what they did) or repeated each other.
 

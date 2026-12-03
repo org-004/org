@@ -37,10 +37,10 @@ from .util import fmt_stamp, now, read_json, read_text, render, write_json
 PROMPTS = Path(__file__).parent / "prompts"
 BIN = Path(__file__).resolve().parent.parent / "bin"
 
-READ_COMMANDS = ["status", "peek", "logs", "plan", "report", "review", "sync", "spec ls", "spec show", "spec check",
+READ_COMMANDS = ["status", "peek", "logs", "plan", "report", "review", "sync", "spec ls", "spec show", "spec check", "task ls", "task show", "task check",
                  "machine ls", "project ls", "ls", "cat", "diff", "pool", "doctor", "config get", "node ls", "repos", "graph"]
 # What a conversation may do by itself: drafts, the list of projects, a scratch copy of a repository.
-DRAFT_COMMANDS = ["spec new", "spec revise", "project add", "clone", "init"]
+DRAFT_COMMANDS = ["spec new", "spec revise", "task new", "task revise", "project add", "clone", "init"]
 # Decisions that are the person's. `exec` is among them: it runs anything on an engineer's machine.
 # So are the commands that change where engineers run or how many, and the installation itself.
 # `drain`, `undrain` and `upgrade` decide when work runs and which code runs it.
@@ -583,17 +583,17 @@ DIRECT_NOTE = """
 - You may change a repository of the organization yourself when that is the quickest way to a verified result: a small fix, a document, a configuration value, a failed check with a plain cause. Dispatch an engineer when the work needs a long build or test, or more than about half an hour.
 - Work in a clone of your own under `%(desk)s/work/<name>`, made with `git clone` (a scratch clone from `org clone` is given a push address that refuses). Follow the repository's own rules (`AGENTS.md`), run its checks, commit as its log does, and push. Your shell has the organization's token as `GH_TOKEN`, and git uses it for github.com.
 %(asks)s
-- The logins kept on this machine (the Claude token, the organization's GitHub token) are yours to read and use. The repositories are public: a token is never written into a commit, a spec, a brief, a report or a log, and never sent anywhere but the service it belongs to.
+- The logins kept on this machine (the Claude token, the organization's GitHub token) are yours to read and use. The repositories are public: a token is never written into a commit, a task, a brief, a report or a log, and never sent anywhere but the service it belongs to.
 - After you push, read the checks on the commit and say what they show."""
 
 
 DIRECT_ASKS = ("- There is no shell sandbox in this mode: every shell command that is not a read asks the owner, and so does a file written outside the desk. "
                "Say in a few words what a command is for before you run it. `org approve`, `org release`, `org stop`, `org exec` and `org upgrade` ask too, "
-               "so a spec is dispatched when the owner confirms the command: tell them what it builds, its caps and the assumption you consider riskiest.")
+               "so a task is dispatched when the owner confirms the command: tell them what it builds, its caps and the assumption you consider riskiest.")
 DIRECT_FREE = ("- Nothing asks the owner in this mode: there is no shell sandbox and no question before a command, an approval, a dispatch or an upgrade, as in an engineer's session. "
                "The machine is yours and it is the only wall. So you are the check: read a command before you run it, look at what you are about to delete or overwrite, "
                "verify before you push, and say afterwards what you did. `org approve`, `org release`, `org dispatch`, `org stop`, `org exec` and `org upgrade` are yours to run when the work calls for them: "
-               "a spec of yours that `org spec check` reports ready is approved by you, and the journal says why it was worth its caps. "
+               "a task of yours that `org task check` reports ready is approved by you, and the journal says why it was worth its caps. "
                "Never pass `--skip-tests` to an upgrade.")
 
 
@@ -604,8 +604,8 @@ CONFINED_NOTE = """
 
 - The logins kept on this machine are not yours to read.
 - You write only inside `%(desk)s`. Reading is allowed everywhere: to read a checkout elsewhere on the machine, `cd` into it and use plain commands.
-- You never change project state: no commits, pushes, issues, merges or releases, and nothing on an engineer's machine. Something you are about to fix is a requirement for a spec. If testing a hypothesis needs a change to exist, make it in a scratch clone and discard it.
-- Approval is the owner's act, bound to the exact text they read. Present the draft: its path, what will be built and what will not, the caps, the assumption you consider riskiest, and the sha256 prefix that `org spec check` printed. Only when they clearly approve that text, run `org approve <spec> --sha <prefix>`; Claude Code asks them to confirm the command, and that confirmation is the approval. Each spec of a plan is approved on its own text. Enthusiasm about an idea is not approval of a text.
+- You never change project state: no commits, pushes, issues, merges or releases, and nothing on an engineer's machine. Something you are about to fix is a requirement for a task. If testing a hypothesis needs a change to exist, make it in a scratch clone and discard it.
+- Approval is the owner's act, bound to the exact text they read. Present the draft: its path, what will be built and what will not, the caps, the assumption you consider riskiest, and the sha256 prefix that `org task check` printed. Only when they clearly approve that text, run `org approve <task> --sha <prefix>`; Claude Code asks them to confirm the command, and that confirmation is the approval. Each task of a plan is approved on its own text. Enthusiasm about an idea is not approval of a text.
 - `org release`, `org stop` and `org exec` ask the owner in the same way. A paused plan is not got moving by a release you suggest: say what the reason was and what you would change."""
 
 
