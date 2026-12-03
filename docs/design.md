@@ -962,11 +962,12 @@ A KPI is telemetry: a value a command in the project's repository computes from 
   the commit measured is a second checkout, so a script fixed today measures last month's commits
   the same way, and `definition_commit` says which scripts measured a value.
 - **Engineers first.** A job holds a slot as an engineer does (`dispatch.node_load` counts it) and
-  starts only when nothing is queued; a long one is stopped when a run is queued. Its KPIs wait
+  starts only when no run waits for a slot; a long one is stopped when one does. Its KPIs wait
   without a try counted. A cheap job (its timeouts together at most `kpi.cheap_s`) is left to end.
 - **Idempotent.** Values are kept by project, commit and KPI; measuring again replaces them, and
   the store's rows are keyed by project, KPI, series and commit.
-- **Platform's** are the exception: computed from the ledger per UTC day when the rows are made.
+- **Platform's** are the exception: computed from the ledger by the same step, for each UTC day
+  once it is over (a figure of today would change every second and be sent every minute).
 
 ## Confining the manager
 

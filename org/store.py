@@ -305,7 +305,7 @@ def rows(ledger: Ledger, t: Optional[float] = None) -> Dict[str, List[dict]]:
                 "share_slot_hours": _round(p["share_slot_hours"], 2), "spent_usd": round(p["spent_usd"], 4), "committed_usd": round(p["committed_usd"], 4),
                 "runs_usd": round(p["runs_usd"], 4), "turns_usd": round(p["turns_usd"], 4), "slot_hours": round(p["slot_hours"], 2),
                 "running": p["running"], "queued": p["queued"], "held": p["held"], "measure": board.measure(ledger, p["key"]) or None})
-    out["org_kpis"], out["org_kpi_points"] = kpi.store_rows(ledger, out["org_runs"], t, _release())
+    out["org_kpis"], out["org_kpi_points"] = kpi.store_rows(ledger, _release())
     return out
 
 

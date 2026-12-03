@@ -257,6 +257,14 @@ class Sharing(KpiCase):
         self.drive()
         self.assertEqual(dispatch.node_load(self.ledger), {})
 
+    def test_a_run_held_by_its_plan_or_share_does_not_hold_kpis_back(self):
+        self.ledger.save_run("001-x-r1", {"state": "queued", "spec_id": "001-x", "queue_reason": "waits for 140 to be done"})
+        self.assertEqual(kpi.queued(self.ledger), [])
+        self.drive()
+        self.assertEqual(len(self.measuring(self.c0)), 1)
+        self.ledger.save_run("001-x-r1", {"state": "queued", "spec_id": "001-x", "queue_reason": "no free slot on vm (2/2)"})
+        self.assertEqual(kpi.queued(self.ledger), ["001-x-r1"])
+
     def test_a_long_job_stops_for_a_queued_run_and_a_long_kpi_is_measured_at_the_newest_commit(self):
         self.drive()
         self.write("kpi/kpis.json", manifest(slow=True))
@@ -392,6 +400,39 @@ class Pure(unittest.TestCase):
         self.assertEqual(got["usd_per_done"][0]["note"], "2 run(s) ended, 1 done, $6.00")
         self.assertEqual(kpi.platform_points([], t), {"slot_hours": [], "idle_gap": [], "usd_per_done": []})
         self.assertEqual(kpi.day_label(d0), "2026-12-03")
+
+    def test_platform_s_figures_are_kept_for_days_that_have_ended_and_stay_put_until_they_change(self):
+        import shutil
+        import tempfile
+        from org.ledger import Ledger
+
+        tmp = Path(tempfile.mkdtemp(prefix="org-kpi-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        ledger = Ledger(tmp / "ledger")
+        ledger.init()
+        d0, H = 1796256000.0, 3600.0
+        runs = [{"dispatched_at": d0 + H, "finished_at": d0 + 3 * H, "state": "done", "cost_usd": 4.0},
+                {"dispatched_at": d0 + 30 * H, "finished_at": None, "state": "executing", "cost_usd": 1.0}]
+        t = d0 + 32 * H
+        self.assertTrue(kpi.platform_due(ledger, t, runs))
+        _, points = kpi.store_rows(ledger, "abc1234")
+        self.assertEqual(sorted((p["kpi"], p["commit"], p["value"]) for p in points),
+                         [("idle_gap", "2026-12-03", 21.0), ("slot_hours", "2026-12-03", 2.0), ("usd_per_done", "2026-12-03", 4.0)])
+        self.assertEqual({p["measured_at"] for p in points}, {t})
+        self.assertEqual({p["program"] for p in points}, {"platform"})
+        # Within the hour, nothing is worked out again; after it, the same values keep their time.
+        self.assertFalse(kpi.platform_due(ledger, t + 60, runs))
+        self.assertTrue(kpi.platform_due(ledger, t + 2 * H, runs))
+        self.assertEqual(kpi.store_rows(ledger, "abc1234")[1], points)
+        # The next day ends: its figures are added, the first day's are as they were.
+        self.assertTrue(kpi.platform_due(ledger, d0 + 49 * H, runs))
+        _, later = kpi.store_rows(ledger, "abc1234")
+        self.assertEqual(len(later), 5)  # no run ended done on the second day: no dollars per run
+        self.assertTrue(all(p in later for p in points))
+        kpis, _ = kpi.store_rows(ledger, "abc1234")
+        self.assertEqual([(k["kpi"], k["computed"], k["definition_commit"]) for k in kpis],
+                         [("slot_hours", "day", "abc1234"), ("idle_gap", "day", "abc1234"), ("usd_per_done", "day", "abc1234")])
+        self.assertTrue(all("written once the day is over" in k["description"] and "Left out" in k["description"] for k in kpis))
 
     def test_the_schema_makes_both_tables_with_the_columns_the_dashboard_reads(self):
         sql = store.schema_sql()

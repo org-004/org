@@ -36,8 +36,8 @@ What this module does with it, as a step of the pump (`step`, guarded at the end
              printed to files the pump reads back. The container is deleted when the job ends.
   sharing    a job holds one engineer slot of its node (`dispatch.node_load` counts it), so no
              engineer is placed beside it beyond the node's slots and its node is not stopped under
-             it. A job starts only when no run is queued and a slot is free. A long job is stopped
-             as soon as a run is queued, and its KPIs wait for the next free moment without a try
+             it. A job starts only when no run waits for a slot and a slot is free. A long job is
+             stopped as soon as a run waits for a slot, and its KPIs wait for the next free moment without a try
              counted; a cheap job (its timeouts together at most `kpi.cheap_s`) is left to finish. So
              a queued engineer waits for one cheap measurement at most.
   trying     a command that exits other than 0, times out, or whose job cannot be set up is logged;
@@ -48,6 +48,9 @@ What this module does with it, as a step of the pump (`step`, guarded at the end
   keeping    the values of one commit and KPI replace whatever was kept for them before
              (`<ledger>/kpi/points.json`, keyed by project, commit and KPI), so measuring a commit
              twice leaves one set of rows. `store.rows` turns them into the tables' rows.
+
+Platform's three KPIs are worked out by the same step from the ledger, for each UTC day that has
+ended (`platform_due`, at most hourly, kept in `<ledger>/kpi/platform.json`).
 
 `org kpi backfill <project>` adds past commits of `main` that touched each KPI's paths, oldest
 first, with a time limit (`--hours`, default 6) after which nothing more is measured and what is
@@ -72,7 +75,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from .ledger import Ledger
 from .util import now, read_json, write_json
@@ -112,6 +115,10 @@ def state_path(ledger: Ledger) -> Path:
 
 def points_path(ledger: Ledger) -> Path:
     return root(ledger) / "points.json"
+
+
+def platform_path(ledger: Ledger) -> Path:
+    return root(ledger) / "platform.json"
 
 
 def load_state(ledger: Ledger) -> dict:
@@ -491,7 +498,15 @@ def watch(ledger: Ledger, st: dict, log, t: float, wait: bool = False) -> None:
 
 
 def queued(ledger: Ledger) -> List[str]:
-    return [r for r in ledger.run_ids() if ledger.run(r).get("state") == "queued"]
+    """Runs queued for a slot: those a free slot would start. A run held by its plan, its program's
+    share or a drain waits for something a KPI job does not take, and does not hold KPIs back."""
+    out = []
+    for r in ledger.run_ids():
+        rec = ledger.run(r)
+        why = str(rec.get("queue_reason") or "")
+        if rec.get("state") == "queued" and (not why or why.startswith("no free slot")):
+            out.append(r)
+    return out
 
 
 def node_of(cfg: dict) -> Tuple[str, Optional[str], Optional[int]]:
@@ -763,6 +778,7 @@ def step(ledger: Ledger, log=lambda message: None, t: Optional[float] = None, wa
             if st.get("job"):
                 said = poll(ledger, st, log, t)
             watch(ledger, st, log, t, wait=wait)
+            platform_due(ledger, t)
             if not st.get("job"):
                 said = _start_next(ledger, st, log, t) or said
             write_json(state_path(ledger), st)
@@ -891,17 +907,17 @@ PLATFORM = "platform"
 PLATFORM_PROJECT = "ledger"  # the project column of platform's points: they come from no repository
 PLATFORM_KPIS = [
     {"id": "slot_hours", "name": "Slot-hours used", "unit": "h", "better": "higher", "tier": "P0",
-     "description": "Per UTC day: the hours runs were executing, summed over runs, so two runs side by side for an hour count "
+     "description": "Per UTC day, written once the day is over: the hours runs were executing, summed over runs, so two runs side by side for an hour count "
                     "2 h. A run executes from its dispatch (org_runs.dispatched_at) to its end (finished_at), to now while it "
                     "runs, or to dispatch plus its elapsed time when it ended without an end time. Left out: runs never "
                     "dispatched, the time a run waited in the queue, the manager's turns and chats, and how many slots there "
                     "were or how much budget remained that day (this is use, not use while budget remains)."},
     {"id": "idle_gap", "name": "Longest gap with no run executing", "unit": "h", "better": "lower", "tier": "P0",
-     "description": "Per UTC day: the longest stretch of that day (to now for today) in which no run was executing, from the "
+     "description": "Per UTC day, written once the day is over: the longest stretch of that day in which no run was executing, from the "
                     "same intervals as slot-hours. Left out: whether budget remained or work was queued in the gap, and the "
                     "manager's turns, which are not runs; a gap that crosses midnight is cut at it."},
     {"id": "usd_per_done", "name": "Dollars per run ended done", "unit": "$", "better": "lower", "tier": "P0",
-     "description": "Per UTC day: the dollars of every run that ended that day (org_runs.cost_usd, partial, failed and stopped "
+     "description": "Per UTC day, written once the day is over: the dollars of every run that ended that day (org_runs.cost_usd, partial, failed and stopped "
                     "runs included) divided by how many of them ended done. No value on a day where none ended done. Left "
                     "out: the manager's turns, chats and reviews, and results that are not a run ended done (a decision "
                     "taken on a partial run's evidence counts as no result here)."},
@@ -959,9 +975,51 @@ def day_label(ts: float) -> str:
 # ---------------------------------------------------------------- rows for the store
 
 
-def store_rows(ledger: Ledger, runs: List[dict], t: float, release: str) -> Tuple[List[dict], List[dict]]:
+PLATFORM_EVERY_S = 3600  # closed days are worked out again this often: a run's end can be recorded late
+
+
+def platform_runs(ledger: Ledger) -> List[dict]:
+    """The runs as platform's figures read them: rows like org_runs'."""
+    from . import status
+
+    out = []
+    for run_id in ledger.run_ids():
+        rec = ledger.run(run_id)
+        v = status.run_view(ledger, run_id, None)
+        out.append({"dispatched_at": rec.get("dispatched_at"), "finished_at": v.get("finished_at"), "state": v.get("state"),
+                    "elapsed_s": v.get("elapsed_s"), "cost_usd": v.get("cost_usd")})
+    return out
+
+
+def platform_due(ledger: Ledger, t: float, runs: Optional[List[dict]] = None, force: bool = False) -> bool:
+    """Work out platform's figures for every UTC day that has ended, at most once an hour or when a
+    day has ended since, and keep them (`platform.json`). A day's `measured_at` is when its values
+    were last different. Returns whether they were worked out."""
+    kept = read_json(platform_path(ledger), {}) or {}
+    today = _day(t)
+    if not force and kept.get("through") == today - DAY_S and 0 <= t - float(kept.get("at") or 0) < PLATFORM_EVERY_S:
+        return False
+    before = kept.get("points") if isinstance(kept.get("points"), dict) else {}
+    figures = platform_points(platform_runs(ledger) if runs is None else runs, t)
+    points: Dict[str, dict] = {}
+    for kid, found in figures.items():
+        for f in found:
+            if f["at"] >= today:
+                continue  # today is not over: its figure is written tomorrow
+            key = "%s|%s" % (kid, day_label(f["at"]))
+            old = before.get(key) or {}
+            same = old.get("value") == f["value"] and old.get("note") == f["note"]
+            points[key] = dict(f, kpi=kid, measured_at=old.get("measured_at") if same and old.get("measured_at") else t)
+    write_json(platform_path(ledger), {"at": t, "through": today - DAY_S, "points": points})
+    return True
+
+
+# ---------------------------------------------------------------- rows for the store
+
+
+def store_rows(ledger: Ledger, release: str) -> Tuple[List[dict], List[dict]]:
     """(org_kpis rows, org_kpi_points rows): each project's newest manifest and every value kept,
-    and platform's figures from `runs` (rows of org_runs)."""
+    and platform's figures as `platform_due` last kept them."""
     st, points = load_state(ledger), load_points(ledger)
     kpis: Dict[Tuple[str, str], dict] = {}
     for key, rec in sorted(st["repos"].items()):
@@ -977,17 +1035,16 @@ def store_rows(ledger: Ledger, runs: List[dict], t: float, release: str) -> Tupl
             out_points.append({"project": p["project"], "program": p["program"], "kpi": p["kpi"], "series": v["series"],
                                "commit": p["commit"], "at": p.get("at"), "value": v["value"], "run": None, "note": v.get("note"),
                                "definition_commit": p.get("definition_commit"), "measured_at": p.get("measured_at")})
-    figures = platform_points(runs, t)
-    today = _day(t)
+    kept = read_json(platform_path(ledger), {}) or {}
+    if not kept:
+        return list(kpis.values()), out_points  # platform's figures are worked out by the KPI step, which runs with the store
     for i, k in enumerate(PLATFORM_KPIS):
         kpis[(PLATFORM, k["id"])] = {"program": PLATFORM, "kpi": k["id"], "ord": 100 + i, "tier": k["tier"], "name": k["name"],
                                      "unit": k["unit"], "better": k["better"], "description": k["description"],
                                      "series": [{"id": "", "name": k["name"]}], "computed": "day", "project": PLATFORM_PROJECT,
                                      "repo": None, "definition_commit": release, "command": None, "paths": None, "timeout_s": None}
-        for f in figures[k["id"]]:
-            closed = f["at"] < today
-            out_points.append({"project": PLATFORM_PROJECT, "program": PLATFORM, "kpi": k["id"], "series": "", "commit": day_label(f["at"]),
-                               "at": f["at"], "value": f["value"], "run": None, "note": f["note"], "definition_commit": release,
-                               # A closed day's figure does not change; today's is sent again as it grows, to the ten minutes.
-                               "measured_at": f["at"] + DAY_S if closed else math.floor(t / 600) * 600})
+    for f in (kept.get("points") or {}).values():
+        out_points.append({"project": PLATFORM_PROJECT, "program": PLATFORM, "kpi": f["kpi"], "series": "", "commit": day_label(f["at"]),
+                           "at": f["at"], "value": f["value"], "run": None, "note": f.get("note"), "definition_commit": release,
+                           "measured_at": f.get("measured_at")})
     return list(kpis.values()), out_points
