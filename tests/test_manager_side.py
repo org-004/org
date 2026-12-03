@@ -327,14 +327,20 @@ class ManagerSide(unittest.TestCase):
 
     def test_two_engineers_at_once_on_separate_machines(self):
         a, b = self.approved(), self.approved(GOOD.replace("CSV export", "JSON export"))
-        slow = dict(TURNS, **{"milestone:M1": dict(TURNS["milestone:M1"], sleep=1.5)})
+        # The milestone is long enough that a loaded host (the upgrade's test step beside
+        # engineers' containers) cannot finish run a before run b is dispatched and seen.
+        slow = dict(TURNS, **{"milestone:M1": dict(TURNS["milestone:M1"], sleep=6)})
         self.scenario(slow)
         run_a, _ = dispatch.dispatch(self.ledger, a, log=lambda m: None)
         run_b, _ = dispatch.dispatch(self.ledger, b, log=lambda m: None)
         self.assertNotEqual(self.machine_home(run_a), self.machine_home(run_b))
-        time.sleep(1.0)
-        sync.sync_all(self.ledger)
-        live = [v for v in status.collect(self.ledger)["runs"] if not v["terminal"]]
+        live, end = [], time.time() + 5
+        while time.time() < end:
+            sync.sync_all(self.ledger)
+            live = [v for v in status.collect(self.ledger)["runs"] if not v["terminal"]]
+            if len(live) == 2:
+                break
+            time.sleep(0.2)
         self.assertEqual(len(live), 2, "both are in flight at the same time")
         self.wait_final(run_a)
         self.wait_final(run_b)
