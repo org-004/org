@@ -1108,6 +1108,13 @@ is one reason the manager chat may not edit that file.
 
 ## Tests
 
+CI (`.github/workflows/ci.yml`) runs the unit suite, `python -m unittest discover -s tests` with
+`ORG_ACTOR`, `ORG_HOME` and `CLAUDECODE` unset, on every push to `main`, on every pull request and
+by hand, on GitHub's `ubuntu-24.04-arm` runner under Python 3.9 (the oldest the code claims) and
+3.13 (the template's); each leg takes about 6 minutes. It does not run `tests/e2e.py`,
+`tests/live_*` or `tests/demo_*` (real containers or tokens), nor lint or type checks. A commit on
+`main` whose CI run is not green is not one to install.
+
 In the VM (`org-vm shell`):
 
 ```sh

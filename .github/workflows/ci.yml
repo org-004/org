@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # By hand, from the Actions page or `gh workflow run CI --ref <branch>`.
+  workflow_dispatch:
+
+# A newer push to the same branch cancels the run still in progress.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # The unit suite: `python3 -m unittest discover -s tests`, standard library
+  # only, no tokens (scripted stand-ins for claude, incus, docker and gh).
+  # Not run here: tests/e2e.py, tests/live_* and tests/demo_*, which need
+  # real containers or tokens, and are not picked up by discover's test_*.py.
+  #
+  # On 64-bit ARM, the platform of the machines org runs on, and on the
+  # oldest Python the code claims (3.9, org/__init__.py) and the template
+  # container's (3.13).
+  unit:
+    name: unit tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    strategy:
+      # A failure on one Python does not stop the other.
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.13"]
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+
+      # The tests commit in scratch repositories of their own.
+      - name: git identity
+        run: |
+          git config --global user.name "org CI"
+          git config --global user.email "ci@example.invalid"
+          git config --global init.defaultBranch main
+
+      - name: unit suite
+        run: env -u ORG_ACTOR -u ORG_HOME -u CLAUDECODE python -m unittest discover -s tests
