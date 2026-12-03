@@ -335,6 +335,14 @@ class Incus(Transport):
             raise
 
     @classmethod
+    def send(cls, name: str, remote: str, timeout: float = 1800) -> None:
+        """Copy a container of this machine to a remote under the same name, the data relayed
+        through this machine (`--mode relay`: neither Incus need reach the other). A stopped one
+        stays stopped. 1.6 GB took 16 s from org-main to w1."""
+        target = cls.at(remote, name)
+        cls.ok(["copy", "-q", name, target, "--mode", "relay"], "incus copy %s %s --mode relay" % (name, target), timeout)
+
+    @classmethod
     def start(cls, container: str, remote: Optional[str] = None) -> "Incus":
         info = cls.info(container, remote=remote)
         if info is None:

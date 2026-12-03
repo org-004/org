@@ -13,6 +13,9 @@ from Incus's description of it, the token copy, the bundle transfer, the detache
     incus list [-f csv|json] [-c ns] [prefix]
     incus exec <name> [-T|-t] [--env K=V] -- <argv...>
     <remote>:<name> anywhere above        the same, on a remote: a directory .remote-<remote> of its own
+    incus copy <name> <remote>:<name>     from this machine to a remote ($FAKE_INCUS_COPY_FAILS="w1", or a
+                                          file .copy-fails-<remote> under the root: that copy fails;
+                                          $FAKE_INCUS_COPY_SECONDS: it takes that long)
                                           ($FAKE_INCUS_DOWN="w1,w2", or a file .down-<remote> under
                                           the root: that remote does not answer)
     incus query <remote>:/1.0/resources   {"memory": {"total": $FAKE_INCUS_MEMORY_MIB MiB}} when that is set
@@ -55,6 +58,7 @@ import os
 import re
 import shutil
 import sys
+import time
 from pathlib import Path
 
 SECRETS = ".run-org"  # under a container's home: what /run/org is in a real one
@@ -106,7 +110,7 @@ def main(argv):
     # here, a directory of its own under the root, .remote-<remote>. One call reaches one remote.
     # Only the words before `--`: what follows is the command run in the container.
     remotes, end = set(), argv.index("--") if "--" in argv else len(argv)
-    head = []
+    head, asked = [], argv  # asked: the words as they came, remotes and all
     for i, a in enumerate(argv[:end]):
         # `init` and `launch` name an image, and `images:` is the image server, not a machine.
         found = REMOTE_ARG.fullmatch(a) if i and not a.startswith("-") and argv[0] not in ("init", "launch") else None
@@ -120,6 +124,7 @@ def main(argv):
     if len(remotes) > 1:
         sys.stderr.write("Error: fake incus: one call reaches one remote, not %s\n" % ", ".join(sorted(remotes)))
         return 1
+    here = root
     if remotes:
         remote = remotes.pop()
         if remote in os.environ.get("FAKE_INCUS_DOWN", "").split(",") or (root / (".down-" + remote)).exists():
@@ -291,9 +296,23 @@ def main(argv):
         if any("=" not in pair for pair in given):
             return fail("Bad key=value pair: %s" % [pair for pair in given if "=" not in pair][0])
         base, name = plain
-        source = box(base)
-        if not source:
-            return fail("Instance not found: %s" % base)
+        # A copy from this machine to a remote (`incus copy <t> w1:<t> --mode relay`): the source is
+        # looked for here and the copy made there. $FAKE_INCUS_COPY_FAILS="w1,w2" (or a file
+        # .copy-fails-<remote> under the root): a copy to that remote fails halfway, leaving nothing.
+        ends, _ = words(asked[1:], COPY_FLAGS_WITH_VALUE)
+        if len(ends) == 2 and not REMOTE_ARG.fullmatch(ends[0]) and REMOTE_ARG.fullmatch(ends[1]):
+            target = REMOTE_ARG.fullmatch(ends[1]).group(1)
+            source = here / base if (here / base / "home").is_dir() else None
+            if not source:
+                return fail("Instance not found: %s" % base)
+            if target in os.environ.get("FAKE_INCUS_COPY_FAILS", "").split(",") or (here / (".copy-fails-" + target)).exists():
+                return fail("Failed instance creation: Error transferring instance data: websocket: close 1006 (abnormal closure)")
+            # $FAKE_INCUS_COPY_SECONDS: how long the transfer takes, so a test can start another beside it.
+            time.sleep(float(os.environ.get("FAKE_INCUS_COPY_SECONDS") or 0))
+        else:
+            source = box(base)
+            if not source:
+                return fail("Instance not found: %s" % base)
         if not NAME_RE.fullmatch(name):
             return fail("Invalid instance name: %s" % name)
         if (root / name).exists():

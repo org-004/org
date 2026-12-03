@@ -207,6 +207,102 @@ class Nodes(IncusCase):
         self.assertEqual(rows["node w1 (remote w1)"], ("ok", "not answering: started when a run is queued for it"))
         self.assertNotIn("vm", json.loads((self.ledger.root / "power.json").read_text()), "this machine has no power and is left alone")
 
+    # ---- a node without the template: the run copies it there from this machine first
+    RELAY = ["copy", "-q", TEMPLATE, "w1:" + TEMPLATE, "--mode", "relay"]
+
+    def without_w1s_template(self):
+        import shutil
+        shutil.rmtree(self.remote_box("w1", TEMPLATE))
+
+    def test_a_run_on_a_node_without_the_template_copies_it_there_before_its_container_is_made(self):
+        self.without_w1s_template()
+        run_id, rec = dispatch.dispatch(self.ledger, self.approved(), machine_override="incus:w1", log=lambda m: None)
+        name = rec["machine"]["name"]
+        calls = self.calls()
+        self.assertEqual([c for c in calls if c[0] == "copy"],
+                         [self.RELAY, ["copy", "-q", "w1:" + TEMPLATE, "w1:" + name, "-c", "limits.memory=5120MiB"]],
+                         "this machine's template is relayed to w1 first, then the run's container is a copy of w1's")
+        self.assertLess(calls.index(self.RELAY), calls.index(["copy", "-q", "w1:" + TEMPLATE, "w1:" + name, "-c", "limits.memory=5120MiB"]))
+        # What w1 now holds is this machine's template, stopped, with nothing of the run in it.
+        self.assertTrue((self.remote_box("w1", TEMPLATE) / "home" / "from-the-template").exists())
+        self.assertEqual((self.remote_box("w1", TEMPLATE) / "state").read_text().strip(), "stopped")
+        said = (self.ledger.run_dir(run_id) / "dispatch.log").read_text()
+        self.assertIn("template: %s is not on node w1 (remote w1): copying it there from this machine "
+                      "(incus copy %s w1:%s --mode relay)" % (TEMPLATE, TEMPLATE, TEMPLATE), said)
+        self.assertIn("template: %s copied to node w1 in" % TEMPLATE, said)
+        self.assertLess(said.index("copied to node w1"), said.index("runner started"))
+        self.assertEqual(self.wait_final(run_id)["state"], "done")
+        # The next run there finds it and copies nothing.
+        second, _ = dispatch.dispatch(self.ledger, self.approved("Second"), machine_override="incus:w1", log=lambda m: None)
+        self.assertEqual(self.calls().count(self.RELAY), 1)
+        self.wait_final(second)
+
+    def test_a_node_that_has_the_template_is_sent_nothing(self):
+        run_id, _ = dispatch.dispatch(self.ledger, self.approved(), machine_override="incus:w1", log=lambda m: None)
+        self.assertNotIn(self.RELAY, self.calls())
+        self.assertNotIn("template:", (self.ledger.run_dir(run_id) / "dispatch.log").read_text())
+        self.wait_final(run_id)
+
+    def test_a_copy_that_fails_fails_the_dispatch_naming_the_node_and_the_template(self):
+        self.without_w1s_template()
+        os.environ["FAKE_INCUS_COPY_FAILS"] = "w1"
+        with self.assertRaises(dispatch.DispatchError) as ctx:
+            dispatch.dispatch(self.ledger, self.approved(), machine_override="incus:w1", log=lambda m: None)
+        said = str(ctx.exception)
+        self.assertIn("the template %s could not be copied from this machine to node w1 (remote w1)" % TEMPLATE, said)
+        self.assertIn("Error transferring instance data", said, "in Incus's own words")
+        run_id = said.split(":", 1)[0]
+        rec = self.ledger.run(run_id)
+        self.assertEqual(rec["state"], "dispatch_failed")
+        self.assertIn("node w1", rec["error"])
+        self.assertFalse(self.remote_box("w1", TEMPLATE).exists(), "nothing half copied is left as w1's template")
+        self.assertFalse(self.remote_box("w1", rec["machine"]["name"]).exists(), "and no container was made from it")
+        self.assertIn("dispatch failed: the template %s could not be copied" % TEMPLATE,
+                      (self.ledger.run_dir(run_id) / "dispatch.log").read_text())
+
+    def test_without_the_template_here_either_the_dispatch_fails_as_before(self):
+        import shutil
+        self.without_w1s_template()
+        shutil.rmtree(self.box(TEMPLATE))
+        with self.assertRaises(dispatch.DispatchError) as ctx:
+            dispatch.dispatch(self.ledger, self.approved(), machine_override="incus:w1", log=lambda m: None)
+        self.assertIn("the template container %s does not exist on the remote w1, nor on this machine" % TEMPLATE, str(ctx.exception))
+        self.assertIn("`org up --rebuild-template`", str(ctx.exception))
+        self.assertNotIn(self.RELAY, self.calls())
+
+    def test_two_runs_at_once_on_one_node_copy_it_once(self):
+        import threading
+        from org.backends.incus import template_on
+        self.without_w1s_template()
+        os.environ["FAKE_INCUS_COPY_SECONDS"] = "1"
+        said, errors = [], []
+
+        def provision():
+            try:
+                template_on(TEMPLATE, "w1", "w1", said.append)
+            except Exception as e:  # noqa: BLE001
+                errors.append(e)
+        threads = [threading.Thread(target=provision) for _ in range(2)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(30)
+        self.assertEqual(errors, [])
+        self.assertEqual(self.calls().count(self.RELAY), 1, "the second waits for the first's copy and finds it")
+        self.assertEqual(sum("copying it there" in m for m in said), 1)
+        self.assertTrue((self.remote_box("w1", TEMPLATE) / "home" / "from-the-template").exists())
+
+    def test_doctor_says_what_puts_a_missing_template_on_a_node(self):
+        self.without_w1s_template()
+        self.assertEqual(self.rows()["node w1: template `%s`" % TEMPLATE], ("warn", "missing"), "not a fault: the first run there copies it")
+        import subprocess
+        out = subprocess.run([sys.executable, "-m", "org", "--home", str(self.ledger.root), "doctor"], capture_output=True, text=True,
+                             cwd=str(ROOT), stdin=subprocess.DEVNULL, timeout=60).stdout
+        fix = out.split("node w1: template `%s`" % TEMPLATE, 1)[1].splitlines()[1]
+        self.assertIn("→ its first run copies it from this machine", fix)
+        self.assertIn("`org up --rebuild-template` copies a new one to every node that answers", fix)
+        self.assertNotIn("`org up` on that machine", out)
+
     def rows(self):
         import re
         import subprocess
