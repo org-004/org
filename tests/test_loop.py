@@ -110,7 +110,7 @@ class LoopCase(AfterCase):
             answer = ANSWER
         loop._append_line(self.ledger, loop.turn_line(running["turn"], running["started_at"], self.now, running["why"], running["runs"],
                                                       cost, outcome, reason if outcome != "ok" else None, answer if outcome == "ok" else None,
-                                                      "opus"))
+                                                      "opus", running.get("program")))
         return running["turn"]
 
     def boot(self, **answer):
@@ -382,22 +382,27 @@ class TheTwoNumbers(LoopCase):
             self.assertIsNone(self.tick(30))
             self.assertEqual(len(receiver.requests), 2, receiver.requests)
 
-    def test_the_two_numbers_at_day_max_usd_no_turn_starts_until_the_clock_passes_local_midnight(self):
+    def test_the_two_numbers_at_window_max_usd_no_turn_starts_until_the_turns_leave_the_window(self):
+        self.turn_on(window_max_usd=25)
         self.boot()
-        # The bootstrap turn cost $0.50; a second turn of the same day cost the rest, and asked to be woken.
+        # The bootstrap turn cost $0.50; a second turn of the same window cost the rest, and asked to be woken.
         loop._append_line(self.ledger, loop.turn_line(2, self.now, self.now, "wake", [], 24.5, "ok", None, dict(ANSWER, wake_in_min=15), "opus"))
         state = self.loop_state()
         state.update(turns=2)
         write_json(loop.state_path(self.ledger), state)
-        self.assertAlmostEqual(loop.day_cost(self.ledger, self.now), 25.0)
+        self.assertAlmostEqual(loop.window_cost(self.ledger, self.now), 25.0)
         self.assertIsNone(self.tick(30))
-        self.assertEqual(self.loop_state()["day_told"], loop.local_day(self.now))
-        self.assertTrue(loop.status(self.ledger, self.clock)["day_reached"])
-        self.now = loop._midnight(self.now) + 86400 - 60  # 23:59
-        self.assertIsNone(self.tick())
+        st = loop.status(self.ledger, self.clock)
+        self.assertEqual(st["no_room"], {"": "the turns of this window have cost $25.00, loop.window_max_usd ($25.00)"})
+        self.assertTrue(st["waits_for"].startswith("the next budget window: the turns of this window have cost"), st["waits_for"])
+        self.assertIn("no turn starts: the turns of this window have cost", loop.render_status(st))
+        self.assertIsNone(self.tick(24 * 60), "a new local day changes nothing: the window is the only cycle")
         self.assertEqual(self.launches, [1])
-        self.assertEqual(self.tick(2), "wake", "a new local day")
+        # With no reading of the limit the window is the last seven days, which the turns leave a week after they started.
+        self.now += 7 * 86400
+        self.assertEqual(self.tick(), "wake")
         self.assertEqual(self.launches, [1, 3])
+        self.assertNotIn("no_room", self.loop_state())
 
 
 class TwoFailuresInARow(LoopCase):
@@ -587,6 +592,165 @@ class TheTurnProcess(LoopCase):
         self.assertEqual(fake_claude.label_of(loop.OPENING + " (turn 5).", {"turn:4": {}}), "turn")
 
 
+class ATurnForEachProgram(LoopCase):
+    """With the owner's table of programs every turn is one program's: woken by its own runs, a
+    free slot, its own wake time, and paid from its own dollars. $10 a percent and the brake at
+    80%: $800 a window, of which `big` has $480 and `small` $320."""
+
+    def setUp(self):
+        super().setUp()
+        from org import programs
+
+        self.programs = programs
+        programs.path(self.ledger).parent.mkdir(parents=True, exist_ok=True)
+        programs.path(self.ledger).write_text("| Program | Dollars | Slot-hours |\n|---|---|---|\n| 1 big | 60% | 60% |\n| 2 small | 40% | 40% |\n")
+        self.set(budget={"usd_per_weekly_pct": 10})
+
+    def running(self):
+        return self.loop_state().get("running") or {}
+
+    def boot_both(self):
+        for key in ("big", "small"):
+            self.assertEqual(self.tick(), "bootstrap")
+            self.assertEqual(self.running()["program"], key)
+            self.end_turn()
+        self.now += 6 * 60
+
+    def test_each_program_has_its_first_turn_one_at_a_time_the_larger_share_first(self):
+        old = self.made("done", program="small")
+        self.assertEqual(self.tick(), "bootstrap")
+        self.assertEqual(self.running()["program"], "big")
+        self.assertIsNone(self.tick(), "one turn at a time, whatever else is due")
+        self.end_turn()
+        self.assertEqual(self.tick(), "bootstrap", "the other program's first turn does not wait for the first one's gap")
+        self.assertEqual(self.running()["program"], "small")
+        self.end_turn()
+        state = self.loop_state()
+        self.assertEqual(state["begun"], ["big", "small"])
+        self.assertEqual(state["seen"], {old: "done"}, "a program's history wakes nothing")
+        self.assertEqual([line.get("program") for line in loop.turns(self.ledger)], ["big", "small"])
+        self.assertIsNone(self.tick(30))
+        self.assertEqual(self.launches, [1, 2])
+
+    def test_a_runs_end_wakes_its_own_programs_manager_whatever_else_runs(self):
+        self.boot_both()
+        self.made("executing", program="big")
+        self.made("executing", program="small")
+        done = self.made("done", program="small")
+        self.assertIsNone(self.tick())
+        self.assertEqual(sorted(self.loop_state()["pending"]), ["settled:small"])
+        self.assertEqual(self.tick(3), "settled")
+        running = self.running()
+        self.assertEqual((running["program"], running["runs"]), ("small", [done]))
+        self.assertEqual(running["detail"], "%s ended" % done)
+        self.end_turn()
+        # The end was told once, to small's manager. It left the slot free, so big's is asked once what to do with it.
+        self.assertEqual(self.tick(), "slot")
+        self.assertEqual((self.running()["program"], self.running()["runs"]), ("big", []))
+        self.end_turn()
+        self.assertIsNone(self.tick(30))
+        self.assertEqual(self.launches, [1, 2, 3, 4])
+
+    def test_trouble_in_one_program_is_served_before_another_programs_ended_run(self):
+        self.boot_both()
+        done = self.made("done", program="big")
+        failed = self.made("failed", program="small")
+        self.tick()
+        self.assertEqual(self.tick(3), "trouble")
+        self.assertEqual((self.running()["program"], self.running()["runs"]), ("small", [failed]))
+        self.assertIn("settled:big", self.loop_state()["pending"], "big's settling goes on beside it")
+        self.end_turn()
+        self.assertEqual(self.tick(), "settled")
+        self.assertEqual((self.running()["program"], self.running()["runs"]), ("big", [done]))
+
+    def test_a_free_slot_is_offered_to_the_other_program_once_after_a_run_ended(self):
+        self.boot_both()
+        done = self.made("done", program="small")
+        self.tick()
+        self.assertEqual(self.tick(3), "settled")
+        self.assertIsNone(self.tick(), "while small's turn runs, nobody else is asked")
+        self.end_turn()  # small's manager started nothing: the slot stays free
+        self.assertEqual(self.tick(), "slot")
+        running = self.running()
+        self.assertEqual((running["program"], running["runs"]), ("big", []))
+        self.assertIn("a slot is free, no queued run of program big can take it", running["detail"])
+        self.end_turn()
+        self.assertIsNone(self.tick(30), "neither is asked again until another run has ended")
+        self.assertEqual(self.loop_state()["slot_told"], {"big": 1, "small": 1})
+        self.assertEqual(self.launches, [1, 2, 3, 4])
+        self.assertEqual(self.loop_state()["seen"], {done: "done"})
+
+    def test_no_slot_turn_for_a_program_whose_queued_run_can_take_the_slot_or_whose_dollars_are_committed(self):
+        self.boot_both()
+        self.made("done", program="small")
+        waiting = self.made("queued", program="big")
+        self.tick()
+        self.assertEqual(self.tick(3), "settled")
+        self.end_turn()
+        self.assertIsNone(self.tick(30), "big's queued run takes the slot; its manager has nothing to decide")
+        # The queued run is gone and big's dollars are all committed to a run in flight.
+        self.update(waiting, state="executing", dispatched_at=self.now - 60)
+        write_json(self.ledger.mirror_dir(waiting) / "status.json", {"state": "executing", "cost": {"usd": 480.0}})
+        self.assertIsNone(self.tick(30))
+        self.assertEqual(self.launches, [1, 2, 3])
+
+    def test_a_program_wakes_at_the_time_its_own_last_turn_named(self):
+        for key, wake in (("big", 60), ("small", 15)):
+            self.assertEqual(self.tick(), "bootstrap")
+            self.end_turn(answer=dict(ANSWER, wake_in_min=wake))
+        self.assertIsNone(self.tick(10))
+        self.assertEqual(self.tick(10), "wake")
+        self.assertEqual(self.running()["program"], "small")
+        self.end_turn()
+        self.assertIsNone(self.tick(20))
+        self.assertEqual(self.tick(25), "wake")
+        self.assertEqual(self.running()["program"], "big")
+
+    def test_a_programs_turns_stop_at_turns_max_share_of_its_dollars_and_the_others_go_on(self):
+        self.boot_both()
+        # big's turns have cost $192 of its $480: loop.turns_max_share is 0.4.
+        loop._append_line(self.ledger, loop.turn_line(3, self.now, self.now, "wake", [], 191.5, "ok", None, dict(ANSWER, wake_in_min=15), "opus", "big"))
+        state = self.loop_state()
+        state.update(turns=3)
+        write_json(loop.state_path(self.ledger), state)
+        self.made("done", program="small")
+        self.tick()
+        self.assertEqual(self.tick(30), "settled")
+        self.assertEqual(self.running()["program"], "small")
+        self.end_turn()
+        self.assertIsNone(self.tick(60), "big's wake time has passed and a slot is free, but its turns have had their share")
+        st = loop.status(self.ledger, self.clock)
+        self.assertEqual(st["no_room"], {"big": "the turns of program big have cost $192 this window, loop.turns_max_share (0.4) of its $480"})
+        self.assertIn("no turn starts for big: the turns of program big have cost $192 this window", loop.render_status(st))
+        self.assertEqual(self.launches, [1, 2, 4])
+
+    def test_a_program_that_has_spent_its_dollars_has_no_turn(self):
+        self.boot_both()
+        spent = self.made("done", program="small", dispatched_at=self.now - 3600, last_sync_at=self.now)
+        write_json(self.ledger.mirror_dir(spent) / "status.json", {"state": "done", "cost": {"usd": 320.0}})
+        self.tick()
+        self.assertIsNone(self.tick(30))
+        self.assertEqual(loop.status(self.ledger, self.clock)["no_room"], {"small": "program small has spent $320 of its $320 of this window"})
+
+    def test_the_turn_is_charged_to_its_program_and_told_of_it(self):
+        self.assertEqual(self.tick(), "bootstrap")
+        text = loop.message(self.ledger, self.running(), self.now)
+        self.assertTrue(text.startswith(loop.OPENING + " (turn 1), for the program `big`. It is "), text[:80])
+        for needle in ("## Your program: `big`", "$0.00 spent of its $480 (60% of the window)", "Left to commit: $480",
+                       "your turns may cost at most $192 of that", "slot-hours: 0.0 used of its", "runs: 0 running, 0 queued",
+                       str(self.ledger.desk / "programs" / "big" / "program.md"), str(self.ledger.desk / "programs" / "big" / "graph.md"),
+                       "- the journal: `%s/`" % (self.ledger.desk / "programs" / "big" / "journal"), "## The last turns of `big`",
+                       "No turn of this program has run before this one."):
+            self.assertIn(needle, text)
+        self.end_turn(cost=2.0)
+        manager.record_session(self.ledger, "turn", "opus", 2.0, "turn 1: bootstrap", at=self.now, program="big")
+        row = next(p for p in self.programs.usage(self.ledger, self.now)["programs"] if p["key"] == "big")
+        self.assertEqual((row["turns_usd"], row["spent_usd"]), (2.0, 2.0))
+        st = loop.status(self.ledger, self.clock)
+        self.assertEqual(st["last"][-1]["program"], "big")
+        self.assertRegex(loop.render_status(st), r"turn 1  \S+  big\s+bootstrap")
+
+
 class TheMessage(LoopCase):
     def test_the_message_holds_the_run_its_forecast_what_it_took_and_fences_what_others_wrote(self):
         self.boot()
@@ -597,8 +761,9 @@ class TheMessage(LoopCase):
         text = loop.message(self.ledger, self.loop_state()["running"], self.now)
         self.assertTrue(text.startswith(loop.OPENING + " (turn 2). It is " + time.strftime("%A", time.localtime(self.now))))
         for needle in ("`trouble`", run_id, self.spec_id, "$12", "2 hours", "$3.50", "1.5 hours", "org report %s" % run_id,
-                       "org review %s" % run_id, "## `org status` (data)", "## Budget", "loop.day_max_usd", "no estimate",
-                       str(self.ledger.desk / "roadmap.md"), str(self.ledger.briefs), "## The last turns", "Read the roadmap"):
+                       "org review %s" % run_id, "## `org status` (data)", "## Budget", "in this budget window", "no estimate",
+                       str(self.ledger.desk / "directives"), str(self.ledger.desk / "library"), str(self.ledger.desk / "journal"),
+                       "## The last turns", "Read the roadmap"):
             self.assertIn(needle, text)
         # What the engineer wrote stands inside a fence.
         at = text.index("the tests did not pass")
@@ -644,7 +809,7 @@ class TheStatus(LoopCase):
         self.end_turn()
         loop.pause(self.ledger, "a reason")
         st = loop.status(self.ledger, self.clock)
-        self.assertTrue(st["line"].startswith("loop: paused: a reason; turns today $0.50 of $25"), st["line"])
+        self.assertEqual(st["line"], "loop: paused: a reason; turns this window $0.50")
         text = loop.render_status(st)
         self.assertIn("Read the roadmap and the journal.", text)
         self.assertIn("paused by hand", text)

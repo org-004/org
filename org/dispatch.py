@@ -141,6 +141,8 @@ def build_job(ledger: Ledger, meta: dict, run_id: str, machine: dict, facts: Opt
         "spec_version": meta.get("version", 1),
         "title": meta.get("title"),
         "project": header.get("project"),
+        "program": header.get("program"),
+        "library": header.get("library") or [],
         "repos": header.get("repos") or [],
         "delivery": header.get("delivery") or "merge",
         "model": header.get("model") or eng.get("model") or "fable",
@@ -189,6 +191,14 @@ def build_bundle(ledger: Ledger, meta: dict, job: dict) -> bytes:
         brief = read_text(ledger.briefs / ((job.get("project") or "") + ".md")) if job.get("project") else None
         if brief:
             add(tar, "project.md", brief.encode())
+        # The opening of the program's plan, and the organization's library: every page, of which
+        # the spec's header names the ones to read first (org/prompts/engineer.md).
+        plan = read_text(ledger.desk / "programs" / str(job.get("program") or "-") / "program.md") if job.get("program") else None
+        if plan:
+            add(tar, "program.md", programs.opening(plan).encode())
+        library = ledger.desk / "library"
+        for page in sorted(library.glob("*.md")) if library.is_dir() else []:
+            add(tar, "library/" + page.name, page.read_bytes())
         # For a run of a plan: what the specs it comes after really left (org/graph.py).
         for name, data in graph.bundle_files(ledger, job.get("run_id") or ""):
             add(tar, name, data)

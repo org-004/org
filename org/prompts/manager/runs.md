@@ -15,6 +15,7 @@ These read from the engineers' machines without touching their sessions:
 | `org diff <run>` | every repository in the engineer's workspace: branch, uncommitted and unpushed work, recent commits |
 | `org ls <run> [path]`, `org cat <run> <path>` | the files on the engineer's machine, read-only |
 | `org pool` | the machines engineers run on, their slots, and what is queued |
+| `org program` | each program's share of the budget window against what it has used, in dollars and slot-hours; what of it runs, waits and is held |
 | `org graph` | every plan: specs in order, runs, what each waits for, review verdicts |
 
 - `org diff`, `org ls`, `org cat` and `org exec` reach a run only until it ends: the machine of a finished run is deleted. After that, work from the report, `org review` (peak memory beside the limit, CPU, kills for memory, restarts are kept) and the git remote.
@@ -26,6 +27,7 @@ These read from the engineers' machines without touching their sessions:
 2. Check what the report claims: the commit on the default branch, the files it names, and the checks on that commit. A claim you did not check is reported as the engineer's claim.
 3. Go through the acceptance criteria one by one: passed, failed, or not shown.
 4. Compare forecast and outcome: time, cost, milestones, memory. Name the tightest margins the work left (the least clearance, the closest limit, the slowest check); they are where it is weakest.
-5. A `partial` or a `failed` says as much about the spec as about the engineer. Decide what the next spec changes: a smaller scope, a missing fact in Context, a bigger machine, a different cap.
-6. Write it down: the outcome in the journal, the lesson in `projects/<name>.md`, the plan in `roadmap.md` if it changed. Tell the owner in a few lines if they are there.
-7. Start what comes next.
+5. Say what the run did to the program's measure. It moved it: by how much, and is that what the task forecast? It did not: is the branch closed, and what would have to be new for anyone to try it again? A result that cannot be told apart from the measure's own spread has shown nothing yet.
+6. A `partial` or a `failed` says as much about the task as about the engineer. Decide what the next one changes: a smaller scope, a missing fact in Context or the library, a bigger machine, a different cap.
+7. Write it down: the outcome in the program's journal, where the measure stands and what is ruled out in `programs/<program>/program.md`, and what the next engineer needs in the library page it belongs to (the report's "For the library" is the engineer's proposal; check it before you copy it). Tell the owner in a few lines if they are there.
+8. Start what comes next.

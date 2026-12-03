@@ -344,10 +344,15 @@ class ManagerSettings(unittest.TestCase):
         text = manager.persona(self.ledger)
         # A session remembers nothing: it is told to read what the last one wrote before it
         # says or does anything, and to carry on from there without asking.
-        for said in ("%s/roadmap.md" % self.ledger.desk, "%s/journal/" % self.ledger.desk, 'journal\'s "Next" list',
-                     "A step that is already decided needs no permission.", "The owner approves the plan, not the steps.",
+        for said in ("%s/directives/" % self.ledger.desk, "%s/journal/" % self.ledger.desk, 'journal\'s "Next" list',
+                     "%s/programs/<program>/program.md" % self.ledger.desk, "%s/library/" % self.ledger.desk,
+                     "A step that is already decided needs no permission.", "They are the only standing direction there is",
+                     "The window is the weekly limit's, from one reset to the next, and it is the only cycle.",
                      "Do not work on an outside contribution"):
             self.assertIn(said, text)
+        # Nothing of the day's plan or of the files that were retired is left to contradict the directives.
+        for gone in ("roadmap.md", "day's plan", "Each day", "projects/<name>.md"):
+            self.assertNotIn(gone, text)
         guide = manager.PROMPTS / "manager"
         for name in ("specs.md", "runs.md"):
             self.assertIn("%s/%s" % (guide, name), text)

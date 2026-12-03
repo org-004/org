@@ -236,7 +236,15 @@ def run(ledger: Ledger, run_id: str, attempt: int = 1) -> int:
         if main:
             signal.signal(signal.SIGTERM, before)
     mgr = ledger.config().get("manager") or {}
-    manager.record_session(ledger, "review", mgr.get("review_model") or mgr.get("model"), got["cost_usd"], "review of %s" % run_id)
+    # A review between two tasks of a plan is paid by the program whose run it reads.
+    try:
+        from . import programs
+
+        program = programs.of_run(ledger, ledger.run(run_id))
+    except Exception:  # noqa: BLE001  the review is recorded whatever its program
+        program = ""
+    manager.record_session(ledger, "review", mgr.get("review_model") or mgr.get("model"), got["cost_usd"], "review of %s" % run_id,
+                           program=program)
     problems, answer = [], None
     if got["timed_out"]:
         kind = "timeout"

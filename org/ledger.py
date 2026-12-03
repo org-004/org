@@ -5,7 +5,10 @@
       projects.json             name -> repos
       desk/                     the only place the manager chat may write
         drafts/<spec-id>.md     specs under refinement
-        projects/<name>.md      project briefs: conventions, test commands, lessons from past runs
+        directives/             the owner's: constraints.md, objectives.md, allocations.md
+        programs/<program>/     each program's plan (program.md), its graph and its journal
+        library/<topic>.md      what the organization knows; every engineer is given it
+        projects/<name>.md      project briefs of an older ledger, still sent when present
         scratch/                throwaway clones and experiments
       specs/<spec-id>/          approved specs; written only by `org approve`
         spec.md                 read-only once approved
@@ -123,8 +126,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "notify": {"url": None, "headers": {}},
     # The manager's loop (org/loop.py): org wakes a headless session of the manager when a run
     # ended, something went wrong, or a time the manager named has come. Nothing runs by itself
-    # until `enabled` is set. `day_max_usd` and the brake (graph.pause_above_weekly_pct) are the
-    # two numbers that bound it.
+    # until `enabled` is set. A turn is paid from its program's share of the budget window
+    # (org/programs.py); that share, `turns_max_share`, `window_max_usd` and the brake
+    # (graph.pause_above_weekly_pct) bound the loop.
     "loop": {
         "enabled": False,
         "gap_min": 5,  # minutes from the end of one turn to the start of the next, at least
@@ -132,7 +136,11 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "idle_wake_h": 6,  # with nothing running and no wake time named, look again after this
         "turn_max_usd": 10,  # a turn that has cost this much is killed
         "turn_timeout_min": 60,  # a turn that has run this long is killed (a clock that does not jump)
-        "day_max_usd": 25,  # no turn starts once the local day's turns have cost this much
+        # No turn of a program starts once its turns of this window have cost this share of its dollars.
+        "turns_max_share": 0.4,
+        # Where there are no programs, or their dollars are not known: no turn starts once the
+        # turns of this window have cost this much.
+        "window_max_usd": 150,
         "tells_per_day": 6,  # lines a turn's `tell` may send to the owner in a local day
     },
 }

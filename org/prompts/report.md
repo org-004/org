@@ -27,6 +27,7 @@ Anything listed as uncommitted or unpushed is lost: this machine is deleted as s
    - **Deviations**: each departure from the spec or the plan, each reading of an ambiguity, and each place the spec's Context no longer fitted what you found. One line each, with the reason.
    - **Forecast against actual**: a table per milestone (minutes and dollars, estimated and measured), then the cause of the largest miss in a sentence or two.
    - **For the next run**: at most five bullets, together: what slowed this run, what would make the next one cheaper or faster, and work you would recommend that the spec did not ask for. One line each.
+   - **For the library**: at most three facts that the next engineer would otherwise pay to find again, each one line, each with the library page it belongs on. Leave the section out when there is none.
 3. Finish with the structured output.
 
 `status` is `done` only when every MUST requirement is met and every acceptance criterion passes. `partial` means useful work was delivered and something required is missing. `fail` means the spec was not met. `msg` is the reason in one or two sentences, written for someone who has not read the report.

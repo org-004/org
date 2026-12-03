@@ -301,6 +301,46 @@ class Specs(Case):
         self.assertEqual(spec.parse(self.ledger.draft_path(spec_id).read_text())[0].get("program"), "platform")
 
 
+class WhatAnEngineerIsGiven(Case):
+    """The bundle of a run of a program: the opening of the program's plan and the whole library,
+    of which the spec's header names the pages to read first."""
+
+    def test_the_opening_of_a_plan_is_what_stands_before_its_second_heading(self):
+        plan = "# Platform\n\n## For engineers\n\nThe checks must take seconds.\n\n## Levers\n\n- the manager's own notes\n"
+        self.assertEqual(programs.opening(plan), "# Platform\n\n## For engineers\n\nThe checks must take seconds.\n")
+        self.assertEqual(programs.opening("One paragraph.\n"), "One paragraph.\n")
+        self.assertLessEqual(len(programs.opening("x" * 9000)), 6001)
+
+    def test_the_bundle_holds_the_programs_opening_and_every_library_page(self):
+        import io as _io
+        import tarfile
+
+        write_text(self.ledger.desk / "programs" / "platform" / "program.md", "# Platform\n\n## For engineers\n\nSeconds, not minutes.\n\n## Levers\n\nprivate\n")
+        write_text(self.ledger.desk / "library" / "README.md", "# Library\n")
+        write_text(self.ledger.desk / "library" / "build-and-test.md", "# Build\n")
+        spec_id = spec.new_draft(self.ledger, "A task", "acme", "platform")
+        self.ledger.draft_path(spec_id).write_text(GOOD.replace("project: acme\n", "program: platform\nexpect_usd: 10\nlibrary: build-and-test\nproject: acme\n"))
+        self.assertEqual(spec.check_draft(self.ledger, spec_id)[0], [])
+        meta = spec.approve(self.ledger, spec_id)
+        job = dispatch.build_job(self.ledger, meta, spec_id + "-r1", {"kind": "incus", "name": "m"})
+        self.assertEqual((job["program"], job["library"]), ("platform", ["build-and-test"]))
+        with tarfile.open(fileobj=_io.BytesIO(dispatch.build_bundle(self.ledger, meta, job)), mode="r:gz") as tar:
+            names = tar.getnames()
+            opening = tar.extractfile("program.md").read().decode()
+        self.assertIn("library/README.md", names)
+        self.assertIn("library/build-and-test.md", names)
+        self.assertEqual(opening, "# Platform\n\n## For engineers\n\nSeconds, not minutes.\n")
+        self.assertNotIn("project.md", names)
+
+    def test_a_library_page_the_header_names_must_exist(self):
+        write_text(self.ledger.desk / "library" / "planner.md", "# Planner\n")
+        spec_id = spec.new_draft(self.ledger, "A task", "acme", "platform")
+        self.ledger.draft_path(spec_id).write_text(GOOD.replace("project: acme\n", "program: platform\nexpect_usd: 10\nlibrary: planner.md, physics, ../config\nproject: acme\n"))
+        errors = spec.check_draft(self.ledger, spec_id)[0]
+        self.assertEqual(errors, ["header: library page physics is not in %s" % (self.ledger.desk / "library"),
+                                  "header: library page ../config is not in %s" % (self.ledger.desk / "library")])
+
+
 class Shown(Case):
     def test_org_program_prints_shares_against_what_was_used(self):
         self.run_of("rover-cell", "done", began=self.t - 5 * HOUR, ended=self.t - 3 * HOUR, cost=12.0)

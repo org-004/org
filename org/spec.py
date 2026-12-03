@@ -19,6 +19,7 @@ TEMPLATE = """---
 title: {title}
 program: {program}
 project: {project}
+library:
 repos:
 delivery: merge
 machine:
@@ -67,14 +68,14 @@ None
 # Header keys and how each is read.
 # `after` names the specs this one comes after: ids or numbers, checked against the ledger by
 # org/graph.py. Its run waits in the queue until each of them has finished well.
-LIST_KEYS = {"repos", "after"}
+LIST_KEYS = {"repos", "after", "library"}
 NUMBER_KEYS = {"max_cost_usd", "max_weekly_pct", "max_hours", "expect_usd", "expect_hours"}
 # The manager's forecast for the whole run, each at most the cap of its kind.
 FORECAST_CAPS = {"expect_usd": "max_cost_usd", "expect_hours": "max_hours"}
 # No `pr`: pull requests are not used. An engineer lands its own work (`merge`), or pushes a
 # branch and stops (`branch`) when the person wants to look before anything reaches main.
 ENUMS = {"delivery": {"branch", "merge", "none"}, "effort": {"low", "medium", "high", "xhigh", "max"}}
-KNOWN_KEYS = {"title", "program", "project", "repos", "delivery", "machine", "model", "effort", "after"} | NUMBER_KEYS
+KNOWN_KEYS = {"title", "program", "project", "library", "repos", "delivery", "machine", "model", "effort", "after"} | NUMBER_KEYS
 
 REQUIRED_SECTIONS = ["Intent", "Requirements", "Acceptance criteria"]
 ADVISED_SECTIONS = ["Context", "Out of scope", "Constraints", "Alternatives considered"]
@@ -254,6 +255,11 @@ def check_text(ledger: Ledger, text: str, spec_id: Optional[str] = None) -> Tupl
                 ("%r is not a program" % named) if named else "is required", ", ".join(known)))
         if not isinstance(header.get("expect_usd"), float):
             errors.append("header: expect_usd is required: the forecast is what is held against the program's share")
+    # A library page the header names must be one the engineer will find in its bundle.
+    for page in parse(text)[0].get("library") or []:
+        name = str(page)[:-3] if str(page).endswith(".md") else str(page)
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", name) or not (ledger.desk / "library" / (name + ".md")).is_file():
+            errors.append("header: library page %s is not in %s" % (page, ledger.desk / "library"))
     after = parse(text)[0].get("after")
     if after:
         from . import graph  # here for the same reason, and only for a spec that names another

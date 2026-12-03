@@ -873,9 +873,35 @@ would drift from the first.
   that could touch the window (a finished run synced before the window began is skipped). The pump
   calls it once per queued run and once per start, every ten seconds, only when something is queued.
 
-Not done here: the manager's turns do not yet carry a program (they are shown under "no
-program"), and `loop.day_max_usd` still bounds them; both change when each program gets its own
-manager.
+### One manager per program
+
+Added 2026-12-02, with the programs. Before it the loop had one manager, and `settled` waited
+until every run had ended: over the last 60 runs the slots were in use 26% of the time, because
+a freed slot waited for its sibling and for the one manager's attention.
+
+- **One loop, one turn at a time, and every turn is one program's.** The state, the numbering
+  and the two-failures pause stay as they were; `due` asks each program in turn over its own
+  runs and its own lines of `turns.jsonl`, and picks by reason, then by the least-used share.
+  Separate loops were weighed and lost: two turns at once would push the desk at the same time,
+  and the bounds would have to be counted in two places.
+- **Each run's end wakes its program's manager.** The `slot` reason covers the other case of an
+  idle slot: nothing of a program is queued while a slot is free. It is asked once per run that
+  has ended anywhere (`slot_told`), and only after the manager whose run ended has been told,
+  so that a manager that decides to leave a slot free costs one turn per program, not one per
+  tick.
+- **The day is gone.** `loop.day_max_usd` bounded turns by local day, which matched nothing the
+  owner budgets by. A turn is now charged to its program (`program` in `turns.jsonl` and
+  `manager.jsonl`) and no turn starts once the program's dollars are spent or its turns have
+  cost `loop.turns_max_share` of them. That second bound is there because a wake-up rule that
+  misfires would otherwise turn a program's whole share into turns. `loop.window_max_usd` is
+  the bound where there are no programs or no calibration.
+- **The prompts read the directives.** `manager.md` and `turn.md` name `directives/` as the only
+  standing direction, the program's `program.md` as the manager's plan, and `library/` as what
+  engineers are given. The day's plan, `roadmap.md` and the project briefs are named nowhere.
+- **What an engineer is given** is its task, the opening of its program's plan and the whole
+  library, with the pages to read first named in the task's header. Sending every page costs
+  nothing until a page is read; sending only the named ones would leave an engineer that cannot
+  ask without the page it turns out to need.
 
 ## Confining the manager
 
@@ -1048,7 +1074,9 @@ look. A pause by hand is `org loop pause`; a running turn is left to end.
 `graph.pause_above_weekly_pct`: at or above it no turn starts, and `org approve`, `org dispatch`
 and `org release` run with `ORG_ACTOR=manager` are refused with the reason; the first time it holds
 a turn back one message says so and when the limit resets. And `loop.day_max_usd`: once the day's
-turns have cost that much, none starts until the next local day. The persona tells the session not to
+turns have cost that much, none starts until the next local day (replaced on 2026-12-02 by the
+program's share, `loop.turns_max_share` and `loop.window_max_usd`: see "One manager per
+program"). The persona tells the session not to
 change them, but that is a rule and not a wall: the file tools are denied `config.json`, and a shell
 command of a turn is not stopped from writing it. What bounds the loop is that org's code counts the cost and decides
 whether a turn starts, from files the turn does not own (`loop/` is org's to write; the persona
@@ -1174,7 +1202,7 @@ first is a rule a model follows; only the second is a setting.
 | `org-host` on the Mac | Lima; the two tokens, from the Keychain | start, stop and delete the VM; pipe the tokens in; run commands in it |
 | `admin` and root in the VM | sudo; the firewall; `/etc/claude-code`; Incus | everything in the VM; used only by `org-vm` and its provisioning |
 | the `org` program in the VM | the ledger; both tokens; the `org` user's Incus project | create, enter and delete containers there; whatever the person or the page asks of it |
-| a turn of the manager's loop | what a direct chat that asks nothing holds: the organization's token, the Claude login, no sandbox, `incus`, `ssh`; `org login`, `org down` and `org node add`/`rm` are denied | act with nobody watching, bounded by `loop.turn_max_usd`, `loop.day_max_usd` and the brake (see "The loop") |
+| a turn of the manager's loop | what a direct chat that asks nothing holds: the organization's token, the Claude login, no sandbox, `incus`, `ssh`; `org login`, `org down` and `org node add`/`rm` are denied | act with nobody watching, bounded by `loop.turn_max_usd`, its program's share of the window and the brake (see "The loop") |
 | manager chat | read access to what the `org` user can read, less the tokens; the desk | draft; propose approve, dispatch, stop, exec and the rest of the person's decisions |
 | the review, a headless manager session | what `ask` mode holds: reading, the read-only `org` commands; the text of a run's report | answer `continue`, `retry` or `pause`, and write a reason and a note for each waiting spec; code decides what that does |
 | engineer | root in its container; copies of both tokens | anything in its container; on GitHub and the model, what the tokens allow; read and write the build cache |
@@ -1357,8 +1385,8 @@ none is claimed for this layout.
   no real turn of the loop had run when this was written.
 - A chat and a turn can act at the same time: nothing keeps the owner's `org talk` from editing the
   desk, or approving a spec, while a turn does the same, and the journal is the only place they meet.
-- A running turn's spend is not counted in the day's total until its line exists, so a day can
-  overshoot `loop.day_max_usd` by up to `loop.turn_max_usd`.
+- A running turn's spend is not counted until its line exists, so a program's turns can
+  overshoot `loop.turns_max_share` by up to `loop.turn_max_usd`.
 - `org loop resume` sets the failure count to 0, so after a resume the loop tries twice more
   before it pauses itself again.
 - A turn's shell is not stopped from writing `config.json` or `loop/`, since it runs as a direct chat

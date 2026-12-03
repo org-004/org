@@ -1,7 +1,7 @@
 Do the spec, all of it, in this turn. Plan as much or as little as the work needs; nobody reads a plan.
 
 Spec: `{{run_dir}}/spec.md` (sha256 `{{spec_sha}}`)
-Project brief, if present: `{{run_dir}}/project.md` (read as your instructions say: the opening and the headings, then the sections the work touches)
+Program and library, if present: `{{run_dir}}/program.md`, `{{run_dir}}/library/` (read as your instructions say: the program's page, the library's index and the pages the spec's header names, then what the work touches)
 Repositories named by the spec: {{repos}}
 
 ## Caps from the spec
@@ -25,4 +25,5 @@ The runner ends the turn at a cap. Spend and time so far are in `{{run_dir}}/sta
    - **Figures and tightest margins**: the measures the spec moves, before and after, as a table; then the three margins closest to their limits, each with its value, its limit and what it belongs to.
    - **Deviations**: each departure from the spec, each reading of an ambiguity, and each place the spec's Context no longer fitted what you found. One line each, with the reason.
    - **For the next run**: at most five bullets: what slowed this run, what would make the next one cheaper or faster, and work you would recommend that the spec did not ask for.
+   - **For the library**: at most three facts that the next engineer would otherwise pay to find again, each one line, each with the library page it belongs on. Leave the section out when there is none.
 4. Finish with the structured output. `status` is `done` only when every MUST requirement is met and every acceptance criterion passes. `partial` means useful work was delivered and something required is missing. `fail` means the spec was not met. `msg` is the reason in one or two sentences, written for someone who has not read the report.

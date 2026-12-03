@@ -345,12 +345,16 @@ def sessions_path(ledger: Ledger) -> Path:
     return ledger.root / "manager.jsonl"
 
 
-def record_session(ledger: Ledger, kind: str, model: Optional[str], cost_usd: float, what: str, at: Optional[float] = None) -> None:
+def record_session(ledger: Ledger, kind: str, model: Optional[str], cost_usd: float, what: str, at: Optional[float] = None,
+                   program: Optional[str] = None) -> None:
     """Append one line to `<ledger>/manager.jsonl` for a headless session of the manager that ended
-    (R15 of spec 016): {"at", "kind" (`turn`, `review` or `ask`), "model", "cost_usd", "what"}.
+    (R15 of spec 016): {"at", "kind" (`turn`, `review` or `ask`), "model", "cost_usd", "what"}, and
+    "program" when the session was one program's, whose share of the window it is charged to.
     Never raises: a line that cannot be written is not worth failing the session for."""
     entry = {"at": now() if at is None else at, "kind": kind, "model": model, "cost_usd": round(float(cost_usd or 0.0), 6),
              "what": str(what)[:300]}
+    if program:
+        entry["program"] = str(program)
     try:
         path = sessions_path(ledger)
         path.parent.mkdir(parents=True, exist_ok=True)

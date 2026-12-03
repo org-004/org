@@ -108,6 +108,15 @@ def of_run(ledger: Ledger, rec: dict) -> str:
     return str((meta.get("header") or {}).get("program") or NONE)
 
 
+def opening(text: str, limit: int = 6000) -> str:
+    """The part of a program's plan that an engineer is given: everything before the second
+    heading of the second level, at most `limit` characters. The manager keeps what the program
+    is for, its measure and where it stands there; the rest of the plan is the manager's."""
+    marks = [m.start() for m in re.finditer(r"^## ", text or "", re.M)]
+    cut = (text or "")[:marks[1]] if len(marks) > 1 else (text or "")
+    return cut[:limit].rstrip() + "\n"
+
+
 # ---------------------------------------------------------------- the window
 
 
@@ -170,7 +179,7 @@ def _run_row(ledger: Ledger, run_id: str, rec: dict, win: dict, t: float) -> Opt
     if terminal and not isinstance(ended, (int, float)):
         ended = rec.get("machine_removed_at") or rec.get("last_sync_at") or began
     until = ended if terminal else t
-    if until <= win["start"] or began >= win["end"]:
+    if until <= win["start"] or began > win["end"]:
         return None
     cost = (st.get("cost") or {}).get("usd") if isinstance(st.get("cost"), dict) else None
     cost = float(cost) if isinstance(cost, (int, float)) else 0.0
@@ -233,7 +242,7 @@ def usage(ledger: Ledger, t: Optional[float] = None) -> dict:
         row["running"] += got["running"]
     for entry in _sessions(ledger):
         at, cost = entry.get("at"), entry.get("cost_usd")
-        if isinstance(at, (int, float)) and win["start"] <= at < win["end"] and isinstance(cost, (int, float)):
+        if isinstance(at, (int, float)) and win["start"] <= at <= win["end"] and isinstance(cost, (int, float)):
             row = row_of(str(entry.get("program") or NONE))
             row["turns_usd"] += float(cost)
             row["committed_usd"] += float(cost)

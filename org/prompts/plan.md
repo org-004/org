@@ -1,7 +1,7 @@
 Plan the implementation of the spec. Do not implement it in this turn.
 
 Spec: `{{run_dir}}/spec.md` (sha256 `{{spec_sha}}`)
-Project brief, if present: `{{run_dir}}/project.md` (read as your instructions say: the opening and the headings, then the sections the work touches)
+Program and library, if present: `{{run_dir}}/program.md`, `{{run_dir}}/library/` (read as your instructions say: the program's page, the library's index and the pages the spec's header names, then what the work touches)
 Repositories named by the spec: {{repos}}
 
 ## Caps from the spec

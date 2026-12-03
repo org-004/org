@@ -25,9 +25,9 @@ everything else (the budget reading's staleness, the engineers) runs on the real
      however far the clock moves; `org loop resume` and the next pump starts one.
   4. The weekly reading is at 81%: no turn and one message; `org approve` as the manager is refused
      and dispatches nothing; the reading goes stale and a turn starts.
-  5. The day's turns reach `loop.day_max_usd`: none starts until the clock passes midnight; and a
-     wake time that passed while the clock stood still for eight hours starts a turn at the
-     first tick.
+  5. The window's turns reach `loop.window_max_usd`: none starts, on that day or the next, until
+     they have left the window; and a wake time that passed while the clock stood still for eight
+     hours starts a turn at the first tick.
 
 One line is printed for each scene and ends in `ok`, or in `FAILED: <what was seen>`. The exit
 status is 0 only when all five ended as described.
@@ -411,27 +411,24 @@ def scene_4(receiver):
 
 
 def scene_5(receiver):
-    turns = {"turn:1": answer("The first turn; it cost the day's whole allowance.", wake=15, cost=1.5),
-             "turn:2": answer("The first turn of the next day.", wake=15, cost=0.1),
+    turns = {"turn:1": answer("The first turn; it cost the window's whole allowance.", wake=15, cost=1.5),
+             "turn:2": answer("The first turn after the first had left the window.", wake=15, cost=0.1),
              "turn:3": answer("The turn the wake time started, after eight hours.", cost=0.1)}
-    w = World(turns, receiver, {"day_max_usd": 1.0})
+    w = World(turns, receiver, {"window_max_usd": 1.0})
     try:
         expect("the first pump", w.tick(), "bootstrap")
         line = w.finish_turn(1)
-        if loop.day_cost(w.ledger, w.now) < 1.0:
-            raise Failed("the turn cost %s, which does not reach loop.day_max_usd" % loop.day_cost(w.ledger, w.now))
-        midnight = loop._midnight(w.now) + 24 * 3600
+        if loop.window_cost(w.ledger, w.now) < 1.0:
+            raise Failed("the turn cost %s, which does not reach loop.window_max_usd" % loop.window_cost(w.ledger, w.now))
         w.now = max(w.now, line["ended_at"]) + 16 * MIN  # its wake time has come (15 minutes), and the gap has passed
-        for hours in (0, 1, 6):
-            expect("a tick on the same day at %s" % time.strftime("%H:%M", time.localtime(w.now + hours * 3600)), w.tick(hours * 60), None)
-        w.now = midnight - 30 * MIN
-        expect("a tick half an hour before midnight", w.tick(), None)
+        for hours in (0, 1, 6, 30):
+            expect("a tick %d hours on" % hours, w.tick(hours * 60), None)
         expect("turns", w.state().get("turns"), 1)
-        expect("day_told", w.state().get("day_told"), loop.local_day(w.now))
-        expect("what `org loop status` says", loop.status(w.ledger, w.clock)["day_reached"], True)
-        expect("a tick just after midnight", w.tick(31), "wake")
+        expect("what `org loop status` says", sorted(loop.status(w.ledger, w.clock)["no_room"]), [""])
+        # No reading of the limit was ever taken here, so the window is the last seven days.
+        w.now = line["started_at"] + 7 * 86400 + MIN
+        expect("a tick once the turn is a week old", w.tick(), "wake")
         line = w.finish_turn(2)
-        expect("turn 2 started on", loop.local_day(line["started_at"]), loop.local_day(midnight))
         # The wake time passed while the clock stood still: no tick for eight hours, then the first one.
         w.now = line["ended_at"] + 8 * 3600
         expect("the first tick eight hours after", w.tick(), "wake")
@@ -447,7 +444,7 @@ SCENES = ((scene_1, "scene 1: bootstrap writes and approves a draft, the run is 
           (scene_2, "scene 2: a run done beside a live one starts no turn; a failure beside it starts a trouble turn"),
           (scene_3, "scene 3: two turns without an answer pause the loop with one message, no third turn, org loop resume starts one"),
           (scene_4, "scene 4: weekly reading at 81%: no turn, one message, org approve as the manager refused; stale, a turn starts"),
-          (scene_5, "scene 5: day_max_usd reached, no turn until midnight; a wake time passed in eight hours starts a turn at the first tick"))
+          (scene_5, "scene 5: window_max_usd reached, no turn until it has left the window; a wake time passed in eight hours starts a turn at the first tick"))
 
 
 def main() -> int:

@@ -125,8 +125,30 @@ written on the turn's line and in its message:
 - `retry`: the last turn failed, and it was the first failure in a row.
 
 Never sooner than `loop.gap_min` minutes after the last turn ended, never while a turn runs,
-while the loop is paused, at the brake or at the day's limit (below). A time that passed while
-the machine slept counts at the next pump.
+while the loop is paused, at the brake, or when the money for turns is used (below). A time that
+passed while the machine slept counts at the next pump.
+
+**With programs** (the table of shares in the desk's `directives/allocations.md`, see "Programs"
+under "Specs") every turn belongs to one program, and each program's manager is woken for its
+own reasons, one turn at a time across all of them:
+
+- the reasons above are asked for each program over its own runs and its own turns: its first
+  turn (`bootstrap`), its own wake time, its own gap, its own heartbeat (`loop.idle_wake_h`
+  with nothing of it running or queued);
+- `settled` no longer waits for every run: each run's end wakes its own program's manager,
+  whatever else runs;
+- `slot`: a slot of the pool is free, no queued run of the program can take it, the program has
+  dollars left, and a run has ended somewhere since the program's last turn started. It is not
+  asked while another program's manager has not yet been told of a run of its own that ended,
+  and it is asked once per such change, so a manager that leaves a slot free is not woken again
+  for the same slot;
+- when several programs are due, the order is retry, trouble, a run that ended, a first turn, a
+  free slot, a wake time; then the program that has used the least of its share.
+
+A turn is paid from its program's dollars of the window (`manager.jsonl` and `turns.jsonl` carry
+the program). No turn of a program starts once the program has spent its dollars, or once its
+turns of the window have cost `loop.turns_max_share` (default 0.4) of them. `org loop status`
+names the programs no turn starts for.
 
 **What a turn may do.** A turn runs under what a direct chat that asks nothing runs under
 (`manager.direct` and `manager.permission_mode bypassPermissions`, both of which must be set,
@@ -138,10 +160,10 @@ not run `sudo` or `su`, `org login`, `org down`, `org node add` or `org node rm`
 would change your login or stop the organization with nobody there. Nothing in this repository
 keeps a session from your own computer, whose address resolves from the VM: that is for the
 computer itself (whether it accepts logins) and for `org-host`. Its prompt (`org/prompts/turn.md`) puts the work
-in this order: read the roadmap, the briefs and the journal; read each run it was woken for and
-write what it taught into the project's brief; mend what is small; on the first turn of a day
-write that day's plan at the top of the journal and send it to you; start only what the last
-approved plan covers; record; commit and push the desk; end. A turn ends with a structured
+in this order: read the program's objective, its plan (`programs/<program>/program.md`) and its
+journal; read each run it was woken for and say what it did to the program's measure; bring the
+plan and the library up to date; mend what is small; decide what is worth starting, write the
+tasks and queue them; record; commit and push the desk; end. A turn ends with a structured
 answer: what it did, when to wake it next (15 to 1440 minutes, or none), and at most one line
 for your phone. That line goes through `notify.url`, at most `loop.tells_per_day` a day. Every
 turn is one line of `loop/turns.jsonl`, its log is beside it, and its cost is a line of
@@ -151,15 +173,19 @@ turns in a row pause the loop and send one message.
 **Your part.**
 
 1. `org up` starts everything. Nothing starts by itself until `loop.enabled` is true.
-2. `org talk` is how you speak to it: approve the day's plan ("Approved", which the chat writes
-   under the plan with the time), set an objective, ask why. A chat and a turn may act at the
-   same time; say in the chat what you want and it will see the journal.
-3. Two numbers bound it, both yours, set with `org config set`:
-   `graph.pause_above_weekly_pct` (default 80), the brake: when any weekly window of the account
-   that is not stale is at or above it, no turn starts, and `org approve`, `org dispatch` and
-   `org release` run by the manager are refused; and `loop.day_max_usd` (default 25), after which
-   no turn starts until the next local day. One message is sent when the brake first holds a turn
-   back, saying when the limit resets; `org loop status` says when the day's limit holds.
+2. You direct it by the three files of the desk's `directives/` (constraints, objectives in
+   tiers, allocations), which are yours to edit, and `org talk` is how you speak to it: ask why,
+   say what you want changed. There is no plan to approve each day: the budget window is the only
+   cycle, and inside a program's share its manager decides. A chat and a turn may act at the same
+   time; say in the chat what you want and it will see the journal.
+3. What bounds it is yours: the shares in `directives/allocations.md`, and three numbers set with
+   `org config set`. `graph.pause_above_weekly_pct` (default 80) is the brake: when any weekly
+   window of the account that is not stale is at or above it, no turn starts, and `org approve`,
+   `org dispatch` and `org release` run by the manager are refused; one message is sent when it
+   first holds a turn back, saying when the limit resets. `loop.turns_max_share` (default 0.4) is
+   the part of a program's dollars its manager's turns may cost in a window. And
+   `loop.window_max_usd` (default 150) bounds the turns of a window where there are no programs or
+   their dollars are not known yet.
 4. `org loop status` says whether it is on, paused and why, the last three turns, and what it
    waits for. `org loop pause [reason]` stops further turns (a running one is left to end) and
    `org loop resume` lifts any pause, including the one the loop makes of itself.
@@ -199,8 +225,9 @@ In every case, afterwards:
 One persona, two ways in. It is not a machine of its own: it runs in the VM as the `org` user,
 beside the ledger.
 
-The persona (`org/prompts/manager.md`) is short. It tells a session to begin from what the last
-one wrote, `desk/roadmap.md` and the newest file of `desk/journal/`, to carry on with the
+The persona (`org/prompts/manager.md`) is short. It tells a session what the owner's directives
+are and that nothing else is standing direction, to begin from them and from what the last
+session wrote (each program's plan and the newest file of its journal), to carry on with the
 journal's "Next" list without asking for what is already decided, and to write the journal
 before it stops: a session remembers nothing, so the desk is what makes the manager one
 continuing thing. The detail it needs only sometimes is in two guides it reads when it writes a
@@ -265,8 +292,12 @@ The Claude Code in the VM is a fresh install whose default is a smaller model, s
 the manager chat to `fable` at high effort. `org config set manager.model <model>` and
 `manager.effort` change that, and a later `org up` keeps what you chose.
 
-The manager keeps a brief per project (`desk/projects/<name>.md`): how to build and test, hot
-paths, how far estimates run over. Engineers receive it with every spec.
+What the organization knows is the desk's `library/`: one page a topic, each under 8,000
+characters, `README.md` its index. Every engineer's bundle holds all of it, with the opening of
+its program's plan (`programs/<program>/program.md` up to its second `## ` heading), and the
+task's header names the pages to read first (`library: build-and-test, planner`); `org spec
+check` refuses a page that is not there. (A ledger that still has `desk/projects/<name>.md`
+sends it too, as `project.md`.)
 
 ## The engineer
 
@@ -812,7 +843,8 @@ and check it with `org notify test`.
   and the host's time since the sync, so it charges no gap either; `org status` shows a run past
   its cap with the time left before the host acts.
 - **The manager's own sessions** (turns, reviews, questions) each append a line to
-  `manager.jsonl` with their cost; `org status` and `org loop status` show what they cost today.
+  `manager.jsonl` with their cost, and with their program when they are one's; `org program` and
+  `org loop status` show what they cost in this budget window.
 - **A run's share of the weekly limit** needs the exchange rate between the two, which is not
   published. org learns it from finished runs (the largest dollars-per-point any run observed,
   since other activity only inflates the movement), or you set `budget.usd_per_weekly_pct`.
@@ -876,7 +908,7 @@ Everything is optional; these are the values `org up` sets and the defaults arou
   "graph": {"max_retries": 1, "max_resumes": 2, "dead_after_min": 5, "review_timeout_min": 15,
             "pause_above_weekly_pct": 80},
   "loop": {"enabled": false, "gap_min": 5, "settle_s": 120, "idle_wake_h": 6, "turn_max_usd": 10,
-           "turn_timeout_min": 60, "day_max_usd": 25, "tells_per_day": 6},
+           "turn_timeout_min": 60, "turns_max_share": 0.4, "window_max_usd": 150, "tells_per_day": 6},
   "notify": {"url": null, "headers": {}}
 }
 ```
@@ -911,8 +943,9 @@ until it is `true`); `gap_min`, the minutes from the end of one turn to the star
 least; `settle_s`, how long a run's end must stand, over two ticks, before it wakes a turn;
 `idle_wake_h`, the hours after which a manager that named no wake time and has nothing running
 looks again; `turn_max_usd` and `turn_timeout_min`, the cost and the minutes at which a turn is
-killed; `day_max_usd`, the cost of a local day's turns after which no turn starts until the next
-day; and `tells_per_day`, how many lines of a turn's `tell` are sent to you in a local day.
+killed; `turns_max_share`, the part of a program's dollars of a window that its manager's turns
+may cost; `window_max_usd`, what the turns of a window may cost where there are no programs or
+their dollars are not known; and `tells_per_day`, how many lines of a turn's `tell` are sent to you in a local day.
 `manager.turn_model` and `manager.turn_effort` are a turn's model and effort, and `null` means the
 chat's own. A turn starts only with `manager.direct` true and `manager.permission_mode`
 `bypassPermissions`. `org doctor` has a `loop` row, and warns when the loop is on and
@@ -1188,8 +1221,8 @@ On 2026-11-23, on an M4 Mac with macOS 15.7, Lima 2.3.0, Debian 13, Incus 6.0.4 
   back and `org resume --interrupted` restarts the runners. Until then nothing runs. With the loop on,
   the first pump after `org up` starts whatever is due. A turn that is running while the machine
   sleeps ends at its limit when the machine wakes, or is found dead and counted as a failed turn.
-- **A day can overshoot `loop.day_max_usd`.** A running turn's spend is not counted in the day's
-  total until its line exists, so the day can pass the limit by up to `loop.turn_max_usd`.
+- **A program's turns can overshoot `loop.turns_max_share`.** A running turn's spend is not
+  counted until its line exists, so the bound can be passed by up to `loop.turn_max_usd`.
 - **`org loop resume` sets the failure count to 0**, so after a resume the loop tries twice more
   before it pauses itself again.
 - **No real turn had run when this was written.** What a turn costs, whether its prompt gets
