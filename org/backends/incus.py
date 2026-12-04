@@ -307,7 +307,9 @@ class IncusBackend(Backend):
 
     def provision(self, machine: dict, run_id: str, cfg: dict, log=lambda message: None) -> Transport:
         name = self._own(cfg, machine["name"])
-        base = machine.get("base") or self._settings(cfg)["base"]
+        # The template configured now, not the one named when the run was queued: `org up
+        # --rebuild-template` may have replaced it since, and deleted the old one.
+        base = machine["base"] = self._settings(cfg)["base"]
         remote = machine.get("remote")
         # Asked before anything is made: a setting that is wrong fails the dispatch, not the copy.
         limit = memory_limit(cfg, node=self._limit_node(cfg, machine))

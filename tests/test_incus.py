@@ -318,6 +318,21 @@ class OnlyItsOwn(IncusCase):
             self.assertTrue((self.box(name) / "home").is_dir())
         self.assertEqual(self.calls(), [])
 
+    def test_a_queued_run_is_copied_from_the_template_configured_when_it_starts(self):
+        backend = IncusBackend()
+        machine = backend.choose(self.ledger.config(), "incus", "001-x-r1")
+        self.assertEqual(machine["base"], TEMPLATE)
+        # While it waits, the template is rebuilt under a new name.
+        self.container("org-base-new")
+        (self.box("org-base-new") / "home" / "from-the-template").write_text("rebuilt\n")
+        self.configure(base="org-base-new")
+        cfg = self.ledger.config()
+        backend.assign(cfg, machine, "vm")
+        backend.provision(machine, "001-x-r1", cfg)
+        self.assertEqual(machine["base"], "org-base-new", "the record says which template it was copied from")
+        self.assertEqual([c[2] for c in self.calls() if c[0] == "copy"], ["org-base-new"])
+        self.assertEqual((self.box(machine["name"]) / "home" / "from-the-template").read_text(), "rebuilt\n")
+
     def test_a_template_inside_the_prefix_is_refused(self):
         # Were the template named like an engineer's container, a run could be asked to delete it.
         self.container("org-eng-base")
