@@ -84,6 +84,18 @@ class KpiCase(IncusCase):
         self.set_config()
         self.said = []
         kpi._said.clear()
+        self.addCleanup(self.reap_fetches)
+
+    def reap_fetches(self):
+        """A step without `wait` leaves its fetch in `kpi._fetching`: end it here, or it runs on
+        into the next test under the same key and warns at exit (which fails `org upgrade`)."""
+        for proc, _ in list(kpi._fetching.values()):
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            if proc.stderr:
+                proc.stderr.close()
+        kpi._fetching.clear()
 
     def set_config(self, **extra):
         write_json(self.ledger.config_path, {"machines": {"detach": "nohup", "incus": {"slots": 2}},
