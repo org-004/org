@@ -150,6 +150,8 @@ def build_job(ledger: Ledger, meta: dict, run_id: str, machine: dict, facts: Opt
         "delivery": header.get("delivery") or "merge",
         "model": header.get("model") or eng.get("model") or "fable",
         "effort": header.get("effort") or eng.get("effort") or "high",
+        # Tokens of context at which the engineer's session compacts; None leaves Claude Code's own.
+        "compact_window": int(header.get("compact_window") or eng.get("compact_window") or 0) or None,
         "caps": {k: header[k] for k in ("max_cost_usd", "max_weekly_pct", "max_hours") if header.get(k)},
         "acceptance_ids": meta.get("acceptance_ids") or [],
         "budget": {"usd_per_weekly_pct": rate["value"], "rate_source": rate["source"], "weekly": budget.weekly(ledger)},

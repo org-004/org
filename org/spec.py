@@ -69,7 +69,7 @@ None
 # `after` names the specs this one comes after: ids or numbers, checked against the ledger by
 # org/graph.py. Its run waits in the queue until each of them has finished well.
 LIST_KEYS = {"repos", "after", "library"}
-NUMBER_KEYS = {"max_cost_usd", "max_weekly_pct", "max_hours", "expect_usd", "expect_hours"}
+NUMBER_KEYS = {"max_cost_usd", "max_weekly_pct", "max_hours", "expect_usd", "expect_hours", "compact_window"}
 # The manager's forecast for the whole run, each at most the cap of its kind.
 FORECAST_CAPS = {"expect_usd": "max_cost_usd", "expect_hours": "max_hours"}
 # No `pr`: pull requests are not used. An engineer lands its own work (`merge`), or pushes a

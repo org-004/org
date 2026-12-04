@@ -258,6 +258,7 @@ class Runner:
             "session_id": st.get("session_id"),
             "model": self.job.get("model"),
             "effort": self.job.get("effort"),
+            "compact_window": self.job.get("compact_window"),
             "cost": {
                 "usd": m.total_usd(),
                 "confirmed_usd": m.confirmed_usd,
@@ -402,6 +403,10 @@ class Runner:
         # the whole context (back-to-back waits were 3 to 21% of runs 100 to 135's tokens).
         env["BASH_DEFAULT_TIMEOUT_MS"] = "600000"
         env["BASH_MAX_TIMEOUT_MS"] = "3600000"
+        # Every call re-reads the whole context, and engineers' sessions grow to 200k-450k tokens on
+        # the 1M window: a task's `compact_window` makes the session compact at that many tokens.
+        if self.job.get("compact_window"):
+            env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(int(self.job["compact_window"]))
         # The two tokens dispatch copied into this machine's memory: the Claude one for the
         # session's own requests, the GitHub one as GH_TOKEN, which gh reads and git asks gh for.
         secrets.process_env(env)

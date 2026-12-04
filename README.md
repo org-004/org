@@ -787,6 +787,7 @@ expect_hours: 3
 max_weekly_pct: 10      # enforced once the dollars-per-percent rate is known
 model: fable            # optional overrides for the engineer
 effort: high
+compact_window: 100000  # optional: the session compacts at this many tokens of context
 ---
 ```
 

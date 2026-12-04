@@ -161,6 +161,12 @@ class RunnerCase(unittest.TestCase):
         self.assertIn("cost cap", st.get("end_reason") or "")
 
     # ------------------------------------------------------------ the normal path
+    def test_a_compact_window_is_given_to_every_turn_of_the_session(self):
+        self.job({"plan": PLAN_TURN, "milestone:M1": DONE("M1"), "milestone:M2": DONE("M2"), "report": REPORT}, compact_window=100000)
+        self.assertEqual(self.go(), 0)
+        self.assertEqual({c["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] for c in self.calls()}, {"100000"})
+        self.assertEqual(self.status()["compact_window"], 100000)
+
     def test_plan_execute_report(self):
         self.job({"plan": PLAN_TURN, "milestone:M1": dict(DONE("M1"), subagents=2, shells=3), "milestone:M2": DONE("M2"), "report": REPORT})
         self.assertEqual(self.go(), 0)
@@ -179,6 +185,7 @@ class RunnerCase(unittest.TestCase):
         self.assertEqual(len({c["opts"].get("--resume") for c in calls[1:]}), 1, "every later turn resumes the one session")
         self.assertEqual(calls[0]["env"]["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"], "0")
         self.assertEqual((calls[0]["env"]["BASH_DEFAULT_TIMEOUT_MS"], calls[0]["env"]["BASH_MAX_TIMEOUT_MS"]), ("600000", "3600000"))
+        self.assertIsNone(calls[0]["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "no compact_window, Claude Code's own")
         self.assertEqual(json.loads(calls[0]["opts"]["--json-schema"]), schemas.PLAN)
         self.assertNotIn("--max-budget-usd", calls[0]["opts"], "no cap in the spec, no budget flag")
         # the plan is frozen for later review, and the measured figures are written out

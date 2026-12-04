@@ -361,7 +361,7 @@ class WhatAnEngineerIsGiven(Case):
         self.assertEqual(spec.check_draft(self.ledger, spec_id)[0], [])
         meta = spec.approve(self.ledger, spec_id)
         job = dispatch.build_job(self.ledger, meta, spec_id + "-r1", {"kind": "incus", "name": "m"})
-        self.assertEqual((job["program"], job["library"]), ("platform", ["build-and-test"]))
+        self.assertEqual((job["program"], job["library"], job["compact_window"]), ("platform", ["build-and-test"], None))
         with tarfile.open(fileobj=_io.BytesIO(dispatch.build_bundle(self.ledger, meta, job)), mode="r:gz") as tar:
             names = tar.getnames()
             opening = tar.extractfile("program.md").read().decode()
@@ -369,6 +369,16 @@ class WhatAnEngineerIsGiven(Case):
         self.assertIn("library/build-and-test.md", names)
         self.assertEqual(opening, "# Platform\n\n## For engineers\n\nSeconds, not minutes.\n")
         self.assertNotIn("project.md", names)
+
+    def test_a_compact_window_in_the_header_travels_to_the_job_as_a_whole_number(self):
+        spec_id = spec.new_draft(self.ledger, "A task", "acme", "platform")
+        self.ledger.draft_path(spec_id).write_text(GOOD.replace("project: acme\n", "program: platform\nexpect_usd: 10\ncompact_window: 100000\nproject: acme\n"))
+        self.assertEqual(spec.check_draft(self.ledger, spec_id)[0], [])
+        job = dispatch.build_job(self.ledger, spec.approve(self.ledger, spec_id), spec_id + "-r1", {"kind": "incus", "name": "m"})
+        self.assertEqual(job["compact_window"], 100000)
+        bad = spec.new_draft(self.ledger, "Another", "acme", "platform")
+        self.ledger.draft_path(bad).write_text(GOOD.replace("project: acme\n", "program: platform\nexpect_usd: 10\ncompact_window: small\nproject: acme\n"))
+        self.assertIn("header: compact_window must be a number, got 'small'", spec.check_draft(self.ledger, bad)[0])
 
     def test_a_library_page_the_header_names_must_exist(self):
         write_text(self.ledger.desk / "library" / "planner.md", "# Planner\n")
