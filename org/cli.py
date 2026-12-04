@@ -24,7 +24,7 @@
     org chats [--days N]           the chats held in the desk on this machine and what each cost
     org kpi ls                     each KPI and its latest value, with commit and age
     org kpi backfill <project>     measure past commits of main [--since <commit>] [--kpi <id>] [--hours H]
-    org project add <name> --repo  name a project's repositories   org project ls
+    org project add <name> --repo  name a project's repositories   org project ls|rm
     org clone <owner/name>         a copy of a repository in the manager's scratch space
     org config get|set <key>       read or change config.json
     org machine rm <run>           delete the container a run used
@@ -462,9 +462,18 @@ def cmd_project(args) -> int:
     ledger.init()
     projects = ledger.projects()
     if args.action == "ls":
+        from . import kpi
+
+        names = kpi.load_state(ledger).get("names") or {}  # what the pump last learned; no lookup here
         for name, p in sorted(projects.items()):
-            print("%-20s %s" % (name, ", ".join(p.get("repos") or [])))
+            shown = []
+            for repo in p.get("repos") or []:
+                now_name = (names.get(repo.lower()) or {}).get("full_name")
+                shown.append("%s (now %s)" % (repo, now_name) if now_name and now_name.lower() != repo.lower() else repo)
+            print("%-20s %s" % (name, ", ".join(shown)))
         return 0
+    if args.action == "rm":
+        return _project_rm(ledger, projects, args)
     if args.action == "add":
         entry = projects.setdefault(args.name, {"repos": []})
         for repo in args.repo or []:
@@ -480,8 +489,49 @@ def cmd_project(args) -> int:
                              "hot paths, and what past runs learned. Engineers receive it with every spec.\n" % args.name)
         print("%s: %s" % (args.name, ", ".join(entry["repos"]) or "(no repos yet)"))
         print(brief)
+        from . import kpi
+
+        for problem in kpi.overlaps(ledger, only=args.name):
+            print("org: warning: " + problem, file=sys.stderr)
         return 0
     return 2
+
+
+def _project_rm(ledger: Ledger, projects: dict, args) -> int:
+    """Remove a project: its entry, and its records in the KPI state with the measurements waiting
+    there. Its points in the store and its brief stay. Refused while a queued or live run's task
+    names it, unless `--force`."""
+    from . import kpi
+    from .runner import TERMINAL_STATES
+    from .util import write_json
+
+    if args.name not in projects:
+        die("no project %s (org project ls)" % args.name)
+    names = []
+    for run_id in ledger.run_ids():
+        rec = ledger.run(run_id)
+        if rec.get("final") or rec.get("state") in TERMINAL_STATES + ("dispatch_failed",):
+            continue
+        if ((ledger.spec_meta(rec.get("spec_id") or "") or {}).get("header") or {}).get("project") == args.name:
+            names.append("%s (%s)" % (run_id, rec.get("state") or "?"))
+    if names and not args.force:
+        die("%s is named by the task of %d queued or live run(s): %s\nstop them, or pass --force to remove the project anyway"
+            % (args.name, len(names), ", ".join(names)))
+    repos = list(projects[args.name].get("repos") or [])
+    with kpi.locked(ledger) as _:
+        st = kpi.load_state(ledger)
+        dropped = kpi.drop_project(st, args.name)
+        del projects[args.name]
+        write_json(ledger.projects_path, projects)
+        if kpi.state_path(ledger).exists():
+            write_json(kpi.state_path(ledger), st)
+    print("removed %s (repositories: %s); %d waiting KPI measurement(s) dropped, the points already measured are kept"
+          % (args.name, ", ".join(repos) or "none", dropped))
+    if names:
+        print("--force: the task of %s names it" % ", ".join(names))
+    brief = ledger.briefs / (args.name + ".md")
+    print("its brief is left in place%s: %s" % ("" if brief.exists() else " (there was none)", brief))
+    return 0
 
 
 def repo_url(repo: str):
@@ -1204,6 +1254,9 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("name")
     a.add_argument("--repo", action="append", help="owner/name or a clone URL; repeatable")
     a.add_argument("--path", help="a local checkout the manager may read")
+    a = ss.add_parser("rm", help="remove a project and its KPI state; its points and brief stay")
+    a.add_argument("name")
+    a.add_argument("--force", action="store_true", help="even when a queued or live run's task names it")
     s.set_defaults(fn=cmd_project)
 
     s = sub.add_parser("clone", help="copy a public repository into the manager's scratch space; again to fetch")

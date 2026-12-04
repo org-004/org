@@ -88,7 +88,7 @@ class KpiCase(IncusCase):
     def set_config(self, **extra):
         write_json(self.ledger.config_path, {"machines": {"detach": "nohup", "incus": {"slots": 2}},
                                              "store": {"env_file": str(self.env_path)},
-                                             "kpi": dict({"every_s": 0, "clone_url": "file://%s/{repo}" % self.remote}, **extra)})
+                                             "kpi": dict({"every_s": 0, "api_url": "", "clone_url": "file://%s/{repo}" % self.remote}, **extra)})
 
     def git(self, *args):
         return subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=T", "-c", "user.email=t@example.test"] + list(args),
@@ -456,6 +456,159 @@ class Doctor(KpiCase):
         self.assertEqual(rows[0][1], "kpi acme (acme/widget)")
         self.assertIn("last ok", rows[0][2])
         self.assertIn("0 waiting", rows[0][2])
+
+
+T0 = 1.7e9
+
+
+class OneRepositoryOnce(KpiCase):
+    """A repository named by two projects, or under two of its names, is measured once; `org project
+    add` warns, `org doctor` reports, `org project rm` removes. The GitHub lookup is a fake."""
+
+    RENAMES = {"acme/old-widget": "acme/widget"}  # what GitHub answers for a repository that was renamed
+
+    def setUp(self):
+        super().setUp()
+        self.lookups = []
+        write_json(self.ledger.projects_path, {})
+        real = kpi.lookup_full_name
+
+        def fake(repo, url=""):
+            self.lookups.append(repo)
+            if repo in self.RENAMES:
+                return self.RENAMES[repo]
+            return "Acme/Widget" if repo.lower() == "acme/widget" else None
+
+        kpi.lookup_full_name = fake
+        self.addCleanup(setattr, kpi, "lookup_full_name", real)
+        self.set_config(api_url="https://api.test/{repo}")
+
+    def project(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = cli.main(["--home", str(self.ledger.root)] + list(argv))
+            except SystemExit as e:
+                code = e.code
+        return code, out.getvalue(), err.getvalue()
+
+    def run_naming(self, project, state="queued", spec="s1"):
+        write_json(self.ledger.spec_dir(spec) / "meta.json", {"id": spec, "header": {"project": project}})
+        run_id = self.ledger.next_run_id(spec)
+        self.ledger.save_run(run_id, {"run_id": run_id, "spec_id": spec, "state": state})
+        return run_id
+
+    def points(self):
+        return sorted({p["project"] for p in kpi.load_points(self.ledger).values()})
+
+    def test_a_repository_named_by_two_projects_in_two_cases_is_measured_once_under_the_first_by_name(self):
+        write_json(self.ledger.projects_path, {"zeta": {"repos": ["ACME/WIDGET"]}, "acme": {"repos": ["acme/widget"]}})
+        st = self.drive()
+        self.assertEqual(sorted(st["repos"]), ["acme acme/widget"])
+        self.assertEqual(self.points(), ["acme"])
+        self.assertEqual(len(self.measuring(self.c0)), 1, self.said)
+        self.assertEqual(sorted(p.name for p in (kpi.root(self.ledger) / "repos").iterdir()), ["acme__widget.git"])
+
+    def test_two_names_of_a_renamed_repository_are_one_and_the_lookup_is_kept_a_day(self):
+        write_json(self.ledger.projects_path, {"acme": {"repos": ["acme/widget"]}, "old": {"repos": ["acme/old-widget"]}})
+        st = self.drive()
+        self.assertEqual(sorted(st["repos"]), ["acme acme/widget"])
+        self.assertEqual(self.points(), ["acme"])
+        self.assertEqual(len(self.measuring(self.c0)), 1, self.said)
+        n = len(self.lookups)
+        self.assertEqual(sorted(set(self.lookups)), ["acme/old-widget", "acme/widget"])
+        kpi.step(self.ledger, self.log, t=time.time() + 100)
+        self.assertEqual(len(self.lookups), n)
+
+    def test_a_record_of_a_project_that_lost_the_repository_is_dropped_with_its_pending_jobs(self):
+        write_json(self.ledger.projects_path, {"acme": {"repos": ["acme/widget"]}})
+        self.drive()
+        st = kpi.load_state(self.ledger)
+        old = kpi._repo_rec(st, "zeta", "acme/old-widget")
+        old["pending"].append({"commit": self.c0, "kpi": "lines", "at": 0, "tries": 0, "added_at": 0, "seq": 99})
+        write_json(kpi.state_path(self.ledger), st)
+        write_json(self.ledger.projects_path, {"acme": {"repos": ["acme/widget"]}, "zeta": {"repos": ["acme/old-widget"]}})
+        st = self.drive()
+        self.assertEqual(sorted(st["repos"]), ["acme acme/widget"])
+        self.assertTrue(any("no longer measured under zeta" in m for m in self.said), self.said)
+
+    def test_a_failed_lookup_is_not_a_problem_and_keeps_the_name_known(self):
+        write_json(self.ledger.projects_path, {"acme": {"repos": ["acme/widget"]}, "old": {"repos": ["acme/old-widget"]}})
+        st = kpi.load_state(self.ledger)
+        kpi.refresh_names(self.ledger, st, T0)
+        self.assertEqual(kpi.canonical(st["names"], "acme/old-widget"), "acme/widget")
+        self.RENAMES = {}
+        kpi.refresh_names(self.ledger, st, T0 + kpi.NAMES_S + 1)  # due, and the answer is None now
+        self.assertEqual(kpi.canonical(st["names"], "acme/old-widget"), "acme/widget")
+        self.assertFalse(st["names"]["acme/old-widget"]["ok"])
+        self.assertEqual(kpi.overlaps(self.ledger, lookup=lambda repo, url: None), [])  # nothing known, nothing said
+        self.assertEqual(kpi.step(self.ledger, self.log), None)  # and the pump goes on
+
+    def test_project_add_warns_of_a_shared_and_of_a_renamed_repository_naming_both(self):
+        self.assertEqual(self.project("project", "add", "a", "--repo", "x/y")[::2], (0, ""))
+        code, out, err = self.project("project", "add", "b", "--repo", "X/Y")
+        self.assertEqual(code, 0)
+        self.assertIn("warning: projects a and b name the same repository x/y (X/Y and x/y)", err)
+        self.assertIn("measured once, under a", err)
+        code, out, err = self.project("project", "add", "c", "--repo", "acme/old-widget")
+        self.assertIn("warning: project c names acme/old-widget, which GitHub now calls acme/widget", err)
+        # a name that differs from GitHub's in case only is the same repository, not a rename
+        code, out, err = self.project("project", "add", "d", "--repo", "acme/widget")
+        self.assertNotIn("now calls", err)
+        self.assertIn("projects c and d name the same repository acme/widget (acme/old-widget and acme/widget)", err)
+        self.assertTrue((self.ledger.briefs / "a.md").exists())
+
+    def test_the_doctor_reports_a_shared_and_a_renamed_repository(self):
+        write_json(self.ledger.projects_path, {"a": {"repos": ["x/y"]}, "b": {"repos": ["X/Y"]}, "c": {"repos": ["acme/old-widget"]}})
+        rows = [r for r in doctor.checks(self.ledger) if r[1] == "project repositories"]
+        self.assertEqual(len(rows), 2, rows)
+        self.assertTrue(all(r[0] == "warn" for r in rows), rows)
+        text = " | ".join(r[2] for r in rows)
+        self.assertIn("projects a and b name the same repository x/y", text)
+        self.assertIn("project c names acme/old-widget, which GitHub now calls acme/widget", text)
+
+    def test_the_doctor_is_quiet_when_nothing_can_be_looked_up(self):
+        write_json(self.ledger.projects_path, {"a": {"repos": ["p/q"]}, "b": {"repos": ["r/s"]}})
+        self.assertEqual([r for r in doctor.checks(self.ledger) if r[1] == "project repositories"], [])
+
+    def test_project_rm_removes_the_entry_and_the_state_keeps_points_and_the_brief_and_refuses_for_a_queued_run(self):
+        self.project("project", "add", "a", "--repo", "acme/widget")
+        self.project("project", "add", "b", "--repo", "acme/old-widget")
+        st = kpi.load_state(self.ledger)
+        kpi._repo_rec(st, "b", "acme/old-widget")["pending"].append({"commit": self.c0, "kpi": "lines", "seq": 1})
+        kpi._repo_rec(st, "a", "acme/widget")
+        write_json(kpi.state_path(self.ledger), st)
+        write_json(kpi.points_path(self.ledger), {"b|%s|lines" % self.c0: {"project": "b", "kpi": "lines", "commit": self.c0, "values": []}})
+        queued = self.run_naming("a")
+        code, out, err = self.project("project", "rm", "a")
+        self.assertEqual(code, 1)
+        self.assertIn(queued, err)
+        self.assertIn("a", self.ledger.projects())
+        code, out, err = self.project("project", "rm", "b")
+        self.assertEqual(code, 0, err)
+        self.assertIn("1 waiting KPI measurement(s) dropped", out)
+        self.assertIn("its brief is left in place", out)
+        self.assertNotIn("b", self.ledger.projects())
+        self.assertEqual(sorted(kpi.load_state(self.ledger)["repos"]), ["a acme/widget"])
+        self.assertEqual(len(kpi.load_points(self.ledger)), 1)
+        self.assertTrue((self.ledger.briefs / "b.md").exists())
+        self.assertEqual(self.project("project", "rm", "nope")[0], 1)
+        # a finished run does not hold it; --force overrides a live one
+        self.ledger.save_run(queued, {"run_id": queued, "spec_id": "s1", "state": "done"})
+        live = self.run_naming("a", state="executing", spec="s2")
+        self.assertEqual(self.project("project", "rm", "a")[0], 1)
+        code, out, err = self.project("project", "rm", "a", "--force")
+        self.assertEqual(code, 0, err)
+        self.assertIn("--force: the task of %s (executing) names it" % live, out)
+        self.assertEqual(self.ledger.projects(), {})
+
+    def test_project_ls_shows_the_name_github_gives_where_it_differs(self):
+        write_json(self.ledger.projects_path, {"a": {"repos": ["acme/old-widget", "acme/widget"]}})
+        st = kpi.load_state(self.ledger)
+        kpi.refresh_names(self.ledger, st, T0)
+        write_json(kpi.state_path(self.ledger), st)
+        out = self.project("project", "ls")[1]
+        self.assertIn("acme/old-widget (now acme/widget), acme/widget\n", out)
 
 
 if __name__ == "__main__":

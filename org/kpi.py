@@ -60,7 +60,8 @@ says each KPI's latest value.
   state.json  {"repos": {"<project> <owner/name>": {project, repo, head, definition, kpis, problems,
                          checked_at, pending: [{commit, kpi, at, tries, seq, until?}], failed: {...},
                          last_ok_at, last_error, last_fail}},
-               "job": null | {id, key, commit, kpis, definition, machine, started_at, deadline, long}, "jobs": n, "seq": n}
+               "job": null | {id, key, commit, kpis, definition, machine, started_at, deadline, long}, "jobs": n, "seq": n,
+               "names": {"<owner/name, lower case>": {full_name, tried_at, ok}}}   what GitHub calls each repository
 """
 from __future__ import annotations
 
@@ -82,12 +83,17 @@ from .util import now, read_json, write_json
 
 MANIFEST = "kpi/kpis.json"
 DEFAULTS = {"enabled": True, "every_s": 300, "cheap_s": 900, "node": None, "branch": "main",
-            "clone_url": "https://github.com/{repo}.git", "backfill_hours": 6.0}
+            "clone_url": "https://github.com/{repo}.git", "backfill_hours": 6.0,
+            "api_url": "https://api.github.com/repos/{repo}"}  # "" turns the lookup of a repository's canonical name off
 TRIES = 2  # a failed or timed-out measurement is tried once more, and no more
 SETUP_S = 900  # what a job may take beyond its commands: the clone and the two checkouts
 POLL_S = 20  # a running job is asked whether it has ended at most this often
 GIT_S = 60  # a git command on the mirror (not the fetch, which runs on its own)
 FETCH_S = 1800  # a fetch still running after this is stopped and started again
+NAMES_S = 86400  # a repository's canonical name is looked up again after this long
+NAMES_RETRY_S = 3600  # ... or this long after a lookup that failed
+LOOKUP_S = 5  # one lookup's time
+REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 OUT_BYTES = 1_000_000  # what is read back of a command's output
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
@@ -462,18 +468,123 @@ def _supersede(rec: dict, cheap_s: float, log) -> None:
 
 
 def projects_repos(ledger: Ledger) -> List[Tuple[str, str]]:
+    """Every (project, repository) the ledger names, by project name: a repository named by two
+    projects, or twice, is listed each time. What the pump measures is `measured_repos`."""
     out = []
     for name, p in sorted((ledger.projects() or {}).items()):
         for repo in (p or {}).get("repos") or []:
-            if isinstance(repo, str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+            if isinstance(repo, str) and REPO_RE.fullmatch(repo):
                 out.append((name, repo))
     return out
 
 
-def watch(ledger: Ledger, st: dict, log, t: float, wait: bool = False) -> None:
-    """Fetch each repository whose last look is older than `every_s`, and scan it once fetched."""
-    cfg = settings(ledger.config())
+def lookup_full_name(repo: str, url: str = DEFAULTS["api_url"]) -> Optional[str]:
+    """What GitHub calls `repo` now (`full_name`, after following a rename's redirect), or None
+    when it cannot be found out: no address configured, no network, a rate limit, a repository
+    that is not public. Never raises."""
+    if not url:
+        return None
+    import urllib.request
+
+    try:
+        req = urllib.request.Request(url.format(repo=repo), headers={"Accept": "application/vnd.github+json", "User-Agent": "org"})
+        with urllib.request.urlopen(req, timeout=LOOKUP_S) as r:
+            name = json.loads(r.read(1_000_000).decode("utf-8", "replace")).get("full_name")
+    except Exception:  # noqa: BLE001  a failed lookup is not a problem
+        return None
+    return name if isinstance(name, str) and REPO_RE.fullmatch(name) else None
+
+
+def refresh_names(ledger: Ledger, st: dict, t: float) -> None:
+    """Look up what GitHub calls each repository the projects name, when the last look is old. A
+    lookup that fails keeps the name known before, and is tried again in `NAMES_RETRY_S`."""
+    url = settings(ledger.config())["api_url"]
+    names = st.setdefault("names", {})
+    wanted = {repo.lower() for _, repo in projects_repos(ledger)}
+    for gone in [k for k in names if k not in wanted]:
+        del names[gone]
+    for low in sorted(wanted):
+        rec = names.setdefault(low, {})
+        if 0 <= t - float(rec.get("tried_at") or 0) < (NAMES_S if rec.get("ok") else NAMES_RETRY_S):
+            continue
+        got = lookup_full_name(low, url)
+        rec.update(tried_at=t, ok=got is not None)
+        if got is not None:
+            rec["full_name"] = got
+
+
+def canonical(names: dict, repo: str) -> str:
+    """The name that identifies a repository whichever of its names a project uses: what GitHub
+    last called it where known, else the name as written, in lower case."""
+    return str(((names or {}).get(repo.lower()) or {}).get("full_name") or repo).lower()
+
+
+def measured_repos(ledger: Ledger, names: Optional[dict] = None) -> List[Tuple[str, str]]:
+    """The (project, repository) pairs the pump measures: each repository once, however many
+    projects name it and under whichever names (`canonical`). The first project by name keeps
+    it, and its spelling of the name is the one fetched; the others are left out."""
+    seen = set()
+    out = []
     for project, repo in projects_repos(ledger):
+        c = canonical(names or {}, repo)
+        if c not in seen:
+            seen.add(c)
+            out.append((project, repo))
+    return out
+
+
+def overlaps(ledger: Ledger, only: Optional[str] = None, lookup=None) -> List[str]:
+    """What is wrong with the repositories the projects name: one named by two projects, or named
+    by a name GitHub reports a different `full_name` for. Looks each up once, live; a lookup that
+    fails says nothing. With `only`, just what involves that project."""
+    lookup = lookup or lookup_full_name
+    url = settings(ledger.config())["api_url"]
+    pairs = projects_repos(ledger)
+    found: Dict[str, Optional[str]] = {}
+    for _, repo in pairs:
+        if repo.lower() not in found:
+            found[repo.lower()] = lookup(repo, url)
+    out = []
+    for project, repo in pairs:
+        now_name = found[repo.lower()]
+        if now_name and now_name.lower() != repo.lower() and only in (None, project):
+            out.append("project %s names %s, which GitHub now calls %s (renamed): name it %s" % (project, repo, now_name, now_name))
+    owners: Dict[str, List[Tuple[str, str]]] = {}
+    for project, repo in pairs:
+        owners.setdefault(canonical({repo.lower(): {"full_name": found[repo.lower()]}}, repo), []).append((project, repo))
+    for c, who in sorted(owners.items()):
+        projects = sorted({p for p, _ in who})
+        if len(projects) < 2 or (only is not None and only not in projects):
+            continue
+        out.append("projects %s name the same repository %s (%s): it is measured once, under %s" % (
+            " and ".join(projects), c, " and ".join(sorted({r for _, r in who})), projects[0]))
+    return out
+
+
+def drop_project(st: dict, project: str) -> int:
+    """Forget a project's records in the KPI state, and with them its pending measurements. Returns
+    how many pending measurements went. A job running for it is dropped by the next `poll`."""
+    n = 0
+    for key in [k for k, r in st["repos"].items() if r.get("project") == project]:
+        n += len(st["repos"][key].get("pending") or [])
+        del st["repos"][key]
+    return n
+
+
+def watch(ledger: Ledger, st: dict, log, t: float, wait: bool = False) -> None:
+    """Fetch each repository whose last look is older than `every_s`, and scan it once fetched.
+    A repository is looked at once however many projects name it (`measured_repos`); the records
+    of a project that no longer names it, or that no longer exists, are dropped."""
+    cfg = settings(ledger.config())
+    refresh_names(ledger, st, t)
+    pairs = measured_repos(ledger, st.get("names"))
+    if projects_repos(ledger):
+        wanted = {repo_key(p, r) for p, r in pairs}
+        for key in [k for k in st["repos"] if k not in wanted]:
+            rec = st["repos"].pop(key)
+            log("kpi: %s is no longer measured under %s: dropped its %d waiting measurement(s)" % (
+                rec.get("repo"), rec.get("project"), len(rec.get("pending") or [])))
+    for project, repo in pairs:
         rec = _repo_rec(st, project, repo)
         # A look dated after now (the clock was set back) does not hold the next one back.
         if repo not in _fetching and 0 <= t - float(rec.get("checked_at") or 0) < float(cfg["every_s"]):
@@ -818,8 +929,10 @@ def backfill(ledger: Ledger, project: str, since: Optional[str] = None, kpi_id: 
     hours = float(cfg["backfill_hours"] if hours is None else hours)
     t = now()
     until = t + hours * 3600
-    repos = [r for p, r in projects_repos(ledger) if p == project]
+    repos = [r for p, r in measured_repos(ledger, load_state(ledger).get("names")) if p == project]
     if not repos:
+        if any(p == project for p, _ in projects_repos(ledger)):
+            raise KpiError("%s's repositories are measured under another project (`org doctor` says which): backfill that one" % project)
         raise KpiError("no project %s with a repository (org project ls)" % project)
     added, found = 0, 0
     points = load_points(ledger)

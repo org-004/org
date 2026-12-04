@@ -988,6 +988,7 @@ org drain [--wait] [--reason R] [--status]                 org undrain
 org upgrade <ref> | --rollback  install a commit from the default branch, or go back one
 org config get|set <key> [value]                           org sync [run]
 org project add <name> --repo owner/name                   org project ls
+org project rm <name> [--force]  remove a project and its waiting KPI measurements (points and brief stay)
 org repos                       the organization's public repositories
 org clone <owner/name>          a public repository, into the manager's scratch space
 ```
