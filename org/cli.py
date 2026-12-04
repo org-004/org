@@ -664,6 +664,33 @@ def cmd_chats(args) -> int:
     return 0
 
 
+def cmd_kpi(args) -> int:
+    """KPIs measured on the projects' commits: `ls`, `backfill`, and `work` (the pump's worker)."""
+    from . import kpi, store
+
+    ledger = Ledger(args.home)
+
+    def log(msg: str) -> None:
+        print("%s %s" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), msg), flush=True)
+    if args.kpi_cmd == "ls":
+        print("\n".join(kpi.ls_lines(ledger)))
+        return 0
+    if not store.on(ledger):
+        print("The store is off (%s): KPIs are measured only while it is on." % (store.problem(ledger) or "no %s" % store.env_file(ledger)),
+              file=sys.stderr)
+        return 1
+    if args.kpi_cmd == "work":
+        kpi.work(ledger, log)
+        return 0
+    try:
+        n = kpi.backfill(ledger, args.project, log, since=args.since, kpi=args.kpi, limit_s=args.limit_s)
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+    print("%d measurement(s) made" % n)
+    return 0
+
+
 def cmd_store(args) -> int:
     """The database the ledger is copied to and the bucket the transcripts are: whether each is on,
     what was sent, and, with --sync, a copy now."""
@@ -1212,6 +1239,16 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--sync", action="store_true", help="send every row and upload every ended run's transcript that changed since it was last sent")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_store)
+    s = sub.add_parser("kpi", help="KPIs measured on the projects' commits (kpi/kpis.json): ls, backfill")
+    ks = s.add_subparsers(dest="kpi_cmd", required=True)
+    ks.add_parser("ls", help="each KPI with its latest value, commit and age")
+    b = ks.add_parser("backfill", help="measure the past commits of a project's main that touched each KPI, oldest first")
+    b.add_argument("project")
+    b.add_argument("--since", help="only commits after this one")
+    b.add_argument("--kpi", help="only this KPI id")
+    b.add_argument("--limit-s", type=float, default=3600, help="stop after this many seconds (default 3600)")
+    ks.add_parser("work", help="fetch and measure what is due (the pump starts this; one at a time)")
+    s.set_defaults(fn=cmd_kpi)
     s = sub.add_parser("chats", help="the chats held in the desk on this machine and what each cost")
     s.add_argument("--days", type=float, help="chats with a message in the last N days (default: since the budget window began)")
     s.add_argument("--json", action="store_true")

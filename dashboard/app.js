@@ -192,8 +192,9 @@ function spendSection(c) {
 
 /* A program's KPIs are rows of org_kpis (from its plan in the desk): a name, a unit, which way
    is better, a description, and one or more series. Their values are rows of org_kpi_points,
-   each a value at a time with the run that produced it. A KPI that names `computed` has no rows
-   of its own: its values are worked out here from the runs. */
+   each a value at a commit (or a run) with the commit measured. A KPI whose `computed` is
+   "per_day" has one point a UTC day (org kpi computes the platform's from the ledger) and is
+   drawn as columns. */
 const DAY = 86400e3;
 const SVGNS = "http://www.w3.org/2000/svg";
 
@@ -214,66 +215,19 @@ function fmt(value, unit) {
 }
 const outOf = (unit) => { const m = /^of (\d+)$/.exec(unit || ""); return m ? Number(m[1]) : null; };
 
-// The runs as intervals of executing: from dispatch to end, or to now while one runs.
-function intervals(data) {
-  const now = Date.now();
-  return data.org_runs.filter((r) => r.dispatched_at).map((r) => {
-    const a = Date.parse(r.dispatched_at);
-    const b = r.finished_at ? Date.parse(r.finished_at) : r.state === "executing" ? now : a + (Number(r.elapsed_s) || 0) * 1000;
-    return [a, Math.max(a, b)];
-  }).filter(([a, b]) => Number.isFinite(a) && Number.isFinite(b));
-}
-
-function days(data) {
-  const spans = intervals(data);
-  if (!spans.length) return [];
-  const first = Math.floor(Math.min(...spans.map((s) => s[0])) / DAY) * DAY;
-  const out = [];
-  for (let d = first; d <= Date.now(); d += DAY) out.push(d);
-  return out;
-}
-
-const COMPUTED = {
-  slot_hours_per_day(data) {
-    const spans = intervals(data);
-    return days(data).map((d) => ({ t: d, value: sum(spans, ([a, b]) => Math.max(0, Math.min(b, d + DAY) - Math.max(a, d)) / 3600e3) }));
-  },
-  idle_gap_per_day(data) {
-    const spans = intervals(data).sort((x, y) => x[0] - y[0]);
-    return days(data).map((d) => {
-      const end = Math.min(d + DAY, Date.now());
-      let at = d, most = 0;
-      for (const [a, b] of spans) {
-        if (b <= at) continue;
-        if (a >= end) break;
-        most = Math.max(most, a - at);
-        at = Math.max(at, b);
-      }
-      most = Math.max(most, end - at);
-      return { t: d, value: most / 3600e3 };
-    });
-  },
-  usd_per_done_run_per_day(data) {
-    const ended = data.org_runs.filter((r) => r.finished_at);
-    return days(data).map((d) => {
-      const mine = ended.filter((r) => { const t = Date.parse(r.finished_at); return t >= d && t < d + DAY; });
-      const done = mine.filter((r) => r.state === "done").length;
-      return { t: d, value: done ? sum(mine, (r) => r.cost_usd) / done : null, note: mine.length + " run(s) ended, " + done + " done" };
-    }).filter((p) => p.value != null);
-  },
-};
-
 function kpisOf(data, program) {
   return data.org_kpis.filter((k) => k.program === program).sort((a, b) => (a.ord || 0) - (b.ord || 0)).map((k) => {
     const series = (k.series || [{ id: "", name: k.name }]).map((s, i) => {
-      const points = k.computed && COMPUTED[k.computed] ? COMPUTED[k.computed](data)
-        : data.org_kpi_points.filter((p) => p.program === program && p.kpi === k.kpi && (p.series || "") === (s.id || ""))
-          .map((p) => ({ t: Date.parse(p.at), value: Number(p.value), run: p.run, note: p.note }));
+      const points = data.org_kpi_points.filter((p) => p.program === program && p.kpi === k.kpi && (p.series || "") === (s.id || ""))
+        .map((p) => ({ t: Date.parse(p.at), value: Number(p.value), run: p.run, note: p.note, commit: shortSha(p.commit) }));
       return { ...s, i, points: points.filter((p) => Number.isFinite(p.t) && p.value != null).sort((a, b) => a.t - b.t) };
     });
-    return { ...k, series, columns: !!k.computed };
+    return { ...k, series, columns: k.computed === "per_day" };
   });
 }
+
+// A commit's short sha; a value that is not a sha (a platform figure's day) is not shown.
+const shortSha = (c) => (/^[0-9a-f]{40}$/.test(c || "") ? c.slice(0, 10) : null);
 
 // The value a series holds at time t: its last point at or before t.
 const holds = (s, t) => { let v = null; for (const p of s.points) if (p.t <= t) v = p; else break; return v; };
@@ -365,7 +319,7 @@ function chart(k, width, band) {
       const here = p && p.t === t;
       return el("div", { class: "tip-row" }, el("i", { class: "key s" + (s.i + 1) + (s.dashed ? " dashed" : "") }),
         el("b", null, p ? fmt(p.value, k.unit) : "—"), " ", el("span", { class: "muted" }, s.name),
-        here && (p.run || p.note) ? el("div", { class: "muted tip-note" }, [p.run ? "run " + p.run : null, p.note].filter(Boolean).join(" · ")) : null);
+        here && (p.run || p.note || p.commit) ? el("div", { class: "muted tip-note" }, [p.commit ? "commit " + p.commit : null, p.run ? "run " + p.run : null, p.note].filter(Boolean).join(" · ")) : null);
     });
     put(tip, el("div", { class: "tip-when" }, k.columns ? day(t) : when(t)), rows);
     tip.hidden = false;
@@ -424,10 +378,10 @@ function kpiCard(k, band) {
   const legend = k.series.length > 1 && el("div", { class: "legend" }, k.series.map((s) => el("span", null, el("i", { class: "key s" + (s.i + 1) + (s.dashed ? " dashed" : "") }), s.name)));
   const table = has && el("details", { class: "kpi-table" }, el("summary", { class: "muted" }, "As a table"),
     el("table", null,
-      el("thead", null, el("tr", null, el("th", null, "When"), el("th", null, "Series"), el("th", { class: "num" }, "Value"), el("th", null, "Run"), el("th", null, "Note"))),
+      el("thead", null, el("tr", null, el("th", null, "When"), el("th", null, "Series"), el("th", { class: "num" }, "Value"), el("th", null, "Commit"), el("th", null, "Run"), el("th", null, "Note"))),
       // One series after another, each in time order, so the rows split by series.
       el("tbody", null, k.series.flatMap((s) => s.points.map((p, j) => ({ s, p, first: j === 0 && s.i > 0 }))).map(({ s, p, first }) =>
-        el("tr", { class: first ? "group-start" : null }, el("td", null, k.columns ? day(p.t) : when(p.t)), el("td", null, s.name), el("td", { class: "num" }, fmt(p.value, k.unit)), el("td", null, p.run || "—"), el("td", null, p.note || "—"))))));
+        el("tr", { class: first ? "group-start" : null }, el("td", null, k.columns ? day(p.t) : when(p.t)), el("td", null, s.name), el("td", { class: "num" }, fmt(p.value, k.unit)), el("td", null, p.commit ? el("code", null, p.commit) : "—"), el("td", null, p.run || "—"), el("td", null, p.note || "—"))))));
   return el("div", { class: "kpi" }, head, figure, legend,
     has ? slot((w) => chart(k, w, band)) : el("div", { class: "kpi-empty muted" }, "No value recorded yet."),
     el("p", { class: "kpi-about" }, k.description || ""), table);

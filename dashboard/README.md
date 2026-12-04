@@ -16,7 +16,7 @@ page that can approve and stop.
   its manager's turns. It reads again once a minute.
 - **KPIs** are read from `org_kpis` (one row a KPI: program, name, unit, which way is better,
   description, series) and `org_kpi_points` (one row a value: when, series, value, run, note).
-  Until those tables exist, or a program has no row there, its view says no KPI is computed. A KPI with `computed` set is worked out by the page from `org_runs`.
+  Until those tables exist, or a program has no row there, its view says no KPI is computed. Each point shows the commit it measured (short sha) in the tooltip and the table. The platform's own KPIs (slot-hours, idle gap, dollars per done run) are computed by `org` from the ledger, one point a UTC day, and arrive as rows like any other (`computed` = `per_day` draws them as columns).
 - **Who sees it.** The page and its script are public; the rows are not. `read-policy.sql` is the
   policy: a GitHub account listed in `public.org_readers`. Anyone else who signs in is told that
   the database returned nothing.

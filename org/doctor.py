@@ -107,8 +107,24 @@ def checks(ledger: Ledger) -> List[Tuple[str, str, str, str]]:
     add(*notify.doctor_row(cfg), soft=True)
     _program_rows(ledger, add)
     _store_row(ledger, add)
+    _kpi_rows(ledger, add)
     _loop_rows(ledger, cfg, add)
     return rows
+
+
+def _kpi_rows(ledger: Ledger, add) -> None:
+    """One row a repository whose KPIs are measured: the step's last success and last failure."""
+    from . import kpi, store
+
+    if not store.on(ledger):
+        return
+    for h in kpi.health(ledger):
+        found = "last measured %s" % (fmt_clock(h["ok_at"]) if h["ok_at"] else "never")
+        found += "; %d waiting" % h["pending"]
+        err = h["error"]
+        if err:
+            found += "; last failure %s: %s" % (fmt_clock(err["at"]), err["msg"])
+        add(not err or (h["ok_at"] or 0) > err["at"], "kpi " + h["source"], found, "see %s/kpi/work.log" % ledger.root, soft=True)
 
 
 def _store_row(ledger: Ledger, add) -> None:
