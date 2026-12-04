@@ -107,6 +107,10 @@ def checks(ledger: Ledger) -> List[Tuple[str, str, str, str]]:
     add(*notify.doctor_row(cfg), soft=True)
     _program_rows(ledger, add)
     _store_row(ledger, add)
+    from . import kpi
+
+    for problem in kpi.overlaps(ledger):  # a failed lookup says nothing
+        add(False, "project repositories", problem, "`org project rm` the one that should go, or name the repository by its new name", soft=True)
     _loop_rows(ledger, cfg, add)
     return rows
 

@@ -45,7 +45,7 @@ DRAFT_COMMANDS = ["spec new", "spec revise", "task new", "task revise", "project
 # So are the commands that change where engineers run or how many, and the installation itself.
 # `drain`, `undrain` and `upgrade` decide when work runs and which code runs it.
 HUMAN_COMMANDS = ["approve", "dispatch", "stop", "resume", "machine rm", "exec", "pump", "login",
-                  "config set", "node add", "node rm", "up", "down", "drain", "undrain", "upgrade", "view",
+                  "config set", "project rm", "node add", "node rm", "up", "down", "drain", "undrain", "upgrade", "view",
                   # `release` starts a held run of a plan whatever it waited for. `notify` sends a
                   # message out, and `review-run` is the review's own process, which only org starts.
                   "release", "notify", "review-run"]

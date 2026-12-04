@@ -964,6 +964,19 @@ A KPI is telemetry: a value a command in the project's repository computes from 
 - **Engineers first.** A job holds a slot as an engineer does (`dispatch.node_load` counts it) and
   starts only when no run waits for a slot; a long one is stopped when one does. Its KPIs wait
   without a try counted. A cheap job (its timeouts together at most `kpi.cheap_s`) is left to end.
+- **A repository is measured once.** However many projects name it, and under whichever of its
+  names: the pump identifies a repository by what GitHub calls it (`full_name` from
+  `api.github.com/repos/<name>`, which follows a rename's redirect; looked up when a project's
+  repository is first seen, then daily, kept in `state.json` under `names`; `kpi.api_url` ""
+  turns it off) and, where that is not known, by the name in lower case. It fetches, scans and
+  measures it once a pass, and records its points under **the first project by name**. The other
+  projects' records are dropped, with their waiting measurements; points already stored stay. A
+  failed lookup keeps the name known before and is tried again within the hour: it is never a
+  problem. `org project add` warns, and `org doctor` reports, a repository named by two projects
+  or by a name GitHub reports a different `full_name` for; `org project rm <name>` removes a
+  project and its KPI records and keeps its points and its brief. It refuses, naming the runs,
+  while a queued or live run's task names the project (`--force` overrides). If the project that
+  keeps a repository goes, the next one by name takes it and measures the newest commit afresh.
 - **Idempotent.** Values are kept by project, commit and KPI; measuring again replaces them, and
   the store's rows are keyed by project, KPI, series and commit.
 - **Platform's** are the exception: computed from the ledger by the same step, for each UTC day
