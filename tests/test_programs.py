@@ -379,6 +379,8 @@ class WhatAnEngineerIsGiven(Case):
         bad = spec.new_draft(self.ledger, "Another", "acme", "platform")
         self.ledger.draft_path(bad).write_text(GOOD.replace("project: acme\n", "program: platform\nexpect_usd: 10\ncompact_window: small\nproject: acme\n"))
         self.assertIn("header: compact_window must be a number, got 'small'", spec.check_draft(self.ledger, bad)[0])
+        self.ledger.draft_path(bad).write_text(GOOD.replace("project: acme\n", "program: platform\nexpect_usd: 10\ncompact_window: 50000\nproject: acme\n"))
+        self.assertIn("header: compact_window must be at least 100000 tokens, Claude Code's least window", spec.check_draft(self.ledger, bad)[0])
 
     def test_a_library_page_the_header_names_must_exist(self):
         write_text(self.ledger.desk / "library" / "planner.md", "# Planner\n")

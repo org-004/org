@@ -152,6 +152,8 @@ def check(text: str, default_machine: str = "incus", owner: str = "") -> Tuple[L
             errors.append("header: %s must be a number, got %r" % (key, meta[key]))
         elif key in meta and meta[key] <= 0:
             errors.append("header: %s must be positive" % key)
+    if isinstance(meta.get("compact_window"), float) and 0 < meta["compact_window"] < 100000:
+        errors.append("header: compact_window must be at least 100000 tokens, Claude Code's least window")
     for key, cap in FORECAST_CAPS.items():
         if isinstance(meta.get(key), float) and isinstance(meta.get(cap), float) and meta[key] > meta[cap]:
             errors.append("header: %s (%g) is more than %s (%g)" % (key, meta[key], cap, meta[cap]))
