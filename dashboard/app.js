@@ -1,5 +1,5 @@
-// The dashboard: a page that signs in with GitHub through Supabase and reads the copy of
-// the ledger kept there (org/store.py). It only ever selects. Every value it shows was
+// The dashboard: a public page that reads the copy of the ledger kept in Supabase
+// (org/store.py) through the dash_* views of read-policy.sql. It only ever selects. Every value it shows was
 // written by a manager or an engineer, so it is put on the page as text and never as markup.
 "use strict";
 
@@ -10,8 +10,10 @@ const LOCAL = ["localhost", "127.0.0.1"].includes(location.hostname);
 // A dump of the tables stands in for the database: a file named in the address when the page is
 // served from this machine, or rows a preview build puts in the page (window.ORG_FIXTURE).
 const FIXTURE = window.ORG_FIXTURE ? "inline" : LOCAL ? new URLSearchParams(location.search).get("fixture") : null;
+// Each table is read through its view, dash_<name> (read-policy.sql), which holds the columns
+// a visitor may see; a dump of the tables (a fixture) is keyed by the tables' own names.
 const TABLES = {
-  org_runs: ["created_at", "run_id,spec_id,program,title,state,created_at,dispatched_at,finished_at,cost_usd,cost_cap_usd,expect_usd,expect_hours,elapsed_s,model,result"],
+  org_runs: ["created_at", "*"],
   org_tasks: ["spec_id", "*"],
   org_turns: ["turn", "*"],
   org_sessions: ["at", "*"],
@@ -23,8 +25,8 @@ const TABLES = {
 // Tables a database made before them may not have yet: read as empty, not as an error.
 const OPTIONAL = new Set(["org_kpis", "org_kpi_points"]);
 
-let sb = null; // the Supabase client, made in start()
-const state = { tab: decodeURIComponent(location.hash.slice(1)) || "overview", session: null, data: null, error: null, chosen: null, readAt: null, drawn: new Map() };
+const REPO = "https://github.com/org-004/solar-bay-assembly";
+const state = { tab: decodeURIComponent(location.hash.slice(1)) || "overview", data: null, error: null, chosen: null, readAt: null, drawn: new Map() };
 
 // ---------------------------------------------------------------- small things
 
@@ -64,15 +66,19 @@ async function read() {
   if (FIXTURE) return (await fetch(FIXTURE)).json();
   const out = {};
   await Promise.all(Object.entries(TABLES).map(async ([table, [order, columns]]) => {
-    const { data, error } = await sb.from(table).select(columns).order(order, { ascending: false }).limit(ROWS);
-    if (error && !OPTIONAL.has(table)) throw new Error(table + ": " + error.message);
-    out[table] = data || [];
+    const view = "dash_" + table.slice(4);
+    const address = CONFIG.url + "/rest/v1/" + view + "?select=" + columns + "&order=" + order + ".desc&limit=" + ROWS;
+    const answer = await fetch(address, { headers: { apikey: CONFIG.key }, cache: "no-store" });
+    if (!answer.ok) {
+      if (OPTIONAL.has(table)) { out[table] = []; return; }
+      throw new Error(view + ": HTTP " + answer.status);
+    }
+    out[table] = await answer.json();
   }));
   return out;
 }
 
 async function refresh() {
-  if (!FIXTURE && !state.session) return render();
   try {
     const data = await read();
     for (const table of Object.keys(TABLES)) data[table] = data[table] || [];
@@ -597,32 +603,22 @@ function header() {
     put(beat, el("span", { class: stale ? "warn" : null }, b.machine + " wrote " + ago(at) + (stale ? ", so what is below may be old" : "")),
       " · release " + clip(b.release, 12) + " · " + (b.loop || ""));
   } else put(beat);
-  const user = state.session && state.session.user;
-  const name = user && ((user.user_metadata && user.user_metadata.user_name) || user.email || "signed in");
   put(who,
     state.readAt && el("span", { class: "muted" }, "read " + new Date(state.readAt).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })),
-    (state.session || FIXTURE) && el("button", { onclick: refresh }, "Refresh"),
-    name && el("span", null, name),
-    state.session && el("button", { onclick: () => sb.auth.signOut() }, "Sign out"));
+    el("button", { onclick: refresh }, "Refresh"),
+    el("a", { href: REPO }, "solar-bay-assembly on GitHub"));
 }
 
 function render() {
   header();
   const main = document.getElementById("main");
-  if (!FIXTURE && !sb) return main.replaceChildren(el("section", { class: "signin" }, "The sign-in library did not load. Reload the page."));
-  if (!FIXTURE && !state.session) {
-    const go = () => sb.auth.signInWithOAuth({ provider: "github", options: { redirectTo: location.origin + location.pathname } });
-    return main.replaceChildren(el("section", { class: "signin" },
-      el("p", null, "The organization's runs, tasks and spend, read only."),
-      el("p", null, el("button", { class: "primary", onclick: go }, "Sign in with GitHub")),
-      el("p", { class: "muted" }, "Only GitHub accounts on the reader list are shown anything.")));
-  }
+  if (!FIXTURE && !CONFIG.url) return main.replaceChildren(el("section", null, el("p", { class: "warn" }, "config.js did not load. Reload the page.")));
   if (state.error) return main.replaceChildren(el("section", null, el("p", { class: "warn" }, "Could not read: " + state.error), el("button", { onclick: refresh }, "Try again")));
   if (!state.data) return main.replaceChildren(el("p", { class: "muted" }, "Reading…"));
   const data = state.data;
   if (!Object.keys(TABLES).some((t) => data[t].length)) {
     return main.replaceChildren(el("section", null, el("p", { class: "warn" },
-      "The database returned no rows. Either this GitHub account is not on the reader list (public.org_readers), or nothing has been copied yet.")));
+      "The database returned no rows: nothing has been copied to it yet.")));
   }
   const list = cycles(data);
   const chosen = list.find((c) => c.i === state.chosen) || list.find((c) => c.current) || list[0];
@@ -636,22 +632,6 @@ function render() {
   fill(main);
 }
 
-/* The sign-in library takes a browser lock (navigator.locks) around every use of the
-   session, so that two tabs do not renew it at once. Where the browser never grants one
-   (a headless Chromium does not), the page would wait for ever: there, one use at a time
-   within this page stands in. */
-async function locksGrant() {
-  if (!navigator.locks) return true; // the library has its own answer to that
-  const late = new Promise((resolve) => setTimeout(() => resolve(false), 1500));
-  return Promise.race([navigator.locks.request("org-dash-probe", async () => true).catch(() => false), late]);
-}
-let turn = Promise.resolve();
-function inTurn(name, timeout, fn) {
-  const mine = turn.then(() => fn());
-  turn = mine.catch(() => {});
-  return mine;
-}
-
 window.addEventListener("hashchange", () => { state.tab = decodeURIComponent(location.hash.slice(1)) || "overview"; if (state.data) render(); window.scrollTo(0, 0); });
 let wide = window.innerWidth;
 window.addEventListener("resize", () => { clearTimeout(window.__redraw); window.__redraw = setTimeout(() => { if (state.data && window.innerWidth !== wide) { wide = window.innerWidth; render(); } }, 200); });
@@ -659,18 +639,8 @@ window.addEventListener("resize", () => { clearTimeout(window.__redraw); window.
 async function start() {
   if (window.mermaid) window.mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme: dark() ? "dark" : "default", themeVariables: { fontSize: "13px", fontFamily: getComputedStyle(document.body).fontFamily },
     flowchart: { useMaxWidth: false, nodeSpacing: 14, rankSpacing: 28, padding: 6, diagramPadding: 4 } });
-  if (FIXTURE) return refresh();
-  if (!window.supabase || !CONFIG.url) return render();
-  sb = window.supabase.createClient(CONFIG.url, CONFIG.key, (await locksGrant()) ? {} : { auth: { lock: inTurn } });
-  sb.auth.onAuthStateChange((event, session) => {
-    const was = state.session && state.session.user && state.session.user.id;
-    state.session = session;
-    if (!session) { state.data = null; state.print = null; state.readAt = null; return render(); }
-    if (session.user.id !== was) setTimeout(refresh, 0); // not from inside the callback: the client holds a lock there
-  });
-  state.session = (await sb.auth.getSession()).data.session;
   await refresh();
-  setInterval(() => { if (!document.hidden && state.session) refresh(); }, 60000);
+  if (!FIXTURE) setInterval(() => { if (!document.hidden) refresh(); }, 60000);
 }
 
 start().catch((e) => put(document.getElementById("main"), el("section", null, el("p", { class: "warn" }, "The page could not start: " + String((e && e.message) || e)))));

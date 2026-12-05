@@ -1,8 +1,8 @@
 # The page on the internet
 
-A static page that signs in with GitHub through Supabase and reads the copy of the ledger kept
-there (README, "A durable copy"). It is view only: it has no button that changes anything, and
-the database grants a signed-in reader `select` and nothing else. It is not `org dash`, the local
+A static, public page that reads the copy of the ledger kept in Supabase (README, "A durable
+copy"), with no sign-in. It is view only: it has no button that changes anything, and the
+database grants a visitor `select` on a few views and nothing else. It is not `org dash`, the local
 page that can approve and stop.
 
 - **Where.** GitHub Pages, published from this directory by `.github/workflows/dashboard.yml` on
@@ -17,16 +17,19 @@ page that can approve and stop.
 - **KPIs** are read from `org_kpis` (one row a KPI: program, name, unit, which way is better,
   description, series) and `org_kpi_points` (one row a value: when, series, value, run, note).
   Until those tables exist, or a program has no row there, its view says no KPI is computed. `org` writes both (org/kpi.py): projects' KPIs from the commands in their `kpi/kpis.json`, platform's from its ledger, one value a UTC day (`computed` "day", drawn as columns). A point that is a commit's shows its short sha in the tooltip and the table.
-- **Who sees it.** The page and its script are public; the rows are not. `read-policy.sql` is the
-  policy: a GitHub account listed in `public.org_readers`. Anyone else who signs in is told that
-  the database returned nothing.
+- **Who sees it.** Anyone. `read-policy.sql` is what they may read: the `dash_*` views, one a
+  table, with the columns the page shows and IPv4 addresses in written text replaced. The tables
+  themselves, the per-call and per-sample tables (`org_calls`, `org_samples`) and the transcripts
+  bucket are not readable with the public key. Everything a manager or engineer writes into a
+  result, a turn's summary or a KPI note is therefore published here: keep hosts, paths and
+  anything else not meant for strangers out of them, as secrets already are (C5).
+- **Abuse.** Anyone can call the views as often as they like with the public key. The worst they
+  can do is load the database and spend its egress; they cannot write. If that happens, the
+  project's API settings or a spend cap in Supabase are the brake.
 - **`config.js`** names the Supabase project and its publishable key, which is made to be public.
-- **The two libraries** (supabase-js, Mermaid) come from jsdelivr at a fixed version and are
-  pinned by hash; the page's content security policy lets it talk to the project and to nothing
-  else. What the page shows was written by managers and engineers, so it is set as text.
-
-In the Supabase project, the page's address must be among Authentication → URL Configuration →
-Redirect URLs, or a sign-in returns to the project's Site URL instead of here.
+- **The one library** (Mermaid) comes from jsdelivr at a fixed version and is pinned by hash; the
+  database is read with `fetch`. The page's content security policy lets it talk to the project
+  and to nothing else. What the page shows was written by managers and engineers, so it is set as text.
 
 ## Trying a change
 
@@ -38,8 +41,7 @@ Without a browser on the machine, in a container that has Chromium:
 
 `?fixture=<file>` is honoured only on localhost: a JSON object with the tables the page reads
 (`org_runs`, `org_tasks`, `org_turns`, `org_sessions`, `org_programs`, `org_heartbeat`, and
-`org_kpis`, `org_kpi_points` when there are any) stands in for the database, and no sign-in is
-asked. A one-file preview may instead set `window.ORG_FIXTURE` to that object in an inline script
+`org_kpis`, `org_kpi_points` when there are any) stands in for the database. A one-file preview may instead set `window.ORG_FIXTURE` to that object in an inline script
 before `app.js`; the published page's content security policy runs no inline script, so there it
 cannot be set. Do not commit a dump of the real tables.
 
