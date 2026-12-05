@@ -155,7 +155,8 @@ function tile(label, value, note, share) {
     share != null && el("div", { class: "meter" }, el("i", { style: "width:" + Math.min(100, 100 * share).toFixed(1) + "%" })));
 }
 
-function spendSection(c) {
+function spendSection(c, programs) {
+  const tabs = new Set(programs.map((p) => p.key));
   const toShare = sum(c.programs, (p) => p.share_usd);
   const slotShare = sum(c.programs, (p) => p.share_slot_hours);
   const count = (s) => c.runs.filter((r) => r.state === s).length;
@@ -174,7 +175,7 @@ function spendSection(c) {
     const sessionsUsd = sum(c.sessions.filter((s) => (s.program || "") === key), (s) => s.cost_usd);
     const spent = runsUsd + sessionsUsd;
     return el("tr", null,
-      el("td", null, key ? el("a", { href: "#" + key }, p ? p.name : key) : "(no program)"),
+      el("td", null, key ? (tabs.has(key) ? el("a", { href: "#" + key }, p ? p.name : key) : (p ? p.name : key)) : "(no program)"),
       el("td", { class: "num" }, p ? Math.round(100 * p.usd_share) + "% · " + usd(p.share_usd) : "—"),
       el("td", null, usd(spent) + (p && p.share_usd ? " · " + (100 * spent / p.share_usd).toFixed(1) + "% of its share" : ""),
         p && p.share_usd ? el("div", { class: "meter" }, el("i", { style: "width:" + Math.min(100, 100 * spent / p.share_usd).toFixed(1) + "%" })) : null),
@@ -555,11 +556,22 @@ function turnsSection(c, only) {
 
 // ---------------------------------------------------------------- tabs
 
-// The programs, newest name first from org_programs, then any that only tasks or KPIs name.
+// The programs `org` holds as current: the list the newest heartbeat that carries one gives
+// (org_heartbeat.programs, written by every pump pass), or null when none does (a database
+// before that column, an old fixture). An empty list is no list.
+function currentKeys(data) {
+  const beat = data.org_heartbeat.find((b) => Array.isArray(b.programs) && b.programs.length);
+  return beat ? beat.programs.map(String) : null;
+}
+
+// The tabs: the current programs when the heartbeat lists them, newest name first from
+// org_programs. Without a list, every program any table names: org_programs, tasks or KPIs.
 function programsOf(data) {
+  const current = currentKeys(data);
   const out = new Map();
-  for (const p of data.org_programs) if (!out.has(p.program)) out.set(p.program, { key: p.program, name: p.name || p.program, p });
-  for (const x of [...data.org_tasks, ...data.org_kpis]) if (x.program && !out.has(x.program)) out.set(x.program, { key: x.program, name: x.program, p: null });
+  for (const p of data.org_programs) if (!out.has(p.program) && (!current || current.includes(p.program))) out.set(p.program, { key: p.program, name: p.name || p.program, p });
+  const named = current ? current : [...data.org_tasks, ...data.org_kpis].map((x) => x.program).filter(Boolean);
+  for (const k of named) if (!out.has(k)) out.set(k, { key: k, name: k, p: null });
   return [...out.values()].sort((a, b) => String(a.name).localeCompare(String(b.name)));
 }
 
@@ -634,7 +646,7 @@ function render() {
   const programs = programsOf(data);
   const tab = programs.some((p) => p.key === state.tab) ? state.tab : "overview";
   const body = tab === "overview"
-    ? [spendSection(chosen), kpiOverview(data, programs, chosen), chosen.runs.some((r) => !r.program) && runsSection(chosen, "")]
+    ? [spendSection(chosen, programs), kpiOverview(data, programs, chosen), chosen.runs.some((r) => !r.program) && runsSection(chosen, "")]
     : [programHead(chosen, programs.find((p) => p.key === tab)), kpiSection(data, tab, chosen), graphsSection(chosen, data, tab), runsSection(chosen, tab), turnsSection(chosen, tab)];
   main.replaceChildren(cyclesSection(list, chosen), tabsBar(programs, tab), ...body.filter(Boolean));
   fill(main);

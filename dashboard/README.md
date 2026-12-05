@@ -14,6 +14,7 @@ page that can approve and stop.
   the KPI's description below it and its values as a table, its task graph (active chains, those
   with a task planned, queued, held or running, above finished ones) with its table, its runs and
   its manager's turns. It reads again once a minute.
+- **Tabs.** One a program `org program` lists, and the same for the overview's KPI cards: the `programs` list on the newest heartbeat (`org_heartbeat`, one value a pump pass) that has one. A removed program goes from them within a pass, with its rows kept: its spend line stays in the cycle's table as plain text. A database without the list shows every program any table names.
 - **KPIs** are read from `org_kpis` (one row a KPI: program, name, unit, which way is better,
   description, series) and `org_kpi_points` (one row a value: when, series, value, run, note).
   Until those tables exist, or a program has no row there, its view says no KPI is computed. `org` writes both (org/kpi.py): projects' KPIs from the commands in their `kpi/kpis.json`, platform's from its ledger, one value a UTC day (`computed` "day", drawn as columns). A point that is a commit's shows its short sha in the tooltip and the table. A dashed series is a reference such as a floor: it is drawn flat across the chart at its latest value, and its earlier values are in the table only.

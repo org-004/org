@@ -7,6 +7,7 @@ import gzip
 import io
 import json
 import os
+import re
 import socket
 import stat
 import sys
@@ -154,10 +155,11 @@ class Literals(unittest.TestCase):
         self.assertNotIn("grant", sql)
 
     def test_an_upsert_names_every_column_and_updates_all_but_the_key(self):
-        sql = store.upsert_sql("org_heartbeat", {"machine": "m1", "at": 10, "release": "abc", "ledger": "/l", "loop": "on"})
-        self.assertEqual(sql, "insert into public.org_heartbeat (machine, at, release, ledger, loop, updated_at) values "
-                              "('m1', to_timestamp(10.0), 'abc', '/l', 'on', now()) on conflict (machine) do update set "
-                              "at = excluded.at, release = excluded.release, ledger = excluded.ledger, loop = excluded.loop, updated_at = now();")
+        sql = store.upsert_sql("org_heartbeat", {"machine": "m1", "at": 10, "release": "abc", "ledger": "/l", "loop": "on", "programs": ["a", "b"]})
+        self.assertEqual(sql, "insert into public.org_heartbeat (machine, at, release, ledger, loop, programs, updated_at) values "
+                              "('m1', to_timestamp(10.0), 'abc', '/l', 'on', '[\"a\", \"b\"]'::jsonb, now()) on conflict (machine) do update set "
+                              "at = excluded.at, release = excluded.release, ledger = excluded.ledger, loop = excluded.loop, "
+                              "programs = excluded.programs, updated_at = now();")
 
 
 class Sync(StoreCase):
@@ -223,6 +225,37 @@ class Sync(StoreCase):
         sql = self.calls()[2]["sql"]
         self.assertEqual(sql.count("insert into"), 1)
         self.assertIn("insert into public.org_heartbeat", sql)
+
+    def beat_programs(self, sql):
+        """The `programs` the heartbeat statement of one script carries, as a list."""
+        found = re.search(r"insert into public\.org_heartbeat .*?'(\[[^']*\])'::jsonb, now\(\)", sql)
+        return json.loads(found.group(1))
+
+    def test_the_heartbeat_carries_the_keys_org_program_lists(self):
+        self.world()
+        store.sync(self.ledger, self.t)
+        self.assertEqual(self.beat_programs(self.calls()[0]["sql"]), ["rover-cell", "layout-gen", "field-placement", "platform"])
+        self.assertEqual(json.loads(store.book_path(self.ledger).read_text())["programs"], ["rover-cell", "layout-gen", "field-placement", "platform"])
+
+    def test_a_program_removed_from_the_ledger_is_absent_from_the_next_pass_s_list_and_no_row_is_deleted(self):
+        from org import programs
+
+        self.world()
+        store.sync(self.ledger, self.t)
+        write_text(programs.path(self.ledger), "\n".join(l for l in programs.path(self.ledger).read_text().splitlines() if "layout-gen" not in l) + "\n")
+        # Nothing else changed and the ten minutes are not up: the removal alone sends the heartbeat.
+        got = store.sync(self.ledger, self.t + 60)
+        self.assertTrue(got["heartbeat"])
+        sql = self.calls()[1]["sql"]
+        self.assertEqual(self.beat_programs(sql), ["rover-cell", "field-placement", "platform"])
+        self.assertNotIn("delete", sql.lower())
+        self.assertNotIn("truncate", sql.lower())
+        # The list is unchanged now: quiet again until the ten minutes are up.
+        self.assertEqual(store.sync(self.ledger, self.t + 120), {"sent": {}, "heartbeat": False})
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_the_schema_adds_the_programs_column_to_a_heartbeat_table_made_before_it(self):
+        self.assertIn("alter table public.org_heartbeat add column if not exists programs jsonb;", store.schema_sql())
 
     def test_a_database_that_refuses_keeps_the_rows_for_the_next_pass_and_never_shows_the_password(self):
         self.world()

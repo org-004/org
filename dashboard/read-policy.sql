@@ -27,6 +27,11 @@ begin
   end loop;
 end $d$;
 
+-- The heartbeat's `programs` (a list of keys: what `org program` lists, the page's tabs) is made by
+-- org/store.py on its first pass after `org upgrade`; added here too, so that this file can be applied
+-- first. It is the view's last column: create or replace view may only add columns at the end.
+alter table public.org_heartbeat add column if not exists programs jsonb;
+
 create or replace function public.dash_text(x text) returns text
   language sql immutable set search_path = ''
   as $f$ select regexp_replace(x, '\m\d{1,3}(\.\d{1,3}){3}\M', '[address]', 'g') $f$;
@@ -53,7 +58,7 @@ create or replace view public.dash_programs as
          public.dash_text(measure) as measure, updated_at
   from public.org_programs;
 create or replace view public.dash_heartbeat as
-  select at, machine, release, public.dash_text(loop) as loop
+  select at, machine, release, public.dash_text(loop) as loop, programs
   from public.org_heartbeat;
 
 do $d$
