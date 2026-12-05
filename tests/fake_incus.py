@@ -48,7 +48,9 @@ address is what override.json says under "state", as `incus list --format json` 
 A container's /sys/fs/cgroup is <container>/home/.cgroup ($ORG_CGROUP_DIR): it does not exist, so
 the container exposes no count of memory kills, until a test writes memory.events there.
 Its description says it is in the project $FAKE_INCUS_PROJECT (default `default`), and carries no
-`state` unless override.json gives one. A container whose directory holds a file `refuse-delete`
+`state` unless override.json gives one. A container whose directory holds a file `exec-stuck` does not answer `incus exec` (it sleeps), and one
+holding `exec-stuck-until-memory` answers again after `config set <name> limits.memory ...`.
+A container whose directory holds a file `refuse-delete`
 is not deleted: `incus delete` fails with that file's words, until the test removes the file.
 The template named by $FAKE_INCUS_BASE (default `base`) exists, stopped and empty, without the
 test having to make it; any other name the test did not make is not found.
@@ -221,6 +223,9 @@ def main(argv):
             if why:
                 return fail("Invalid config: %s" % why)
             lay(plain[0], pair[0], pair[1])
+            # A container that was starved of memory answers again once it is given more.
+            if pair[0] == "limits.memory" and (root / plain[0] / "exec-stuck-until-memory").exists():
+                (root / plain[0] / "exec-stuck-until-memory").rename(root / plain[0] / "exec-was-stuck")
         return 0
 
     if cmd in NOTHING_DONE:
@@ -372,6 +377,9 @@ def main(argv):
             return fail("Instance not found: %s" % name)
         if state(name) != "running":
             return fail("Instance is not running")
+        if (root / name / "exec-stuck").exists() or (root / name / "exec-stuck-until-memory").exists():
+            time.sleep(600)  # a container thrashing at its memory limit: exec does not answer (the caller's timeout ends it)
+            return 1
         home = root / name / "home"
         env = dict(os.environ, HOME=str(home))
         env.pop("ORG_HOME", None)       # a container has its own ledger, if it has one at all,

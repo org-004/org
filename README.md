@@ -915,6 +915,19 @@ secret for it. When the last run of a plan ends with nothing held, one message s
 waited for, and what depends on it waits for it as usual. The manager chat and the headless modes
 cannot run it. Dispatching the paused spec again by hand also lifts the holds, and the waiting runs
 then wait for the new run. `org stop` on a queued or held run ends it without it ever starting.
+`org stop <run>` signals the runner through the machine's transport. When that does not answer
+(a container thrashing at its memory limit does not answer `incus exec`), it says so in one
+line, leaves the run's record as it was, and exits 1. `org stop --force <run>` then ends the
+run from the host: it tries the normal stop first, and only when that fails does it (for an
+Incus container on this machine) raise `limits.memory` by up to 2 GiB when the host has that
+much free (it keeps 512 MiB) and wait up to 90 s for exec to answer, stopping normally if it
+does, so the run's working tree can still be read. Otherwise it keeps the runner's log, halts
+the machine as the host's time cap does (`incus stop --force`; for a backend without a halt, a
+SIGKILL of the runner's session) and records the run final as `stopped`, `ended_by`
+`org stop --force`, with an error saying the runner did not answer. What is lost: uncommitted
+work in the container, once the machine is deleted (the next pump deletes a finished run's
+machine). If anything still answers, push it first with `org exec <run> -- ...`. It prints
+which way the run ended.
 `org graph` prints every plan. Set the address with `org config set notify.url '"https://..."'`
 and check it with `org notify test`.
 
@@ -974,7 +987,7 @@ org peek <run>                  one run, in words          org logs <run> [-f]
 org plan|report|review <run>
 org ls|cat|diff <run>           an engineer's files        org exec <run> -- <cmd>
 org view <run> <port>           a web app in an engineer's container (new; needs dash.view)
-org stop <run>                  org resume <run> | --interrupted
+org stop [--force] <run>        org resume <run> | --interrupted
 org graph                       every plan: specs, runs, what waits, each review's verdict
 org release <run or spec>       start a held run of a plan anyway
 org notify test                 send one test message to notify.url

@@ -386,8 +386,14 @@ def cmd_stop(args) -> int:
     ledger = Ledger(args.home)
     run_id = need_run(ledger, args.run)
     try:
-        print(dispatch.stop(ledger, run_id))
-    except (TransportError, BackendError, dispatch.DispatchError) as e:
+        if args.force:
+            print(dispatch.stop_force(ledger, run_id, log=lambda m: print(m, file=sys.stderr)))
+        else:
+            print(dispatch.stop(ledger, run_id))
+    except TransportError as e:
+        die("%s's runner did not answer (%s); the run is unchanged. `org stop --force %s` ends it from the host"
+            % (run_id, str(e).replace("\n", " ")[:200], run_id))
+    except (BackendError, dispatch.DispatchError) as e:
         die(e)
     return 0
 
@@ -1231,8 +1237,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--all", action="store_true")
     s.set_defaults(fn=cmd_logs)
 
-    s = sub.add_parser("stop", help="stop a run's engineer")
+    s = sub.add_parser("stop", help="stop a run's engineer",
+                       description="Ask the run's runner to stop. If it cannot be reached the run is left as it was and the "
+                                   "command says so. --force then ends the run from the host: it tries the normal stop, "
+                                   "gives an Incus container up to 2 GiB more memory and waits up to 90 s for it to answer "
+                                   "so that the stop can go through normally, and otherwise halts the machine (incus stop "
+                                   "--force) and records the run as stopped. A halted machine's uncommitted work is lost "
+                                   "once the machine is deleted: push it first if exec answers at all.")
     s.add_argument("run")
+    s.add_argument("--force", action="store_true", help="end a run whose runner does not answer from the host (see above)")
     s.set_defaults(fn=cmd_stop)
     s = sub.add_parser("resume", help="restart the runner of a run whose process died")
     s.add_argument("run", nargs="?")

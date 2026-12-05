@@ -29,7 +29,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from . import backends, budget, graph, hostcap, kpi, loop, programs, secrets, telemetry
+from . import backends, budget, graph, hostcap, kpi, loop, programs, secrets, sync, telemetry
 from .backends import BackendError, for_machine
 from .ledger import Ledger
 from .runner import TERMINAL_STATES
@@ -762,6 +762,9 @@ def teardown_run(ledger: Ledger, run_id: str, cfg: dict, log=lambda message: Non
 RUNNER_LOG_TAIL = 5_000_000  # what is kept of a run's runner.log: its last 5 MB, cut as bytes and kept as text
 
 
+RUNNER_LOG_TIMEOUT_S = 30  # how long copying the runner.log tail may take
+
+
 def _keep_runner_log(ledger: Ledger, run_id: str, rec: dict, cfg: dict) -> None:
     """Copy the tail of the runner's log into the mirror before the machine goes. It comes from
     the engineer's machine, so it is written under one fixed name, as text, and bounded; anything
@@ -770,7 +773,7 @@ def _keep_runner_log(ledger: Ledger, run_id: str, rec: dict, cfg: dict) -> None:
         return
     try:
         p = for_machine(rec["machine"], cfg).run('tail -c %d "%s/runner.log"' % (RUNNER_LOG_TAIL, rec["remote_dir"]),
-                                                 timeout=30, check=False)
+                                                 timeout=RUNNER_LOG_TIMEOUT_S, check=False)
         if p.returncode != 0 or not p.stdout:
             return
         text = p.stdout[-RUNNER_LOG_TAIL:].decode("utf-8", "replace")
@@ -852,11 +855,81 @@ def stop(ledger: Ledger, run_id: str) -> str:
                 rec.update(state="stopped", final=True, error=STOPPED_WHILE_QUEUED)
                 ledger.save_run(run_id, rec)
                 return "removed from the queue"
+    return _signal_stop(ledger, rec)
+
+
+STOP_TIMEOUT_S = 60  # how long the signal of `org stop` may take to be answered
+EXEC_WAIT_S = 90  # how long `org stop --force` waits, after giving a container more memory, for exec to answer
+FORCE_SYNC_S = 20  # how long `org stop --force` may spend copying the run's files before it halts the machine
+
+
+def _signal_stop(ledger: Ledger, rec: dict) -> str:
     tr = for_machine(rec["machine"], ledger.config())
     script = ('RUN="%s"; touch "$RUN/STOP"; '
               'PID=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get(\'pid\',\'\'))" "$RUN/status.json" 2>/dev/null); '
               '[ -n "$PID" ] && kill -TERM "$PID" 2>/dev/null; echo "signalled ${PID:-nothing}"' % rec["remote_dir"])
-    return tr.run(script, timeout=60).stdout.decode().strip()
+    return tr.run(script, timeout=STOP_TIMEOUT_S).stdout.decode().strip()
+
+
+def stop_force(ledger: Ledger, run_id: str, log=lambda message: None) -> str:
+    """`org stop --force`: end a live run whose runner does not answer, from the host.
+
+    The normal stop is tried first and, when it goes through, is all that happens. When it fails
+    (exec does not answer), a backend that can give the machine more memory does (`Backend.relieve`)
+    and exec is awaited for EXEC_WAIT_S: a runner that answers is stopped normally, which leaves
+    the run's working tree readable. Otherwise the machine is halted as the host's time cap halts it
+    (`hostcap.halt_machine`) and the run is recorded final, `stopped`, `ended_by` `org stop --force`.
+    Says which way the run ended; a halt that fails is raised and leaves the record as it was.
+    """
+    rec = ledger.run(run_id)
+    if rec.get("machine_removed_at") or rec.get("state") == "queued":
+        return stop(ledger, run_id)
+    if rec.get("final"):
+        raise DispatchError("%s has ended already (%s)" % (run_id, rec.get("state")))
+    try:
+        return _signal_stop(ledger, rec)
+    except TransportError as first:
+        cause = str(first)
+    log("the runner of %s did not answer (%s)" % (run_id, cause))
+    cfg = ledger.config()
+    machine = rec["machine"]
+    try:
+        raised = backends.get(cfg, machine.get("kind") or "").relieve(machine, cfg)
+    except (BackendError, TransportError, OSError) as e:
+        raised = None
+        log("memory could not be raised: %s" % str(e)[:200])
+    if raised:
+        log("%s; waiting up to %ds for it to answer" % (raised, EXEC_WAIT_S))
+        tr, end = for_machine(machine, cfg), time.monotonic() + EXEC_WAIT_S
+        while True:
+            try:
+                if tr.run("true", timeout=min(10, max(1.0, end - time.monotonic())), check=False).returncode == 0:
+                    return "%s; the runner answered: %s" % (raised, _signal_stop(ledger, rec))
+            except TransportError:
+                pass
+            if time.monotonic() >= end:
+                break
+            time.sleep(1)
+        log("it did not answer within %ds" % EXEC_WAIT_S)
+    # Halting loses what the machine alone holds (uncommitted work). Copy what can still be read first.
+    try:
+        sync.sync_run(ledger, run_id, timeout=FORCE_SYNC_S, slices=2)
+    except Exception:  # noqa: BLE001  (a machine that does not answer is the reason we are here)
+        pass
+    with ledger.run_lock(run_id, wait=5) as held:
+        if not held:
+            raise DispatchError("%s is being synced or its machine removed by another process; try again in a moment" % run_id)
+        rec = ledger.run(run_id)
+        if rec.get("final") or rec.get("machine_removed_at"):
+            return "%s ended meanwhile (%s)" % (run_id, rec.get("state"))
+        try:
+            said = hostcap.halt_machine(ledger, run_id, rec, cfg)
+        except (BackendError, TransportError, OSError) as e:
+            raise DispatchError("%s could not be halted from the host: %s" % (run_id, str(e)[:300]))
+        error = "the runner did not answer `org stop` (%s), so `org stop --force` ended it from the host (%s)" % (cause[:200], said[:200])
+        rec.update(state="stopped", final=True, finished_at=now(), ended_by=hostcap.FORCED_BY, error=error, alive=False)
+        ledger.save_run(run_id, rec)
+    return "%s was ended from the host: %s" % (run_id, error)
 
 
 # Lays facts, read as JSON from stdin, over those in a run's job.json. Written whole or not at all.

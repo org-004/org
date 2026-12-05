@@ -86,6 +86,12 @@ class Backend:
         the runner's session through the machine's transport instead)."""
         return None
 
+    def relieve(self, machine: dict, cfg: dict) -> Optional[str]:
+        """Give a machine that has stopped answering more memory, if this kind has any to give, so
+        that the runner can be reached and stopped normally (`org stop --force`). Says what was
+        done, or None when nothing was."""
+        return None
+
     def before_resume(self, machine: dict, cfg: dict) -> None:
         """Anything a machine needs before its runner is restarted."""
 

@@ -133,6 +133,22 @@ def slot_count(cfg: dict) -> Optional[int]:
         return None
 
 
+def machine_free_mib() -> Optional[int]:
+    """The memory this machine could give out now (MemAvailable), in whole MiB, or None where nothing says."""
+    try:
+        with open(os.environ.get("ORG_MEMINFO") or "/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+RELIEF_MAX_MIB = 2048  # the most `relieve` adds to a container's limit
+RELIEF_KEEP_MIB = 512  # what it leaves free on the host after that
+
+
 def memory_limit(cfg: dict, mem_total_mib: Optional[int] = None, node: Optional[str] = None) -> Optional[str]:
     """The hard memory limit an engineer's container gets, as Incus writes one, or None for no limit.
 
@@ -389,6 +405,27 @@ class IncusBackend(Backend):
             return "%s was already %s" % (Incus.at(remote, name), str(info.get("status") or "not running").lower())
         Incus.stop(name, remote)
         return "stopped %s" % Incus.at(remote, name)
+
+    def relieve(self, machine: dict, cfg: dict) -> Optional[str]:
+        """Raise the container's memory limit by up to RELIEF_MAX_MIB, as a manager does by hand with
+        `incus config set <name> limits.memory`: a container thrashing at its limit does not answer
+        `incus exec`, and with more room it does. Only for a container on this machine, whose free
+        memory is known, and only by what it can spare beyond RELIEF_KEEP_MIB (at least 256 MiB)."""
+        name, remote = self._own(cfg, machine["name"]), machine.get("remote")
+        if remote:
+            return None  # the free memory of another machine is not known from here
+        info = Incus.info(name)
+        if info is None or info.get("status") != "Running":
+            return None
+        have = size_mib((info.get("expanded_config") or {}).get("limits.memory"))
+        free = machine_free_mib()
+        if not have or free is None:
+            return None
+        more = min(RELIEF_MAX_MIB, free - RELIEF_KEEP_MIB)
+        if more < 256:
+            return None
+        Incus.set_config(name, "limits.memory", "%dMiB" % (have + more))
+        return "limits.memory of %s raised from %d MiB to %d MiB" % (name, have, have + more)
 
     def before_resume(self, machine: dict, cfg: dict) -> None:
         # After this machine restarts, a run's container is stopped and its memory is empty.
