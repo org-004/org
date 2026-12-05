@@ -69,7 +69,6 @@ class StopForce(HostCapCase):
         self.assertEqual(code, 1)
         self.assertEqual(out, "")
         self.assertEqual(len(err.strip().splitlines()), 1, err)
-        print("$ org stop %s\n%s" % (RUN, err.strip()))
         self.assertIn("did not answer", err)
         self.assertIn("no answer within 1s", err)
         self.assertIn("org stop --force %s" % RUN, err)
@@ -79,7 +78,6 @@ class StopForce(HostCapCase):
     def test_force_halts_a_container_that_does_not_answer_and_records_the_run_stopped(self):
         name, _ = self.stuck(memory=None)  # no limit to raise
         code, out, err = self.cli(force=True)
-        print("$ org stop --force %s\n%s%s" % (RUN, err, out.strip()))
         self.assertEqual(code, 0, err)
         rec = self.ledger.run(RUN)
         self.assertEqual((rec["state"], rec["final"], rec["ended_by"]), ("stopped", True, "org stop --force"))
