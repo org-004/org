@@ -16,7 +16,7 @@ page that can approve and stop.
   its manager's turns. It reads again once a minute.
 - **KPIs** are read from `org_kpis` (one row a KPI: program, name, unit, which way is better,
   description, series) and `org_kpi_points` (one row a value: when, series, value, run, note).
-  Until those tables exist, or a program has no row there, its view says no KPI is computed. `org` writes both (org/kpi.py): projects' KPIs from the commands in their `kpi/kpis.json`, platform's from its ledger, one value a UTC day (`computed` "day", drawn as columns). A point that is a commit's shows its short sha in the tooltip and the table.
+  Until those tables exist, or a program has no row there, its view says no KPI is computed. `org` writes both (org/kpi.py): projects' KPIs from the commands in their `kpi/kpis.json`, platform's from its ledger, one value a UTC day (`computed` "day", drawn as columns). A point that is a commit's shows its short sha in the tooltip and the table. A dashed series is a reference such as a floor: it is drawn flat across the chart at its latest value, and its earlier values are in the table only.
 - **Who sees it.** Anyone. `read-policy.sql` is what they may read: the `dash_*` views, one a
   table, with the columns the page shows and IPv4 addresses in written text replaced. The tables
   themselves, the per-call and per-sample tables (`org_calls`, `org_samples`) and the transcripts
