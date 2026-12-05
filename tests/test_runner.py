@@ -62,7 +62,7 @@ class RunnerCase(unittest.TestCase):
             "run_id": "001-test-r1", "spec_id": "001-test", "spec_sha": sha256_bytes(SPEC.encode()), "title": "Test spec",
             "model": "fable", "effort": "high", "delivery": "none", "caps": caps or {}, "acceptance_ids": list(acceptance),
             "budget": {}, "pricing": {}, "history": {},
-            "engineer": dict({"retry_backoff_s": 0.02, "max_turn_retries": 2, "limit_pad_s": 0.2, "report_reserve_usd": 0.2}, **(engineer or {})),
+            "engineer": dict({"retry_backoff_s": 0.02, "max_turn_retries": 2, "limit_pad_s": 0.2, "limit_default_wait_s": 0.5, "report_reserve_usd": 0.2}, **(engineer or {})),
             "claude_bin": str(FAKE), "workspace": str(self.tmp / "work"),
         }
         job.update(extra)
