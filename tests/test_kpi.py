@@ -21,9 +21,9 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
-from org import cli, dispatch, doctor, kpi, store  # noqa: E402
+from org import cli, dispatch, doctor, kpi, power, store  # noqa: E402
 from org.util import write_json  # noqa: E402
-from test_incus import IncusCase  # noqa: E402
+from test_incus import TEMPLATE, IncusCase  # noqa: E402
 from test_store import FAKE_PSQL, URL  # noqa: E402
 
 COUNT = r'''import json, os, sys
@@ -256,14 +256,10 @@ class Sharing(KpiCase):
     def queue_a_run(self):
         self.ledger.save_run("001-x-r1", {"state": "queued", "spec_id": "001-x"})
 
-    def test_a_job_holds_a_slot_and_waits_while_a_run_is_queued(self):
+    def test_a_cheap_job_holds_a_slot_and_starts_while_a_run_is_queued(self):
         self.queue_a_run()
         kpi.step(self.ledger, self.log, wait=True)
-        self.assertIsNone(kpi.load_state(self.ledger)["job"])  # due, but a run waits: nothing starts
-        self.assertEqual(self.calls(), [])
-        self.ledger.run_dir("001-x-r1").joinpath("run.json").unlink()
-        kpi.step(self.ledger, self.log, wait=True)
-        job = kpi.load_state(self.ledger)["job"]
+        job = kpi.load_state(self.ledger)["job"]  # due and cheap: it takes the free slot, the queued run or not
         self.assertEqual(job["machine"]["node"], "vm")
         self.assertEqual(dispatch.node_load(self.ledger), {("incus", "vm"): 1})
         self.drive()
@@ -308,6 +304,204 @@ class Sharing(KpiCase):
             t += 21
             time.sleep(0.1)
         self.fail("not reached: %s" % "\n".join(self.said))
+
+
+class Priority(KpiCase):
+    """A cheap job, or one that has waited over kpi.max_wait_s, takes the next slot that frees on its
+    node, ahead of a queued run; the dispatcher leaves the slot to it."""
+    H = 3600
+
+    def setUp(self):
+        super().setUp()
+        self.n = 0
+
+    def occupy(self, node="vm"):
+        self.n += 1
+        run_id = "00%d-held-r1" % self.n
+        self.ledger.save_run(run_id, {"state": "executing", "spec_id": run_id[:-3], "machine": {"kind": "incus", "name": "m" + run_id, "node": node}})
+        return run_id
+
+    def release(self, run_id):
+        rec = self.ledger.run(run_id)
+        rec.update(state="done", final=True)
+        self.ledger.save_run(run_id, rec)
+
+    def queue_real_run(self, title="Queued"):
+        run_id, rec = dispatch.dispatch(self.ledger, self.approved(title), log=lambda m: None)
+        self.assertEqual(rec["state"], "queued", rec)
+        return run_id
+
+    def pending(self):
+        return [p for r in kpi.load_state(self.ledger)["repos"].values() for p in r["pending"]]
+
+    def only_slow(self):
+        """Keep the long KPI's pending item alone: the cheap ones due beside it are not what is tried."""
+        with kpi.locked(self.ledger):
+            st = kpi.load_state(self.ledger)
+            for r in st["repos"].values():
+                r["pending"] = [p for p in r["pending"] if p["kpi"] == "slow"]
+            write_json(kpi.state_path(self.ledger), st)
+
+    def long_pending(self, wait_h=0.0):
+        """A long item pending on a full node, waiting since `wait_h` hours before the returned time."""
+        self.drive()
+        self.write("kpi/kpis.json", manifest(slow=True))
+        self.write("bench/x", "1\n")
+        c1 = self.commit("a benchmark")
+        t = time.time() + 100
+        a, b = self.occupy(), self.occupy()
+        kpi.step(self.ledger, self.log, t=t - wait_h * self.H, wait=True)
+        self.only_slow()
+        self.assertEqual([(p["commit"], p["kpi"]) for p in self.pending()], [(c1, "slow")])
+        return c1, t, a, b
+
+    def test_a_cheap_job_takes_the_slot_that_frees_and_the_queued_run_is_placed_after_it(self):
+        a, b = self.occupy(), self.occupy()
+        kpi.step(self.ledger, self.log, wait=True)  # the commit is seen and due; the node is full
+        run_id = self.queue_real_run()
+        self.assertEqual(dispatch.pump(self.ledger), [])
+        self.assertIsNone(kpi.load_state(self.ledger)["job"], "the node is full: the job waits for a slot")
+        self.assertEqual(kpi.reserved(self.ledger), {("incus", "vm"): 1})
+        self.assertIn("no free slot on any node (vm 2/2; one held for a KPI measurement on vm)", self.ledger.run(run_id)["queue_reason"])
+        self.release(a)  # a slot frees
+        machine = {"kind": "incus", "name": "x"}
+        self.assertIsNone(dispatch.place(self.ledger, machine), "the dispatcher does not place a run into the slot a job is about to take")
+        self.assertEqual(dispatch.pump(self.ledger), [], "the run waits and the job starts in the same pump")
+        st = kpi.load_state(self.ledger)
+        self.assertEqual((st["job"]["machine"]["node"], st["job"]["long"]), ("vm", False))
+        self.assertEqual(self.ledger.run(run_id)["state"], "queued")
+        self.assertEqual(dispatch.node_load(self.ledger), {("incus", "vm"): 2}, "never beyond the node's two slots")
+        self.assertIsNone(kpi._free_slot(self.ledger, self.ledger.config()))
+        self.assertEqual(dispatch.pump(self.ledger), [], "while the job holds the slot the run stays queued")
+        self.drive()  # the job ends
+        self.assertIsNone(kpi.load_state(self.ledger)["job"])
+        self.assertEqual(dispatch.pump(self.ledger), [run_id], "the pump after the job ends places the run")
+        self.assertEqual(self.wait_final(run_id)["state"], "done")
+
+    def test_a_long_item_younger_than_max_wait_lets_the_run_go_first_and_a_running_long_job_stops_for_a_run(self):
+        c1, t, a, b = self.long_pending(wait_h=5.0)
+        run_id = self.queue_real_run()
+        self.release(a)
+        self.assertEqual(kpi.reserved(self.ledger), {}, "a long item that has not waited long holds no slot")
+        self.assertEqual(dispatch.pump(self.ledger), [run_id], "the run is placed first, as before")
+        self.assertIsNone(kpi.load_state(self.ledger)["job"])
+        self.release(b)
+        self.assertEqual(kpi.step(self.ledger, self.log, t=t, wait=True), "started")
+        job = kpi.load_state(self.ledger)["job"]
+        self.assertEqual((job["kpis"], job["long"], job.get("aged")), (["slow"], True, None))
+        self.ledger.save_run("009-y-r1", {"state": "queued", "spec_id": "009-y"})
+        self.assertEqual(kpi.step(self.ledger, self.log, t=t + 30, wait=True), "preempted")
+        self.assertEqual([(p["commit"], p["kpi"], p["tries"]) for p in self.pending()], [(c1, "slow", 0)])
+
+    def test_a_long_item_older_than_max_wait_takes_the_slot_and_is_not_stopped_for_a_run(self):
+        c1, t, a, b = self.long_pending(wait_h=7.0)
+        self.assertEqual(kpi.reserved(self.ledger, t=t), {("incus", "vm"): 1})
+        self.release(a)
+        self.ledger.save_run("009-y-r1", {"state": "queued", "spec_id": "009-y"})
+        self.assertEqual(kpi.step(self.ledger, self.log, t=t, wait=True), "started", "a run waits, and the aged job takes the slot")
+        job = kpi.load_state(self.ledger)["job"]
+        self.assertEqual((job["commit"], job["kpis"], job["long"], job["aged"]), (c1, ["slow"], True, True))
+        self.assertIsNone(kpi.step(self.ledger, self.log, t=t + 30, wait=True), "a run queued meanwhile does not stop it")
+        self.assertEqual(kpi.load_state(self.ledger)["job"]["id"], job["id"])
+        self.assertEqual(dispatch.node_load(self.ledger), {("incus", "vm"): 2})
+
+    def test_the_wait_of_a_long_kpi_is_kept_when_a_newer_commit_replaces_its_item(self):
+        c1, t, a, b = self.long_pending()  # due at t - 100 + ...: the clock of the wait starts here
+        t0 = t
+        self.write("bench/y", "2\n")
+        c2 = self.commit("more of it")
+        kpi.step(self.ledger, self.log, t=t0 + 5 * self.H, wait=True)
+        self.only_slow()
+        (item,) = self.pending()
+        self.assertEqual(item["commit"], c2)
+        self.assertGreater(item["added_at"], t0 + 4 * self.H)
+        self.assertLess(item["wait_from"], t0 + 100, "the item that supersedes inherits the start of the wait")
+        self.release(a)
+        self.ledger.save_run("009-y-r1", {"state": "queued", "spec_id": "009-y"})
+        self.assertEqual(kpi.step(self.ledger, self.log, t=t0 + 7 * self.H, wait=True), "started", "7 h waited, not 2")
+        job = kpi.load_state(self.ledger)["job"]
+        self.assertEqual((job["commit"], job["aged"]), (c2, True))
+
+    def test_a_stopped_long_job_keeps_the_start_of_its_wait(self):
+        c1, t, a, b = self.long_pending(wait_h=2.0)
+        started = self.pending()[0]["wait_from"]
+        self.release(a)
+        self.assertEqual(kpi.step(self.ledger, self.log, t=t, wait=True), "started")
+        self.ledger.save_run("009-y-r1", {"state": "queued", "spec_id": "009-y"})
+        self.assertEqual(kpi.step(self.ledger, self.log, t=t + 30, wait=True), "preempted")
+        self.assertEqual(self.pending()[0]["wait_from"], started)
+        self.assertEqual(kpi.oldest_wait(self.ledger, t + 60)[1:], ("acme", "slow"))
+        self.assertAlmostEqual(kpi.oldest_wait(self.ledger, t + 60)[0], 2 * self.H + 60, delta=5)
+
+    def test_ls_says_how_long_the_oldest_pending_item_has_waited(self):
+        c1, t, a, b = self.long_pending(wait_h=3.0)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            cli.main(["--home", str(self.ledger.root), "kpi", "ls"])
+        self.assertRegex(out.getvalue(), r"Oldest measurement waiting: slow of acme, for 3h \d+m \(kpi.max_wait_s 6h")
+
+    def test_a_cheap_job_waiting_does_not_hold_back_a_run_that_another_node_can_take(self):
+        nodes = {"vm": {"slots": 1}, "w1": {"remote": "w1", "slots": 1, "memory_total": "8GiB"}}
+        box = self.root / ".remote-w1" / TEMPLATE
+        (box / "home").mkdir(parents=True)
+        (box / "state").write_text("stopped\n")
+        self.set_config(node="vm")
+        cfg = json.loads(self.ledger.config_path.read_text())
+        cfg["machines"]["incus"] = {"nodes": nodes}
+        write_json(self.ledger.config_path, cfg)
+        power._ready.clear()
+        a, b = self.occupy("vm"), self.occupy("w1")
+        kpi.step(self.ledger, self.log, wait=True)
+        run_id = self.queue_real_run()
+        self.assertEqual(dispatch.pump(self.ledger), [])
+        self.assertIsNone(kpi.load_state(self.ledger)["job"])
+        self.release(b)  # w1 frees; vm, the KPI node, is full
+        self.assertEqual(kpi.reserved(self.ledger), {("incus", "vm"): 1})
+        self.assertEqual(dispatch.pump(self.ledger), [run_id], "the run takes the other node in the same pump")
+        self.assertEqual(self.ledger.run(run_id)["machine"]["node"], "w1")
+        self.assertIsNone(kpi.load_state(self.ledger)["job"], "vm is still full: the cheap job waits for it")
+        self.assertEqual(len(self.pending()), 2)
+
+    def test_without_kpi_node_a_cheap_job_takes_the_first_slot_to_free_on_any_node(self):
+        nodes = {"vm": {"slots": 1}, "w1": {"remote": "w1", "slots": 1, "memory_total": "8GiB"}}
+        box = self.root / ".remote-w1" / TEMPLATE
+        (box / "home").mkdir(parents=True)
+        (box / "state").write_text("stopped\n")
+        cfg = json.loads(self.ledger.config_path.read_text())
+        cfg["machines"]["incus"] = {"nodes": nodes}
+        write_json(self.ledger.config_path, cfg)
+        power._ready.clear()
+        a, b = self.occupy("vm"), self.occupy("w1")
+        kpi.step(self.ledger, self.log, wait=True)
+        self.assertIsNone(kpi.load_state(self.ledger)["job"])
+        self.assertEqual(kpi.reserved(self.ledger), {("incus", "vm"): 1, ("incus", "w1"): 1}, "the first to free is taken")
+        self.release(b)
+        self.assertEqual(kpi.reserved(self.ledger), {("incus", "w1"): 1})
+        self.assertEqual(kpi.step(self.ledger, self.log, wait=True), "started")
+        self.assertEqual(kpi.load_state(self.ledger)["job"]["machine"]["node"], "w1")
+        self.assertEqual(dispatch.node_load(self.ledger), {("incus", "vm"): 1, ("incus", "w1"): 1})
+
+    def test_the_slot_a_job_freed_is_offered_to_a_queued_run_before_the_next_cheap_job(self):
+        self.write("src/b.py", "x\n")
+        self.commit("two")  # two cheap jobs, one after the other
+        self.occupy()
+        kpi.step(self.ledger, self.log, wait=True)
+        self.assertIsNotNone(kpi.load_state(self.ledger)["job"])
+        self.ledger.save_run("009-y-r1", {"state": "queued", "spec_id": "009-y"})
+        st = self.drive_job_end()
+        self.assertIsNone(st["job"])
+        self.assertEqual(kpi.reserved(self.ledger), {}, "for one pump the freed slot is the run's")
+        kpi.step(self.ledger, self.log, wait=True)  # the pump after: the dispatcher has had its turn
+        self.assertEqual(kpi.load_state(self.ledger).get("yield"), None)
+
+    def drive_job_end(self, seconds=30):
+        t, end = time.time(), time.time() + seconds
+        while time.time() < end:
+            if kpi.step(self.ledger, self.log, t=t, wait=True) in ("ended", "preempted"):
+                return kpi.load_state(self.ledger)
+            t += 21
+            time.sleep(0.1)
+        self.fail("the job did not end: %s" % "\n".join(self.said))
 
 
 class Backfill(KpiCase):

@@ -98,8 +98,9 @@ def place(ledger: Ledger, machine: dict) -> Optional[str]:
     if not nodes or (wanted and wanted not in nodes):
         return ""
     load = node_load(ledger)
+    held = kpi.reserved(ledger)  # a slot the next KPI job is about to take is not for a run
     free = sorted((load.get((kind, n), 0), n) for n in ([wanted] if wanted else sorted(nodes))
-                  if load.get((kind, n), 0) < int(nodes[n]["slots"]))
+                  if load.get((kind, n), 0) + held.get((kind, n), 0) < int(nodes[n]["slots"]))
     backend = backends.get(cfg, kind)
     for _, n in free:
         # A node that does not answer is passed over, and started if it can be: the run waits in
@@ -112,11 +113,11 @@ def place(ledger: Ledger, machine: dict) -> Optional[str]:
 
 def pool(ledger: Ledger) -> List[dict]:
     """Every node that has slots, with what is using them, for status."""
-    cfg, load, out = ledger.config(), node_load(ledger), []
+    cfg, load, out, held = ledger.config(), node_load(ledger), [], kpi.reserved(ledger)
     for kind, backend in sorted(backends.load(cfg).items()):
         for node, entry in sorted(backend.nodes(cfg).items()):
             out.append({"kind": kind, "node": node, "host": entry.get("host"), "slots": int(entry["slots"]),
-                        "used": load.get((kind, node), 0)})
+                        "used": load.get((kind, node), 0), **({"kpi_held": 1} if held.get((kind, node)) else {})})
     return out
 
 
@@ -386,6 +387,9 @@ def start(ledger: Ledger, run_id: str, log=print) -> dict:
             where = machine.get("wanted_node") or "any node"
             record["queue_reason"] = "no free slot on %s (%s)" % (
                 where, ", ".join("%s %d/%d" % (p["node"], p["used"], p["slots"]) for p in pool(ledger) if p["kind"] == machine["kind"]))
+            held = [n for (k, n) in kpi.reserved(ledger) if k == machine["kind"] and (not machine.get("wanted_node") or n == machine["wanted_node"])]
+            if held:
+                record["queue_reason"] = record["queue_reason"][:-1] + "; one held for a KPI measurement on %s)" % ", ".join(sorted(held))
             starting = backend.waking(ledger, cfg)
             if starting:
                 record["queue_reason"] += "; starting %s" % ", ".join(starting)
