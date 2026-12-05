@@ -24,7 +24,9 @@ module copies rows there; it never reads from it, and nothing in org depends on 
               org_samples    one row a measurement of a run's machine (about one a minute)
               org_calls      one row a model request of a run: its model and what it read
                              (input and cache tokens; output is known for a run, not a request)
-              org_heartbeat  one row a machine: when it last wrote, and which release
+              org_heartbeat  one row a machine: when it last wrote, which release, and `programs`,
+                             the keys `org program` lists then (the page's tabs: a program removed from
+                             the directives goes from the page within one pass, its rows staying)
               org_kpis       one row a program and KPI, from its project's newest kpi/kpis.json, and
                              platform's own three (org/kpi.py)
               org_kpi_points one row a project, KPI, series and commit measured (platform's: a UTC
@@ -76,7 +78,7 @@ ENV_NAME = "supabase.env"
 EVERY_S = 60.0
 HEARTBEAT_S = 600.0
 PSQL_TIMEOUT_S = 90
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 APPEND_LINES = 6000   # lines of machine.jsonl and events.jsonl read in one sync; what is left waits for the next
 MANY = 400            # rows in one insert statement
 
@@ -109,7 +111,8 @@ TABLES: Dict[str, Tuple[List[str], Dict[str, str]]] = {
     "org_calls": (["run_id", "message_id"], {"run_id": "text", "message_id": "text", "at": "timestamptz", "model": "text", "session_id": "text",
                                              "subagent": "boolean", "input_tokens": "bigint",
                                              "cache_read_tokens": "bigint", "cache_write_tokens": "bigint", "cache_write_1h_tokens": "bigint"}),
-    "org_heartbeat": (["machine"], {"machine": "text", "at": "timestamptz", "release": "text", "ledger": "text", "loop": "text"}),
+    "org_heartbeat": (["machine"], {"machine": "text", "at": "timestamptz", "release": "text", "ledger": "text", "loop": "text",
+                                       "programs": "jsonb"}),
     "org_kpis": (["program", "kpi"], {"program": "text", "kpi": "text", "ord": "integer", "tier": "text", "name": "text", "unit": "text",
                                       "better": "text", "description": "text", "series": "jsonb", "computed": "text", "project": "text",
                                       "repo": "text", "definition_commit": "text", "command": "jsonb", "paths": "jsonb",
@@ -459,6 +462,8 @@ def _clean(text: str, conn: Dict[str, str]) -> str:
 def sync(ledger: Ledger, t: Optional[float] = None) -> dict:
     """Send every row that changed since it was last sent, and the heartbeat when it is due.
     Returns {"sent": {table: n}, "heartbeat": bool}. Raises StoreError when the database refuses."""
+    from . import programs
+
     t = now() if t is None else t
     book = read_json(book_path(ledger), {}) or {}
     sent_before = book.get("rows") if isinstance(book.get("rows"), dict) else {}
@@ -478,16 +483,19 @@ def sync(ledger: Ledger, t: Optional[float] = None) -> dict:
     script.extend(more)
     counts.update(grown)
     changed = bool(marks or moved)
-    beat = changed or t - float(book.get("heartbeat_at") or 0) >= HEARTBEAT_S
+    # The programs `org program` lists now ride on the heartbeat; one that was added or removed is sent
+    # on this pass, not at the next ten-minute beat.
+    current = programs.keys(ledger)
+    beat = changed or current != book.get("programs") or t - float(book.get("heartbeat_at") or 0) >= HEARTBEAT_S
     if beat:
         script.append(upsert_sql("org_heartbeat", {"machine": socket.gethostname(), "at": t, "release": _release(), "ledger": str(ledger.root),
-                                                  "loop": _loop_line(ledger)}))
+                                                  "loop": _loop_line(ledger), "programs": current}))
     if not script:
         return {"sent": {}, "heartbeat": False}
     psql(ledger, "\n".join(script) + "\n")
     _state["schema"] = True
     book.update(schema=SCHEMA_VERSION, rows=dict(sent_before, **marks), offsets=dict(offsets, **moved),
-                heartbeat_at=t if beat else book.get("heartbeat_at"), last_ok_at=t, last_error=None)
+                heartbeat_at=t if beat else book.get("heartbeat_at"), programs=current if beat else book.get("programs"), last_ok_at=t, last_error=None)
     write_json(book_path(ledger), book)
     return {"sent": counts, "heartbeat": beat}
 
