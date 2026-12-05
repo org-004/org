@@ -287,8 +287,12 @@ class TheCap(AuditCase):
         text = board.scoreboard_md(self.ledger, self.now)
         self.assertIn("- The spend audit, off the top and in no program's row: 1 started in this window, costing $3.25; its cap $10.00", text)
         self.assertIn("- Manager turns started in this window: 0, costing $0.00.", text)
-        rows = [r for r in text.splitlines() if "graph.md" in r or r.startswith("| (no program)")]
+        shares = text.split("## Spend by tier")[0]
+        rows = [r for r in shares.splitlines() if "graph.md" in r or r.startswith("| (no program)")]
         self.assertEqual(len(rows), 2, rows)
+        for r in text.splitlines():
+            if "graph.md" in r:
+                self.assertNotIn("3.25", r)
         for r in rows:
             self.assertNotIn("3.25", r)
         used = programs.usage(self.ledger, self.now)

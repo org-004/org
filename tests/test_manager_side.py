@@ -115,6 +115,19 @@ class SpecChecks(unittest.TestCase):
             errors, _ = spec.check(text)
             self.assertTrue(any(expected in e for e in errors), "%r not reported in %r" % (expected, errors))
 
+    def test_tier_is_a_known_header_of_p0_p1_or_p2_and_may_be_left_out(self):
+        errors, warnings = spec.check(GOOD)
+        self.assertEqual((errors, [w for w in warnings if "tier" in w]), ([], []))
+        for given in ("P0", "P1", "P2", "p1", "p2"):
+            text = GOOD.replace("delivery: merge", "delivery: merge\ntier: " + given)
+            errors, warnings = spec.check(text)
+            self.assertEqual(errors, [], given)
+            self.assertFalse(any("tier" in w for w in warnings), (given, warnings))
+            self.assertEqual(spec.parse(text)[0]["tier"], given.upper())
+        for given in ("P3", "high", "0"):
+            errors, _ = spec.check(GOOD.replace("delivery: merge", "delivery: merge\ntier: " + given))
+            self.assertTrue(any("tier must be one of P0, P1, P2" in e for e in errors), (given, errors))
+
     def test_a_repo_must_be_reachable_from_the_engineers_machine(self):
         local_path = GOOD.replace("repos: acme/web, acme/api", "repos: /Users/me/src/acme-web")
         errors, _ = spec.check(local_path, default_machine="incus")

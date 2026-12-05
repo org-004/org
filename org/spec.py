@@ -75,7 +75,10 @@ FORECAST_CAPS = {"expect_usd": "max_cost_usd", "expect_hours": "max_hours"}
 # No `pr`: pull requests are not used. An engineer lands its own work (`merge`), or pushes a
 # branch and stops (`branch`) when the person wants to look before anything reaches main.
 ENUMS = {"delivery": {"branch", "merge", "none"}, "effort": {"low", "medium", "high", "xhigh", "max"}}
-KNOWN_KEYS = {"title", "program", "project", "library", "repos", "delivery", "machine", "model", "effort", "after"} | NUMBER_KEYS
+# `tier` is the objective tier of directives/objectives.md that a task serves. `org` does not
+# enforce tiers: the scoreboard reports a program's spend by tier. Upper-cased when read.
+TIERS = ("P0", "P1", "P2")
+KNOWN_KEYS = {"title", "program", "project", "library", "repos", "delivery", "machine", "model", "effort", "after", "tier"} | NUMBER_KEYS
 
 REQUIRED_SECTIONS = ["Intent", "Requirements", "Acceptance criteria"]
 ADVISED_SECTIONS = ["Context", "Out of scope", "Constraints", "Alternatives considered"]
@@ -112,6 +115,8 @@ def parse(text: str) -> Tuple[Dict[str, object], str]:
                     meta[key] = float(raw)
                 except ValueError:
                     meta[key] = raw  # reported by check()
+        elif key == "tier" and raw:
+            meta[key] = raw.upper()
         elif raw:
             meta[key] = raw
     return meta, text[m.end():]
@@ -160,6 +165,8 @@ def check(text: str, default_machine: str = "incus", owner: str = "") -> Tuple[L
     for key, allowed in ENUMS.items():
         if key in meta and meta[key] not in allowed:
             errors.append("header: %s must be one of %s" % (key, ", ".join(sorted(allowed))))
+    if "tier" in meta and str(meta["tier"]).upper() not in TIERS:
+        errors.append("header: tier must be one of %s (or left out), got %r" % (", ".join(TIERS), meta["tier"]))
     for key in meta:
         if key not in KNOWN_KEYS:
             warnings.append("header: unknown key %r is ignored" % key)

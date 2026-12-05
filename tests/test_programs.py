@@ -91,9 +91,9 @@ class Case(unittest.TestCase):
         write_json(self.ledger.budget_path, {"weekly": {"at": self.t - 60, "utilization": 0.1, "resets_at": self.start + programs.WEEK_S}})
         self.n = 0
 
-    def spec(self, program, expect=30.0, cap=40):
+    def spec(self, program, expect=30.0, cap=40, tier=""):
         text = GOOD.replace("max_cost_usd: 40", "max_cost_usd: %g" % max(cap, expect or 0))
-        head = ("program: %s\n" % program if program else "") + ("expect_usd: %g\n" % expect if expect else "")
+        head = ("program: %s\n" % program if program else "") + ("expect_usd: %g\n" % expect if expect else "") + ("tier: %s\n" % tier if tier else "")
         spec_id = spec.new_draft(self.ledger, "Work %d" % self.n, "acme")
         self.n += 1
         self.ledger.draft_path(spec_id).write_text(text.replace("project: acme\n", head + "project: acme\n"))
@@ -112,9 +112,9 @@ class Case(unittest.TestCase):
                 table.write_text(kept)
         return spec_id
 
-    def run_of(self, program, state="queued", began=None, ended=None, cost=None, expect=30.0, cap=40, created=None):
+    def run_of(self, program, state="queued", began=None, ended=None, cost=None, expect=30.0, cap=40, created=None, tier=""):
         """A run record written by hand, with the status.json a sync would have mirrored."""
-        spec_id = self.spec(program, expect, cap)
+        spec_id = self.spec(program, expect, cap, tier)
         run_id = self.ledger.next_run_id(spec_id)
         rec = {"run_id": run_id, "spec_id": spec_id, "state": state, "created_at": created or self.t - 100 + self.n,
                "machine": {"kind": "incus", "name": "m-" + run_id}}

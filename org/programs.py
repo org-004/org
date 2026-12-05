@@ -31,7 +31,7 @@ import re
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from . import budget
+from . import budget, spec
 from .ledger import Ledger
 from .runner import TERMINAL_STATES
 from .util import now, read_json, read_text, slugify
@@ -163,6 +163,12 @@ def _forecast_usd(header: dict) -> float:
     return 0.0
 
 
+def tier_of(header: dict) -> str:
+    """The tier a task's header names, upper-case: "P0", "P1", "P2", or "" for none (or an unknown one)."""
+    tier = str((header or {}).get("tier") or "").strip().upper()
+    return tier if tier in spec.TIERS else ""
+
+
 def _run_row(ledger: Ledger, run_id: str, rec: dict, win: dict, t: float) -> Optional[dict]:
     """What one run adds to its program in this window; None for a run that adds nothing."""
     state = rec.get("state")
@@ -188,7 +194,8 @@ def _run_row(ledger: Ledger, run_id: str, rec: dict, win: dict, t: float) -> Opt
     header = (ledger.spec_meta(rec.get("spec_id") or "") or {}).get("header") or {}
     committed = spent if terminal else (max(spent, _forecast_usd(header)) if began >= win["start"] else 0.0)
     hours = max(0.0, min(until, win["end"]) - max(began, win["start"])) / 3600.0
-    return {"spent_usd": spent, "committed_usd": committed, "slot_hours": hours, "running": 0 if terminal else 1}
+    return {"spent_usd": spent, "committed_usd": committed, "slot_hours": hours, "running": 0 if terminal else 1,
+            "tier": tier_of(header)}
 
 
 def usage(ledger: Ledger, t: Optional[float] = None, win: Optional[dict] = None) -> dict:
@@ -198,6 +205,7 @@ def usage(ledger: Ledger, t: Optional[float] = None, win: Optional[dict] = None)
     {"window": {...}, "window_usd": $ | None, "window_slot_hours": h, "problems": [...],
      "programs": [{"key", "name", "usd_share", "slot_share", "share_usd": $ | None, "share_slot_hours": h,
                    "runs_usd", "turns_usd", "spent_usd", "committed_usd", "slot_hours",
+                   "tiers": {"P0" | "P1" | "P2" | "": {"spent_usd", "forecast_usd" held for runs in flight}},
                    "running", "queued", "held", "standing": used fraction of its share | None}],
      "unassigned": the same counts for work that names no program (no shares)}
 
@@ -213,6 +221,7 @@ def usage(ledger: Ledger, t: Optional[float] = None, win: Optional[dict] = None)
         return {"key": key, "name": name, "usd_share": usd_share, "slot_share": slot_share,
                 "share_usd": (usd_share * total_usd) if (usd_share is not None and total_usd is not None) else None,
                 "share_slot_hours": (slot_share * total_hours) if slot_share is not None else None,
+                "tiers": {tier: {"spent_usd": 0.0, "forecast_usd": 0.0} for tier in spec.TIERS + ("",)},
                 "runs_usd": 0.0, "turns_usd": 0.0, "spent_usd": 0.0, "committed_usd": 0.0, "slot_hours": 0.0,
                 "running": 0, "queued": 0, "held": 0, "standing": None}
 
@@ -240,6 +249,8 @@ def usage(ledger: Ledger, t: Optional[float] = None, win: Optional[dict] = None)
             continue
         row["runs_usd"] += got["spent_usd"]
         row["committed_usd"] += got["committed_usd"]
+        row["tiers"][got["tier"]]["spent_usd"] += got["spent_usd"]
+        row["tiers"][got["tier"]]["forecast_usd"] += got["committed_usd"] - got["spent_usd"]
         row["slot_hours"] += got["slot_hours"]
         row["running"] += got["running"]
     for entry in _sessions(ledger):
