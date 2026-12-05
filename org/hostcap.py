@@ -57,6 +57,7 @@ KILL_AFTER_MIN = 5  # host_cap.kill_after_min: how long after asking the host wa
 CONFIRM_S = 60  # how long a run must stay past its cap and grace, over two checks, before it is asked
 SYNC_TIMEOUT_S = 30  # how long a fresh sync of a run past its cap may take
 BY = "host_cap"  # the record's `ended_by` for a run ended here
+FORCED_BY = "org stop --force"  # the `ended_by` of a run the manager ended from the host (dispatch.stop_force)
 
 
 def settings(cfg: dict) -> Tuple[float, float]:
@@ -212,15 +213,9 @@ def _ask(ledger: Ledger, run_id: str) -> str:
 
 def _force(ledger: Ledger, run_id: str, rec: dict, mark: dict, seen: dict, t: float, log) -> bool:
     """End a run that did not stop when asked: halt its machine from outside and write its end."""
-    from . import dispatch
-
     cfg = ledger.config()
-    machine = rec["machine"]
-    dispatch._keep_runner_log(ledger, run_id, rec, cfg)  # while it can still be read; passes over any failure
     try:
-        said = backends.get(cfg, machine.get("kind") or "").halt(machine, cfg)
-        if said is None:
-            said = _kill_session(rec, cfg)
+        said = halt_machine(ledger, run_id, rec, cfg)
     except (BackendError, TransportError, OSError) as e:
         mark["halt_error"] = {"error": str(e)[:400], "at": t}
         rec[BY] = mark
@@ -238,6 +233,19 @@ def _force(ledger: Ledger, run_id: str, rec: dict, mark: dict, seen: dict, t: fl
     ledger.save_run(run_id, rec)
     log("%s: ended from the host as %s: %s" % (run_id, state, error))
     return True
+
+
+def halt_machine(ledger: Ledger, run_id: str, rec: dict, cfg: dict) -> str:
+    """End a run from outside, without the runner: keep the tail of its runner.log while the machine
+    can be read, then have the backend halt the machine, or kill the runner's session through the
+    transport where the backend has no halt. Says what was done; raises what the backend raises.
+    Writes nothing on the record: the caller says how the run ended."""
+    from . import dispatch
+
+    machine = rec["machine"]
+    dispatch._keep_runner_log(ledger, run_id, rec, cfg)  # while it can still be read; passes over any failure
+    said = backends.get(cfg, machine.get("kind") or "").halt(machine, cfg)
+    return _kill_session(rec, cfg) if said is None else said
 
 
 def _kill_session(rec: dict, cfg: dict) -> str:

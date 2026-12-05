@@ -181,7 +181,7 @@ def run_view(ledger: Ledger, run_id: str, rate: Optional[float]) -> dict:
     rec = ledger.run(run_id)
     st = read_json(ledger.mirror_dir(run_id) / "status.json") or {}
     state = st.get("state") or rec.get("state") or "dispatched"
-    forced = rec.get("ended_by") == hostcap.BY  # ended from the host: its status.json is as the runner last wrote it
+    forced = rec.get("ended_by") in (hostcap.BY, hostcap.FORCED_BY)  # ended from the host: its status.json is as the runner last wrote it
     if forced:
         state = rec.get("state") or "failed"
     terminal = state in TERMINAL_STATES
