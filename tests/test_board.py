@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
-from org import board, cli, programs, pumpd, spec  # noqa: E402
+from org import board, cli, manager, programs, pumpd, spec  # noqa: E402
 from org.util import write_json, write_text  # noqa: E402
 from test_manager_side import GOOD  # noqa: E402
 from test_programs import HOUR, Case  # noqa: E402
@@ -100,6 +100,52 @@ class Scoreboard(Case):
         self.assertIn("| platform | 2 | 1 | 0 | 1 | 1.00× | — |", text)
         self.assertIn("- Slot-hours used in this window: 3.0 of the window's 672.", text)
         self.assertIn("- Manager turns started in this window: 0, costing $0.00.", text)
+
+    def tier_world(self):
+        """Platform: P0 runs of $10.004 and $5.004 (one written "p0"), P1 $7.255, no tier $3.336, a P1 run in flight (spent $2,
+        forecast $30), a manager turn of $1.114, and a P0 run of $99 that began before the window. Rover-cell: one P1 run."""
+        def ran(program, tier, cost, ended=True, began=None):
+            began = self.t - HOUR if began is None else began
+            state = "done" if ended else "executing"
+            run_id = self.run_of(program, state, began=began, ended=(began + 600) if ended else None, cost=cost, tier=tier)
+            write_json(self.ledger.mirror_dir(run_id) / "status.json", {"state": state, "cost": {"usd": cost}})
+        ran("platform", "P0", 10.004)
+        ran("platform", "p0", 5.004)
+        ran("platform", "P1", 7.255)
+        ran("platform", "", 3.336)
+        ran("platform", "P1", 2.0, ended=False)
+        ran("platform", "P0", 99.0, began=self.start - 3 * HOUR)
+        ran("rover-cell", "P1", 20.0)
+        manager.record_session(self.ledger, "turn", None, 1.114, "a turn", at=self.t - 60, program="platform")
+
+    def spend_by_tier(self):
+        return board.scoreboard_md(self.ledger, self.t).split("## Spend by tier")[1].split("\n## ")[0]
+
+    def test_spend_by_tier_splits_a_programs_runs_by_the_tier_of_their_task(self):
+        self.tier_world()
+        row = self.row("platform")
+        self.assertEqual({k: round(v["spent_usd"], 3) for k, v in row["tiers"].items()}, {"P0": 15.008, "P1": 9.255, "P2": 0.0, "": 3.336})
+        self.assertEqual({k: round(v["forecast_usd"], 3) for k, v in row["tiers"].items()}, {"P0": 0.0, "P1": 28.0, "P2": 0.0, "": 0.0})
+        self.assertAlmostEqual(sum(v["spent_usd"] for v in row["tiers"].values()) + row["turns_usd"], row["spent_usd"])
+        section = self.spend_by_tier()
+        self.assertIn("| [rover-cell](programs/rover-cell/graph.md) | $0.00 | $20.00 | $0.00 | $0.00 | $0.00 | $20.00 | $0.00 | $0.00 | $0.00 | $0.00 |", section)
+        self.assertEqual(section.count("\n| [") , 4, "one row for each program that has a share, and none for the run before the window")
+        self.assertIn("| [platform](programs/platform/graph.md) | 15% | $28.71 |", board.scoreboard_md(self.ledger, self.t))
+
+    def test_spend_by_tier_adds_up_to_spent_as_shown_with_the_manager_turns_apart(self):
+        self.tier_world()
+        # 15.008 + 9.255 + 0 + 3.336 + 1.114 = 28.713, shown $28.71; the cells are apportioned so that they add up to it.
+        self.assertIn("| [platform](programs/platform/graph.md) | $15.01 | $9.25 | $0.00 | $3.34 | $1.11 | $28.71 | $0.00 | $28.00 | $0.00 | $0.00 |",
+                      self.spend_by_tier())
+
+    def test_the_graph_shows_a_tier_column_only_for_a_program_with_a_tiered_task(self):
+        self.tier_world()
+        text = board.graph_md(self.ledger, "platform")
+        self.assertIn("| Task | Tier | Status | Needs | Forecast | Took | Result |", text)
+        self.assertIn(" | P0 | done |", text)
+        self.assertIn(" | P1 | done |", board.graph_md(self.ledger, "rover-cell"))
+        self.run_of("layout-gen", "done", began=self.t - HOUR, ended=self.t - 60, cost=1.0)
+        self.assertIn("| Task | Status | Needs | Forecast | Took | Result |", board.graph_md(self.ledger, "layout-gen"))
 
     def test_write_replaces_only_what_changed_and_nothing_without_programs(self):
         changed = board.write(self.ledger, self.t)

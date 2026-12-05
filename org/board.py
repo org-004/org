@@ -67,7 +67,7 @@ def _first_sentence(text: str, limit: int = 220) -> str:
 def tasks(ledger: Ledger, key: str) -> List[dict]:
     """The tasks of program `key`, in the order of their ids:
 
-    {"id", "title", "status", "after": [spec ids], "expect_usd", "expect_hours", "spent_usd",
+    {"id", "title", "status", "tier": "P0" | "P1" | "P2" | "", "after": [spec ids], "expect_usd", "expect_hours", "spent_usd",
      "hours", "runs": [run ids], "result": a sentence or "", "draft": whether the desk holds its text}
 
     `status` is `planned` (a draft that is not approved), `approved` (approved, no run yet),
@@ -90,7 +90,7 @@ def tasks(ledger: Ledger, key: str) -> List[dict]:
             except LookupError:
                 continue
         task = {"id": spec_id, "title": str(header.get("title") or (meta or {}).get("title") or spec_id), "status": "planned",
-                "after": after, "expect_usd": header.get("expect_usd"), "expect_hours": header.get("expect_hours"),
+                "tier": programs.tier_of(header), "after": after, "expect_usd": header.get("expect_usd"), "expect_hours": header.get("expect_hours"),
                 "spent_usd": None, "hours": None, "runs": [], "result": "", "draft": ledger.draft_path(spec_id).exists()}
         if meta:
             task["status"] = "approved"
@@ -168,14 +168,16 @@ def graph_md(ledger: Ledger, key: str, name: str = "") -> str:
                 ids.add(dep)
             lines.append("  t%s --> t%s" % (dep.split("-", 1)[0], t["id"].split("-", 1)[0]))
     lines += ["  " + d for d in CLASS_DEFS]
-    lines += ["```", "", "| Task | Status | Needs | Forecast | Took | Result |", "|---|---|---|---|---|---|"]
+    # A column for the tier only once a task of the program has one: most do not.
+    tiered = any(t["tier"] for t in found)
+    lines += ["```", "", "| Task | %sStatus | Needs | Forecast | Took | Result |" % ("Tier | " if tiered else ""), "|---|%s---|---|---|---|---|" % ("---|" if tiered else "")]
     for t in found:
         number = t["id"].split("-", 1)[0]
         title = "[%s %s](../../drafts/%s.md)" % (number, _cell(t["title"]), t["id"]) if t["draft"] else "%s %s" % (number, _cell(t["title"]))
         forecast = " · ".join(x for x in (_usd(t["expect_usd"]) if t["expect_usd"] else "", _hours(t["expect_hours"]) if t["expect_hours"] else "") if x) or "—"
         took = "%s · %s" % (_usd(t["spent_usd"]), _hours(t["hours"])) if t["spent_usd"] is not None else "—"
         runs = (" (%d runs)" % len(t["runs"])) if len(t["runs"]) > 1 else ""
-        lines.append("| %s | %s%s | %s | %s | %s | %s |" % (title, t["status"], runs, ", ".join(d.split("-", 1)[0] for d in t["after"]) or "—",
+        lines.append("| %s | %s%s%s | %s | %s | %s | %s |" % (title, (t["tier"] or "—") + " | " if tiered else "", t["status"], runs, ", ".join(d.split("-", 1)[0] for d in t["after"]) or "—",
                                                            forecast, took, _cell(t["result"]) or "—"))
     return "\n".join(lines) + "\n"
 
@@ -228,6 +230,38 @@ def _ratios(ledger: Ledger, key: str, win: dict) -> dict:
     return out
 
 
+def _apportion(values: List[float], total: float) -> List[str]:
+    """`values`, which sum to `total`, as the strings `_usd` shows, rounded so that the shown cells add up to the
+    shown total (largest remainder), whether it is shown in cents or, from $100, in dollars."""
+    unit = 0.01 if abs(total) < 100 else 1.0
+    exact = [v / unit + 1e-9 for v in values]
+    cells = [int(x) for x in exact]
+    short = int(round(total / unit)) - sum(cells)
+    for i in sorted(range(len(exact)), key=lambda i: exact[i] - cells[i], reverse=True)[:max(0, short)]:
+        cells[i] += 1
+    return [_usd(c * unit) for c in cells]
+
+
+TIER_COLUMNS = [("P0", "P0"), ("P1", "P1"), ("P2", "P2"), ("", "no tier")]
+
+
+def _tier_section(used: dict) -> List[str]:
+    """"Spend by tier": each program's dollars of this window by the tier of the task whose run spent them,
+    its manager's turns (which have no tier), and what its runs in flight are still forecast to spend."""
+    lines = ["", "## Spend by tier", "",
+             "Dollars spent in this window, counted as in \"Shares against use\": a run in the window it began in, by the `tier` header of its task. "
+             "The tiers and the manager's turns add up to Spent. `org` does not enforce tiers.", "",
+             "| Program | %s | Manager turns | Spent | %s |" % (" | ".join(n for _, n in TIER_COLUMNS), " | ".join("Forecast held, %s" % n for _, n in TIER_COLUMNS)),
+             "|---|%s" % ("---|" * (len(TIER_COLUMNS) * 2 + 2))]
+    for p in used["programs"]:
+        if p["usd_share"] is None:
+            continue
+        cells = _apportion([p["tiers"][k]["spent_usd"] for k, _ in TIER_COLUMNS] + [p["turns_usd"]], p["spent_usd"])
+        held = [_usd(max(0.0, p["tiers"][k]["forecast_usd"])) for k, _ in TIER_COLUMNS]
+        lines.append("| [%s](programs/%s/graph.md) | %s | %s | %s |" % (p["key"], p["key"], " | ".join(cells), _usd(p["spent_usd"]), " | ".join(held)))
+    return lines
+
+
 def scoreboard_md(ledger: Ledger, t: Optional[float] = None) -> str:
     """The text of `scoreboard.md`."""
     from . import loop
@@ -256,6 +290,7 @@ def scoreboard_md(ledger: Ledger, t: Optional[float] = None) -> str:
         lines.append("| %s | %s | %s | %s | %s | %s | %s | %d | %d | %d |" % (
             link, share, _usd(p["spent_usd"]), of, _usd(max(0.0, p["committed_usd"] - p["spent_usd"])), _usd(p["turns_usd"]), hours,
             p["running"], p["queued"], p["held"]))
+    lines += _tier_section(used)
     lines += ["", "## Measures", "", "As each program's plan states it (`programs/<program>/program.md`, the line that begins \"Measure:\").", "",
               "| Program | Measure |", "|---|---|"]
     for p in used["programs"]:
