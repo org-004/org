@@ -294,12 +294,19 @@ function chart(k, width, band) {
       }
       continue;
     }
+    const last = s.points[s.points.length - 1];
+    // A dashed series is a reference, such as a floor: drawn flat across the chart at its latest
+    // value, so a change of it does not read as movement of the measure. Its history is in the table.
+    if (s.dashed) {
+      marks.append(svg("path", { d: "M" + m.l + "," + y(last.value) + "H" + x(now), class: "line " + cls + " dashed" }));
+      ends.push({ y: y(last.value), text: fmt(last.value, k.unit), at: x(now) });
+      continue;
+    }
     let d = "M" + x(s.points[0].t) + "," + y(s.points[0].value);
     for (const p of s.points.slice(1)) d += "H" + x(p.t) + "V" + y(p.value);
     d += "H" + x(now);
-    marks.append(svg("path", { d, class: "line " + cls + (s.dashed ? " dashed" : "") }));
+    marks.append(svg("path", { d, class: "line " + cls }));
     for (const p of s.points) marks.append(svg("circle", { cx: x(p.t), cy: y(p.value), r: 4, class: "dot " + cls }));
-    const last = s.points[s.points.length - 1];
     ends.push({ y: y(last.value), text: fmt(last.value, k.unit), at: x(now) });
   }
   root.append(marks);
@@ -310,7 +317,8 @@ function chart(k, width, band) {
 
   // The hover layer: a hairline that snaps to the nearest time with a value, and one tooltip
   // that lists every series there.
-  const times = [...new Set(all.map((p) => p.t))].sort((a, b) => a - b);
+  const stops = k.series.filter((s) => k.columns || !s.dashed).flatMap((s) => s.points);
+  const times = [...new Set((stops.length ? stops : all).map((p) => p.t))].sort((a, b) => a - b);
   const cross = svg("line", { y1: m.t, y2: m.t + ih, class: "cross", visibility: "hidden" });
   const hit = svg("rect", { x: m.l, y: m.t, width: iw, height: ih, class: "hit" });
   root.append(cross, hit);
@@ -321,7 +329,7 @@ function chart(k, width, band) {
     const cx = k.columns ? x(t + DAY / 2) : x(t);
     cross.setAttribute("x1", cx); cross.setAttribute("x2", cx); cross.setAttribute("visibility", "visible");
     const rows = k.series.map((s) => {
-      const p = k.columns ? s.points.find((q) => q.t === t) : holds(s, t);
+      const p = k.columns ? s.points.find((q) => q.t === t) : s.dashed ? s.points[s.points.length - 1] : holds(s, t);
       const here = p && p.t === t;
       return el("div", { class: "tip-row" }, el("i", { class: "key s" + (s.i + 1) + (s.dashed ? " dashed" : "") }),
         el("b", null, p ? fmt(p.value, k.unit) : "—"), " ", el("span", { class: "muted" }, s.name),
@@ -380,7 +388,7 @@ function kpiCard(k, band) {
   const lt = latest(k);
   const figure = lt && el("div", { class: "kpi-figure" },
     el("span", { class: "kpi-value" }, fmt(lt.last.value, k.unit)),
-    el("span", { class: "muted" }, k.columns ? " on " + day(lt.last.t) : lt.moved ? "  from " + fmt(lt.first.value, k.unit) + " at run " + (lt.first.run || "?") + (lt.last.run ? ", now run " + lt.last.run : "") : lt.last.run ? "  at run " + lt.last.run : ""));
+    el("span", { class: "muted" }, k.columns ? " on " + day(lt.last.t) : lt.moved ? "  from " + fmt(lt.first.value, k.unit) + (lt.first.run ? " at run " + lt.first.run : lt.first.commit ? " at " + lt.first.commit : "") + (lt.last.run ? ", now run " + lt.last.run : lt.last.commit ? ", now " + lt.last.commit : "") : lt.last.run ? "  at run " + lt.last.run : ""));
   const legend = k.series.length > 1 && el("div", { class: "legend" }, k.series.map((s) => el("span", null, el("i", { class: "key s" + (s.i + 1) + (s.dashed ? " dashed" : "") }), s.name)));
   const table = has && el("details", { class: "kpi-table" }, el("summary", { class: "muted" }, "As a table"),
     el("table", null,
