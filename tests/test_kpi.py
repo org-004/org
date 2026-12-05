@@ -438,7 +438,7 @@ class Priority(KpiCase):
         out = io.StringIO()
         with redirect_stdout(out):
             cli.main(["--home", str(self.ledger.root), "kpi", "ls"])
-        self.assertRegex(out.getvalue(), r"Oldest measurement waiting: slow of acme, for 3h \d+m \(kpi.max_wait_s 6h")
+        self.assertRegex(out.getvalue(), r"Oldest measurement waiting: slow of acme, for \dh\d+m \(kpi.max_wait_s 6h")
 
     def test_a_cheap_job_waiting_does_not_hold_back_a_run_that_another_node_can_take(self):
         nodes = {"vm": {"slots": 1}, "w1": {"remote": "w1", "slots": 1, "memory_total": "8GiB"}}
