@@ -36,10 +36,27 @@ What this module does with it, as a step of the pump (`step`, guarded at the end
              printed to files the pump reads back. The container is deleted when the job ends.
   sharing    a job holds one engineer slot of its node (`dispatch.node_load` counts it), so no
              engineer is placed beside it beyond the node's slots and its node is not stopped under
-             it. A job starts only when no run waits for a slot and a slot is free. A long job is
-             stopped as soon as a run waits for a slot, and its KPIs wait for the next free moment without a try
-             counted; a cheap job (its timeouts together at most `kpi.cheap_s`) is left to finish. So
-             a queued engineer waits for one cheap measurement at most.
+             it. `kpi.node` names the node; unset, a cheap job takes the first slot to free on any
+             node of the pool (this machine's first; a remote node copies the engineers' template as
+             for a run). Which job takes a slot when, by what `priority_of` says of it:
+               cheap    its KPIs together at most `kpi.cheap_s` (a commit's long KPIs are a job of
+                        their own), not backfill: the next slot that frees on the node goes to it, a
+                        queued run or not. `reserved` is that slot as the dispatcher sees it: it
+                        places no run into it (the run's queue reason says "one held for a KPI
+                        measurement"), and queued runs may still take free slots on other nodes. The
+                        job ends in minutes, and the slot it frees is offered to a queued run first.
+               aged     a long or backfill item whose KPI has waited more than `kpi.max_wait_s`
+                        (21600 s): treated as a cheap one, and a job started so is not stopped for a
+                        queued run (its own timeout holds). The wait is the KPI's, from when the
+                        oldest unmeasured commit due for it was added (`wait_from`): the item that
+                        supersedes another inherits it, and one whose job was stopped keeps it. So a
+                        long job takes at most one slot per wait period.
+               other    a long job (its timeouts together over `kpi.cheap_s`) or backfill, younger
+                        than that: only when no run waits for a slot; a long job is stopped as soon
+                        as a run waits, and its KPIs wait for the next free moment without a try
+                        counted. A cheap job is left to finish: a queued engineer waits for one
+                        cheap measurement at most. `org kpi ls` says how long the oldest pending
+                        item has waited.
   trying     a command that exits other than 0, times out, or whose job cannot be set up is logged;
              the commit is tried once more, and after a second failure it is left (`failed`).
   lines      each printed line is checked: a JSON object, `kpi` the one measured, `series` one of
@@ -58,9 +75,10 @@ left is dropped; the pump measures them, after new commits, under the same rules
 says each KPI's latest value.
 
   state.json  {"repos": {"<project> <owner/name>": {project, repo, head, definition, kpis, problems,
-                         checked_at, pending: [{commit, kpi, at, tries, seq, until?}], failed: {...},
+                         checked_at, pending: [{commit, kpi, at, tries, seq, added_at, wait_from, until?}], failed: {...},
                          last_ok_at, last_error, last_fail}},
-               "job": null | {id, key, commit, kpis, definition, machine, started_at, deadline, long}, "jobs": n, "seq": n,
+               "job": null | {id, key, commit, kpis, definition, machine, started_at, deadline, long[, aged]}, "jobs": n, "seq": n,
+               "yield": true while a queued run is offered the slot the last job freed,
                "names": {"<owner/name, lower case>": {full_name, tried_at, ok}}}   what GitHub calls each repository
 """
 from __future__ import annotations
@@ -82,7 +100,7 @@ from .ledger import Ledger
 from .util import now, read_json, write_json
 
 MANIFEST = "kpi/kpis.json"
-DEFAULTS = {"enabled": True, "every_s": 300, "cheap_s": 900, "node": None, "branch": "main",
+DEFAULTS = {"enabled": True, "every_s": 300, "cheap_s": 900, "max_wait_s": 21600, "node": None, "branch": "main",
             "clone_url": "https://github.com/{repo}.git", "backfill_hours": 6.0,
             "api_url": "https://api.github.com/repos/{repo}"}  # "" turns the lookup of a repository's canonical name off
 TRIES = 2  # a failed or timed-out measurement is tried once more, and no more
@@ -433,7 +451,7 @@ def scan(ledger: Ledger, st: dict, project: str, repo: str, log, t: float) -> Li
         at = commit_time(mirror, c)
         for kid in due:
             if not any(p["commit"] == c and p["kpi"] == kid and not p.get("until") for p in rec["pending"]):
-                rec["pending"].append({"commit": c, "kpi": kid, "at": at, "tries": 0, "added_at": t, "seq": _seq(st)})
+                rec["pending"].append({"commit": c, "kpi": kid, "at": at, "tries": 0, "added_at": t, "wait_from": t, "seq": _seq(st)})
         added.append((c, due))
     _supersede(rec, float(cfg["cheap_s"]), log)
     return added
@@ -443,6 +461,11 @@ def _seq(st: dict) -> int:
     """The next number in the order work was added: a repository's commits are added oldest first."""
     st["seq"] = int(st.get("seq") or 0) + 1
     return st["seq"]
+
+
+def _wait_from(p: dict) -> float:
+    """When the wait of this item's KPI began: the oldest unmeasured commit due for it was added."""
+    return float(p.get("wait_from") or p.get("added_at") or 0)
 
 
 def _supersede(rec: dict, cheap_s: float, log) -> None:
@@ -462,6 +485,8 @@ def _supersede(rec: dict, cheap_s: float, log) -> None:
             log("kpi: %s: %s skipped at %s: a long KPI is measured at the newest commit due, %s" % (
                 rec["project"], p["kpi"], old["commit"][:7], p["commit"][:7]))
             keep.remove(old)
+            # The wait is the KPI's, not the commit's: the newest keeps the start of the oldest's.
+            p["wait_from"] = min(_wait_from(old), _wait_from(p))
         newest[p["kpi"]] = p
         keep.append(p)
     rec["pending"] = keep
@@ -644,36 +669,120 @@ def held(ledger: Ledger) -> Dict[Tuple[str, str], int]:
     return {("incus", node): 1} if node else {}
 
 
-def _free_slot(ledger: Ledger, cfg: dict) -> Optional[str]:
-    """The node a job may start on now, or None."""
-    from . import dispatch
+def candidates(cfg: dict) -> List[Tuple[str, Optional[int]]]:
+    """The nodes a job may take a slot on, [(node, slots)], in the order tried: `kpi.node` alone when
+    it is set (or when the backend keeps no pool); otherwise every node of the pool, this machine's
+    first, so that the first slot to free anywhere goes to a cheap job (a remote node copies the
+    engineers' template on first use, as it does for a run)."""
+    from .backends.incus import node_entries
 
     node, _, slots = node_of(cfg)
-    if slots is None:
-        return node
-    return node if dispatch.node_load(ledger).get(("incus", node), 0) < int(slots) else None
+    if settings(cfg)["node"] or slots is None:
+        return [(node, slots)]
+    nodes = node_entries(cfg)
+    order = sorted(nodes, key=lambda n: (bool(nodes[n].get("remote")), n))
+    return [(n, int(nodes[n]["slots"])) for n in order]
 
 
-def next_work(st: dict, t: float, log) -> Optional[Tuple[str, str, List[dict]]]:
-    """The next commit to measure and its pending items: new commits first, oldest first, then the
-    backfill, oldest commit first. Backfill items past their limit are dropped."""
+def _free_slot(ledger: Ledger, cfg: dict, only: Optional[str] = None) -> Optional[str]:
+    """The node a job may start on now, or None: the least loaded of `candidates` with a free slot
+    (a remote node that does not answer is passed over). `only` asks about that node alone."""
+    from . import dispatch
+
+    load = dispatch.node_load(ledger)
+    cands = [(n, k) for n, k in candidates(cfg) if only is None or n == only]
+    free = sorted((load.get(("incus", n), 0), i, n) for i, (n, k) in enumerate(cands) if k is None or load.get(("incus", n), 0) < int(k))
+    nodes = _nodes(cfg)
+    for _, _, n in free:
+        remote = (nodes.get(n) or {}).get("remote")
+        if remote and not _backend(cfg).ready(cfg, n):
+            continue
+        return n
+    return None
+
+
+def reserved(ledger: Ledger, t: Optional[float] = None) -> Dict[Tuple[str, str], int]:
+    """The slot the next job is about to take, as `dispatch.node_load` counts a held one:
+    {(kind, node): 1}, so that the dispatcher places no run into it. Only while a job that takes a
+    slot at once (`priority_of`) is pending, none runs, and the step could start it: the node it
+    would take, or, with every candidate full, each of them (the first to free is taken). Never
+    raises: a reservation that cannot be worked out is no reservation."""
+    from . import dispatch, store
+
+    try:
+        cfg = ledger.config()
+        if not settings(cfg).get("enabled") or not store.on(ledger):
+            return {}
+        st = load_state(ledger)
+        if st.get("job") or st.get("yield"):
+            return {}
+        t = now() if t is None else t
+        if next_work(st, t, lambda message: None, cfg, priority_only=True) is None:
+            return {}
+        cands = candidates(cfg)
+        if not cands or cands[0][1] is None:
+            return {}
+        load = dispatch.node_load(ledger)
+        free = [n for n, k in cands if load.get(("incus", n), 0) < int(k)]
+        return {("incus", n): 1 for n in (free[:1] or [n for n, _ in cands])}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _group_s(rec: dict, items: List[dict]) -> float:
+    """The timeouts of a job's KPIs together."""
+    return sum(float(k["timeout_s"]) for k in (_kpi(rec, p["kpi"]) for p in items) if k)
+
+
+def priority_of(rec: dict, items: List[dict], cfg: dict, t: float) -> Optional[str]:
+    """Why a job takes the next slot that frees on its node, queued runs or not: "cheap" (its KPIs
+    together at most `kpi.cheap_s`, not backfill), "aged" (an item of it has waited over
+    `kpi.max_wait_s`), or None: it starts only when no run waits."""
+    s = settings(cfg)
+    backfill = any(p.get("until") for p in items)
+    if not backfill and _group_s(rec, items) <= float(s["cheap_s"]):
+        return "cheap"
+    if any(t - _wait_from(p) > float(s["max_wait_s"]) for p in items if _wait_from(p)):
+        return "aged"
+    return None
+
+
+def next_work(st: dict, t: float, log, cfg: Optional[dict] = None, priority_only: bool = False,
+              ) -> Optional[Tuple[str, str, List[dict], Optional[str]]]:
+    """The next commit to measure, its pending items and why it takes a slot at once (`priority_of`;
+    None when it waits for a moment with no run queued). Jobs that take a slot at once come first,
+    then the rest: new commits first, oldest first, then the backfill, oldest commit first. Backfill
+    items past their limit are dropped (not when `priority_only`, which changes nothing)."""
+    cfg = cfg if cfg is not None else {}
     best = None
     for key, rec in sorted(st["repos"].items()):
         ids = {k["id"] for k in rec.get("kpis") or []}
-        left = [p for p in rec["pending"] if p["kpi"] in ids and not (p.get("until") and t > float(p["until"]))]
-        dropped = sum(1 for p in rec["pending"] if p.get("until") and t > float(p["until"]))
-        if dropped:
-            log("kpi: %s: backfill stopped at its time limit; %d measurement(s) left unmeasured" % (rec["project"], dropped))
-        rec["pending"] = left
+        late = lambda p: bool(p.get("until")) and t > float(p["until"])  # noqa: E731
+        left = [p for p in rec["pending"] if p["kpi"] in ids and not late(p)]
+        if not priority_only:
+            dropped = sum(1 for p in rec["pending"] if late(p))
+            if dropped:
+                log("kpi: %s: backfill stopped at its time limit; %d measurement(s) left unmeasured" % (rec["project"], dropped))
+            rec["pending"] = left
+        cheap_s = float(settings(cfg)["cheap_s"])
+        # A commit's long KPIs are a job of their own, so that they do not hold its cheap ones back.
+        of = lambda q: (q["commit"], bool(q.get("until")), is_long(_kpi(rec, q["kpi"]), cheap_s))  # noqa: E731
+        seen = set()
         for p in left:
-            rank = (1 if p.get("until") else 0, int(p.get("seq") or 0))
+            group = of(p)
+            if group in seen:
+                continue
+            seen.add(group)
+            items = [q for q in left if of(q) == group]
+            why = priority_of(rec, items, cfg, t)
+            first = min(int(q.get("seq") or 0) for q in items)
+            rank = (0 if why else 1, 1 if group[1] else 0, first)
             if best is None or rank < best[0]:
-                best = (rank, key, p["commit"], bool(p.get("until")))
-    if best is None:
+                best = (rank, key, p["commit"], items, why)
+    if best is None or (priority_only and best[4] is None):
         return None
-    _, key, commit, backfill = best
-    items = [p for p in st["repos"][key]["pending"] if p["commit"] == commit and bool(p.get("until")) == backfill]
-    return key, commit, items
+    _, key, commit, items, why = best
+    return key, commit, items, why
 
 
 def job_script(url: str, definition: str, commit: str, kpis: List[dict]) -> str:
@@ -717,9 +826,12 @@ def _backend(cfg: dict):
     return backends.get(cfg, "incus")
 
 
-def start_job(ledger: Ledger, st: dict, key: str, commit: str, items: List[dict], node: str, log, t: float) -> dict:
+def start_job(ledger: Ledger, st: dict, key: str, commit: str, items: List[dict], node: str, log, t: float,
+              aged: bool = False) -> Optional[dict]:
     """Make the container and start the job in it, detached. Raises KpiError; leaves no container
-    behind when it does."""
+    behind when it does. None when the slot was taken since `node` was chosen (nothing is changed)."""
+    from . import dispatch
+
     cfg = ledger.config()
     rec = st["repos"][key]
     kpis = [k for k in (_kpi(rec, p["kpi"]) for p in items) if k]
@@ -737,12 +849,19 @@ def start_job(ledger: Ledger, st: dict, key: str, commit: str, items: List[dict]
     job = {"id": job_id, "key": key, "commit": commit, "kpis": [k["id"] for k in kpis], "definition": rec["definition"],
            "machine": machine, "started_at": t, "deadline": t + SETUP_S + total + 60 * len(kpis),
            "long": total > float(s["cheap_s"]), "backfill": any(p.get("until") for p in items)}
+    if aged:
+        job["aged"] = True  # started for the wait it has had: a queued run does not stop it
     until = [float(p["until"]) for p in items if p.get("until")]
     if until:
         job["until"] = min(until)
         job["deadline"] = min(job["deadline"], job["until"])
-    st["job"] = job  # before the container is made: a pump that dies here leaves a record of it to delete
-    write_json(state_path(ledger), st)
+    with dispatch._placing(ledger):  # the dispatcher places runs under this lock: the slot is taken by one of us
+        if _free_slot(ledger, cfg, only=node) is None:
+            st["jobs"] -= 1
+            return None
+        st["job"] = job  # before the container is made: a pump that dies here leaves a record of it to delete
+        st.pop("yield", None)
+        write_json(state_path(ledger), st)
     try:
         tr = backend.provision(machine, job_id, cfg, log)
         backend.vet(machine, {}, cfg)
@@ -754,7 +873,7 @@ def start_job(ledger: Ledger, st: dict, key: str, commit: str, items: List[dict]
         st["job"] = None
         raise KpiError("the job for %s at %s could not start: %s" % (rec["project"], commit[:7], str(e)[:300]))
     log("kpi: %s: measuring %s at %s in %s (%s)" % (rec["project"], ", ".join(job["kpis"]), commit[:7], machine["name"],
-                                                       "long" if job["long"] else "cheap"))
+                                                       ("long, aged" if aged else "long") if job["long"] else "cheap"))
     return job
 
 
@@ -785,9 +904,10 @@ def poll(ledger: Ledger, st: dict, log, t: float, wait_s: float = POLL_S) -> Opt
         _remove(cfg, job["machine"], log)
         st["job"] = None
         return "dropped"
-    if job["long"] and queued(ledger):
+    if job["long"] and not job.get("aged") and queued(ledger):
         _remove(cfg, job["machine"], log)
         st["job"] = None
+        st["yield"] = True
         log("kpi: %s: the long job %s at %s stopped for a queued run; it is measured again later" % (
             rec["project"], job["id"], job["commit"][:7]))
         return "preempted"
@@ -807,6 +927,7 @@ def poll(ledger: Ledger, st: dict, log, t: float, wait_s: float = POLL_S) -> Opt
     timed_out = not got.get("done")
     _remove(cfg, job["machine"], log)
     st["job"] = None
+    st["yield"] = True  # the dispatcher places a queued run into the slot before the next job takes it
     if timed_out and job.get("until") and t >= float(job["until"]):
         log("kpi: %s: backfill stopped at its time limit during %s" % (rec["project"], job["commit"][:7]))
         rec["pending"] = [p for p in rec["pending"] if not (p.get("until") and p["commit"] == job["commit"])]
@@ -885,13 +1006,14 @@ def step(ledger: Ledger, log=lambda message: None, t: Optional[float] = None, wa
             if not got:
                 return None
             st = load_state(ledger)
-            said = None
+            said, fresh = None, False
             if st.get("job"):
                 said = poll(ledger, st, log, t)
+                fresh = said is not None
             watch(ledger, st, log, t, wait=wait)
             platform_due(ledger, t)
             if not st.get("job"):
-                said = _start_next(ledger, st, log, t) or said
+                said = _start_next(ledger, st, log, t, fresh) or said
             write_json(state_path(ledger), st)
             return said
     except Exception as e:  # noqa: BLE001
@@ -899,17 +1021,27 @@ def step(ledger: Ledger, log=lambda message: None, t: Optional[float] = None, wa
         return None
 
 
-def _start_next(ledger: Ledger, st: dict, log, t: float) -> Optional[str]:
+def _start_next(ledger: Ledger, st: dict, log, t: float, fresh: bool = False) -> Optional[str]:
+    """Start the next job when its rule allows (`priority_of`): at the next slot that frees on the
+    node when it is cheap or aged, queued runs or not; else only with no run queued. `fresh`: a job
+    ended in this step, and a queued run is offered the slot it freed before the next job takes it."""
     cfg = ledger.config()
-    work = next_work(st, t, log)
-    if work is None or queued(ledger):
+    if st.get("yield") and not fresh:
+        st.pop("yield")  # the dispatcher has had its pump since the last job ended
+    work = next_work(st, t, log, cfg)
+    if work is None:
+        return None
+    key, commit, items, why = work
+    if st.get("yield") and queued(ledger):
+        return None
+    if why is None and queued(ledger):
         return None
     node = _free_slot(ledger, cfg)
     if node is None:
         return None
-    key, commit, items = work
     try:
-        start_job(ledger, st, key, commit, items, node, log, t)
+        if start_job(ledger, st, key, commit, items, node, log, t, aged=(why == "aged")) is None:
+            return None
         return "started"
     except KpiError as e:
         rec = st["repos"][key]
@@ -968,6 +1100,20 @@ def backfill(ledger: Ledger, project: str, since: Optional[str] = None, kpi_id: 
                     added += 1
         write_json(state_path(ledger), st)
     return {"commits": found, "added": added, "until": until, "hours": hours}
+
+
+def oldest_wait(ledger: Ledger, t: float) -> Optional[Tuple[float, str, str]]:
+    """The longest wait of a pending measurement, from the KPI's own start of it (`_wait_from`):
+    (seconds, project, kpi id), or None when nothing is pending."""
+    best = None
+    for rec in (load_state(ledger).get("repos") or {}).values():
+        ids = {k["id"] for k in rec.get("kpis") or []}
+        for p in rec.get("pending") or []:
+            if p["kpi"] in ids and _wait_from(p) and not (p.get("until") and t > float(p["until"])):
+                wait = t - _wait_from(p)
+                if best is None or wait > best[0]:
+                    best = (wait, rec["project"], p["kpi"])
+    return best
 
 
 def latest(ledger: Ledger) -> List[dict]:

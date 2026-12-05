@@ -1202,11 +1202,19 @@ from a checkout of the newest `main`, in a container copied from the engineers' 
 token in it. The JSON lines printed (`{"kpi", "series", "value"[, "note"]}`) become rows of
 `org_kpi_points`, one per project, KPI, series and commit; the newest manifest becomes `org_kpis`.
 
-- **One slot.** A job holds one engineer slot on its node (`kpi.node`, default this machine), and
-  starts only when no run waits for a slot (a run held by its plan, its program's share or a drain
-  does not count). A long KPI (`timeout_s` over `kpi.cheap_s`, 900 s) is stopped as soon as a run
-  waits for a slot, and measured again later; a cheap one is left to finish. A queued
-  engineer waits for one cheap measurement at most.
+- **One slot.** A job holds one engineer slot on its node (`kpi.node`; unset, the first slot to
+  free on any node of the pool, this machine's first) and never starts beyond the node's slots. A
+  *cheap* job (its KPIs' `timeout_s` together at most `kpi.cheap_s`, 900 s; not backfill) takes the
+  next slot that frees on its node, queued runs or not: the dispatcher places no run into that slot
+  (the run's queue reason says "one held for a KPI measurement", in `org pool` and `org status`),
+  queued runs still take free slots on other nodes, and the slot the job frees is offered to a queued
+  run first. A *long* KPI (`timeout_s` over `kpi.cheap_s`) and backfill start only when no run waits
+  for a slot, and a long job is stopped as soon as a run waits and measured again later; but one
+  whose KPI has waited more than `kpi.max_wait_s` (default 21600 s, 6 h; counted from the oldest
+  unmeasured commit due for the KPI, kept when a newer commit replaces its item) is treated as a
+  cheap one: it takes the next slot and a run waiting does not stop it. A queued engineer waits for
+  one cheap measurement at most. `org kpi ls` says how long the oldest pending item has waited. Set
+  with `org config set kpi.max_wait_s <seconds>` (also `kpi.cheap_s`, `kpi.node`, `kpi.every_s`).
 - **Long KPIs** are measured at the newest commit due; the commits in between are skipped.
 - **Failures.** A command that fails or times out is logged and tried once more for that commit.
 - **`org kpi backfill <project> [--since <commit>] [--kpi <id>] [--hours H]`** queues the past

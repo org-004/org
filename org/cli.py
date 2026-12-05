@@ -731,6 +731,10 @@ def cmd_kpi(args) -> int:
                                                       fmt_dur(t - r["measured_at"])) if r["commit"] else "never measured")
         print("%-12s %-10s %-24s %s %s; %s%s" % (r["project"], r["program"], r["kpi"], values, r["unit"], where,
                                                   "; %d waiting" % r["pending"] if r["pending"] else ""))
+    oldest = kpi.oldest_wait(ledger, t)
+    if oldest:
+        print("Oldest measurement waiting: %s of %s, for %s (kpi.max_wait_s %s: a long one that has waited longer takes the next free slot)"
+              % (oldest[2], oldest[1], fmt_dur(oldest[0]), fmt_dur(float(kpi.settings(ledger.config())["max_wait_s"]))))
     return 0
 
 
@@ -838,7 +842,8 @@ def cmd_pool(args) -> int:
                 where += ", %s each" % limit if limit else ", no memory limit"
             except Exception as e:  # BackendError, or a remote that did not answer
                 where += " (%s)" % e
-        print("%-20s %d of %d slot(s) in use   %s" % (p["kind"] + ":" + p["node"], p["used"], p["slots"], where))
+        print("%-20s %d of %d slot(s) in use%s   %s" % (p["kind"] + ":" + p["node"], p["used"], p["slots"],
+                                                     ", one held for a KPI measurement" if p.get("kpi_held") else "", where))
     if not nodes:
         print("no limit is set on how many engineers run at once (machines.incus.slots in config.json sets one)")
     cfg = ledger.config()

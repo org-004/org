@@ -962,9 +962,19 @@ A KPI is telemetry: a value a command in the project's repository computes from 
 - **Newest scripts, old commits.** The working directory is a checkout of the newest `main` and
   the commit measured is a second checkout, so a script fixed today measures last month's commits
   the same way, and `definition_commit` says which scripts measured a value.
-- **Engineers first.** A job holds a slot as an engineer does (`dispatch.node_load` counts it) and
-  starts only when no run waits for a slot; a long one is stopped when one does. Its KPIs wait
-  without a try counted. A cheap job (its timeouts together at most `kpi.cheap_s`) is left to end.
+- **A measurement is not starved by a queue that never empties.** A job holds a slot as an engineer
+  does (`dispatch.node_load` counts it). `dispatch.pump` places queued runs first and `kpi.step` runs
+  last, so with a standing queue a freed slot was always a run's. Now a *cheap* job (its timeouts
+  together at most `kpi.cheap_s`), and a long or backfill one whose KPI has waited over
+  `kpi.max_wait_s` (6 h), takes the next slot that frees on the KPI node: `kpi.reserved` is that slot
+  as `dispatch.place` sees it (a run is not placed into it and says "one held for a KPI measurement"),
+  other nodes stay the runs', and the slot a job frees is the queue's for one pump (`yield`). The
+  wait is the KPI's: an item that supersedes another inherits its `wait_from`, or a KPI whose paths
+  change every few hours would never age. Other long jobs and backfill start only when no run waits,
+  and a long one is stopped when one does (not an aged one). The check and the claim of the slot are
+  made under the dispatcher's placing lock, so a run and a job cannot take the same slot. With
+  `kpi.node` unset a cheap job takes the first slot to free on any node (remote ones copy the
+  template as for a run).
 - **A repository is measured once.** However many projects name it, and under whichever of its
   names: the pump identifies a repository by what GitHub calls it (`full_name` from
   `api.github.com/repos/<name>`, which follows a rename's redirect; looked up when a project's
