@@ -1060,6 +1060,18 @@ def cmd_view(args) -> int:
     return 0
 
 
+def cmd_kpi(args) -> int:
+    from . import kpi, store
+
+    ledger = Ledger(args.home)
+    if args.action == "ls":
+        return kpi.ls(ledger)
+    if not store.on(ledger) and not args.force:
+        print("the store is off, so KPIs are not kept (org store); --force measures anyway")
+        return 2
+    return kpi.backfill(ledger, args.project, since=args.since, only=args.kpi, limit_s=args.limit_s)
+
+
 def cmd_doctor(args) -> int:
     from . import doctor
 
@@ -1074,6 +1086,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("init", help="create the ledger").set_defaults(fn=cmd_init)
     sub.add_parser("doctor", help="check that this machine is ready to manage engineers").set_defaults(fn=cmd_doctor)
+    s = sub.add_parser("kpi", help="KPIs measured from projects' main branches")
+    ss = s.add_subparsers(dest="action", required=True)
+    ss.add_parser("ls", help="each KPI with its latest value, commit and age")
+    b = ss.add_parser("backfill", help="measure past main commits that touched each KPI's paths, oldest first")
+    b.add_argument("project")
+    b.add_argument("--since", help="start after this commit")
+    b.add_argument("--kpi", help="only this KPI id")
+    b.add_argument("--limit-s", type=float, default=None, help="stop after this many seconds of wall time (default kpi.backfill_limit_s, 3600)")
+    b.add_argument("--force", action="store_true", help="measure even with the store off")
+    s.set_defaults(fn=cmd_kpi)
 
     s = sub.add_parser("talk", help="talk to the manager")
     s.add_argument("prompt", nargs="?", help="an opening message")

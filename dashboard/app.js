@@ -268,7 +268,7 @@ function kpisOf(data, program) {
     const series = (k.series || [{ id: "", name: k.name }]).map((s, i) => {
       const points = k.computed && COMPUTED[k.computed] ? COMPUTED[k.computed](data)
         : data.org_kpi_points.filter((p) => p.program === program && p.kpi === k.kpi && (p.series || "") === (s.id || ""))
-          .map((p) => ({ t: Date.parse(p.at), value: Number(p.value), run: p.run, note: p.note }));
+          .map((p) => ({ t: Date.parse(p.at), value: Number(p.value), run: p.run, note: p.note, commit: p.commit || null }));
       return { ...s, i, points: points.filter((p) => Number.isFinite(p.t) && p.value != null).sort((a, b) => a.t - b.t) };
     });
     return { ...k, series, columns: !!k.computed };
@@ -365,7 +365,7 @@ function chart(k, width, band) {
       const here = p && p.t === t;
       return el("div", { class: "tip-row" }, el("i", { class: "key s" + (s.i + 1) + (s.dashed ? " dashed" : "") }),
         el("b", null, p ? fmt(p.value, k.unit) : "—"), " ", el("span", { class: "muted" }, s.name),
-        here && (p.run || p.note) ? el("div", { class: "muted tip-note" }, [p.run ? "run " + p.run : null, p.note].filter(Boolean).join(" · ")) : null);
+        here && (p.run || p.note || p.commit) ? el("div", { class: "muted tip-note" }, [p.commit ? p.commit.slice(0, 7) : null, p.run ? "run " + p.run : null, p.note].filter(Boolean).join(" · ")) : null);
     });
     put(tip, el("div", { class: "tip-when" }, k.columns ? day(t) : when(t)), rows);
     tip.hidden = false;
@@ -424,10 +424,10 @@ function kpiCard(k, band) {
   const legend = k.series.length > 1 && el("div", { class: "legend" }, k.series.map((s) => el("span", null, el("i", { class: "key s" + (s.i + 1) + (s.dashed ? " dashed" : "") }), s.name)));
   const table = has && el("details", { class: "kpi-table" }, el("summary", { class: "muted" }, "As a table"),
     el("table", null,
-      el("thead", null, el("tr", null, el("th", null, "When"), el("th", null, "Series"), el("th", { class: "num" }, "Value"), el("th", null, "Run"), el("th", null, "Note"))),
+      el("thead", null, el("tr", null, el("th", null, "When"), el("th", null, "Series"), el("th", { class: "num" }, "Value"), el("th", null, "Commit"), el("th", null, "Run"), el("th", null, "Note"))),
       // One series after another, each in time order, so the rows split by series.
       el("tbody", null, k.series.flatMap((s) => s.points.map((p, j) => ({ s, p, first: j === 0 && s.i > 0 }))).map(({ s, p, first }) =>
-        el("tr", { class: first ? "group-start" : null }, el("td", null, k.columns ? day(p.t) : when(p.t)), el("td", null, s.name), el("td", { class: "num" }, fmt(p.value, k.unit)), el("td", null, p.run || "—"), el("td", null, p.note || "—"))))));
+        el("tr", { class: first ? "group-start" : null }, el("td", null, k.columns ? day(p.t) : when(p.t)), el("td", null, s.name), el("td", { class: "num" }, fmt(p.value, k.unit)), el("td", { title: p.commit || null }, p.commit ? p.commit.slice(0, 7) : "—"), el("td", null, p.run || "—"), el("td", null, p.note || "—"))))));
   return el("div", { class: "kpi" }, head, figure, legend,
     has ? slot((w) => chart(k, w, band)) : el("div", { class: "kpi-empty muted" }, "No value recorded yet."),
     el("p", { class: "kpi-about" }, k.description || ""), table);

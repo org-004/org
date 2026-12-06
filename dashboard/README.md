@@ -15,7 +15,9 @@ page that can approve and stop.
   with a task planned, queued, held or running, above finished ones) with its table, its runs and
   its manager's turns. It reads again once a minute.
 - **KPIs** are read from `org_kpis` (one row a KPI: program, name, unit, which way is better,
-  description, series) and `org_kpi_points` (one row a value: when, series, value, run, note).
+  description, series) and `org_kpi_points` (one row a value: when, series, value, run, note, and the commit
+  measured, whose short sha the tooltip and the table show). org/kpi.py writes both, platform's own
+  KPIs included.
   Until those tables exist, or a program has no row there, its view says no KPI is computed. A KPI with `computed` set is worked out by the page from `org_runs`.
 - **Who sees it.** The page and its script are public; the rows are not. `read-policy.sql` is the
   policy: a GitHub account listed in `public.org_readers`. Anyone else who signs in is told that

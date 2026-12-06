@@ -107,8 +107,17 @@ def checks(ledger: Ledger) -> List[Tuple[str, str, str, str]]:
     add(*notify.doctor_row(cfg), soft=True)
     _program_rows(ledger, add)
     _store_row(ledger, add)
+    _kpi_rows(ledger, add)
     _loop_rows(ledger, cfg, add)
     return rows
+
+
+def _kpi_rows(ledger: Ledger, add) -> None:
+    """One row a project whose KPIs are measured: the step's last success and last failure."""
+    from . import kpi
+
+    for ok, name, found in kpi.doctor_rows(ledger):
+        add(ok, name, found, "see the pump's log; `org kpi ls` shows what was measured", soft=True)
 
 
 def _store_row(ledger: Ledger, add) -> None:

@@ -25,6 +25,9 @@ module copies rows there; it never reads from it, and nothing in org depends on 
               org_calls      one row a model request of a run: its model and what it read
                              (input and cache tokens; output is known for a run, not a request)
               org_heartbeat  one row a machine: when it last wrote, and which release
+              org_kpis       one row a program and KPI, from the newest manifest (org/kpi.py)
+              org_kpi_points one row a project, KPI, series and commit measured (platform's
+                             own KPIs: one a UTC day, with project and commit empty)
   when      the pump service calls `sync_due` once a minute. Only rows whose content changed
             since they were last sent are sent (`<ledger>/store.json` keeps a hash of each).
             Samples and calls are read from files that only grow (a run's machine.jsonl and
@@ -70,7 +73,7 @@ ENV_NAME = "supabase.env"
 EVERY_S = 60.0
 HEARTBEAT_S = 600.0
 PSQL_TIMEOUT_S = 90
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 APPEND_LINES = 6000   # lines of machine.jsonl and events.jsonl read in one sync; what is left waits for the next
 MANY = 400            # rows in one insert statement
 
@@ -104,6 +107,12 @@ TABLES: Dict[str, Tuple[List[str], Dict[str, str]]] = {
                                              "subagent": "boolean", "input_tokens": "bigint",
                                              "cache_read_tokens": "bigint", "cache_write_tokens": "bigint", "cache_write_1h_tokens": "bigint"}),
     "org_heartbeat": (["machine"], {"machine": "text", "at": "timestamptz", "release": "text", "ledger": "text", "loop": "text"}),
+    "org_kpis": (["program", "kpi"], {"program": "text", "kpi": "text", "ord": "integer", "tier": "text", "name": "text", "unit": "text",
+                                      "better": "text", "description": "text", "series": "jsonb", "computed": "text", "project": "text",
+                                      "definition_commit": "text"}),
+    "org_kpi_points": (["program", "project", "kpi", "series", "commit", "at"],
+                       {"program": "text", "project": "text", "kpi": "text", "series": "text", "commit": "text", "at": "timestamptz",
+                        "value": "double precision", "run": "text", "note": "text", "definition_commit": "text", "measured_at": "timestamptz"}),
 }
 
 _state = {"at": 0.0, "schema": False, "error": None, "upload_error": None}
@@ -245,7 +254,7 @@ def upsert_many_sql(table: str, found: List[dict]) -> List[str]:
 
 def rows(ledger: Ledger, t: Optional[float] = None) -> Dict[str, List[dict]]:
     """Every row of every table as the ledger has it now (the heartbeat is made by `sync`)."""
-    from . import board, loop, manager, programs, status
+    from . import board, kpi, loop, manager, programs, status
 
     t = now() if t is None else t
     out: Dict[str, List[dict]] = {name: [] for name in TABLES}
@@ -291,6 +300,9 @@ def rows(ledger: Ledger, t: Optional[float] = None) -> Dict[str, List[dict]]:
                 "share_slot_hours": _round(p["share_slot_hours"], 2), "spent_usd": round(p["spent_usd"], 4), "committed_usd": round(p["committed_usd"], 4),
                 "runs_usd": round(p["runs_usd"], 4), "turns_usd": round(p["turns_usd"], 4), "slot_hours": round(p["slot_hours"], 2),
                 "running": p["running"], "queued": p["queued"], "held": p["held"], "measure": board.measure(ledger, p["key"]) or None})
+    # Kept in ledger files by the KPI step, so a sync with nothing measured sends nothing.
+    out["org_kpis"] = kpi.def_rows(ledger)
+    out["org_kpi_points"] = kpi.point_rows(ledger)
     return out
 
 

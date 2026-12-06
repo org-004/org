@@ -80,6 +80,10 @@ def node_load(ledger: Ledger) -> Dict[Tuple[str, str], int]:
             continue
         key = (machine.get("kind"), machine["node"])
         load[key] = load.get(key, 0) + 1
+    from . import kpi  # a KPI measurement holds a slot like an engineer
+
+    for key, n in kpi.load(ledger).items():
+        load[key] = load.get(key, 0) + n
     return load
 
 
@@ -587,7 +591,9 @@ def pump(ledger: Ledger, log=lambda message: None) -> List[str]:
             log("could not start %s: %s" % (run_id, e))
     # Last, and each guarded: neither what the containers measured nor the deleting of finished
     # runs' machines may keep a queued run from starting, or raise out of here.
-    for step in (telemetry.measure_due, teardown, power_tick):
+    from . import kpi
+
+    for step in (telemetry.measure_due, teardown, power_tick, kpi.measure_due):
         try:
             step(ledger, log)
         except Exception as e:  # whatever it is, the next pump tries again
