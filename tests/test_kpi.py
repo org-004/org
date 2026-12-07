@@ -119,11 +119,13 @@ class KpiCase(IncusCase):
     def log(self, message):
         self.said.append(message)
 
-    def drive(self, seconds=30):
-        """Step the KPI step, a virtual 21 s apart, until nothing is running or waiting."""
-        t, end = time.time(), time.time() + seconds
+    def drive(self, seconds=30, t=None):
+        """Step the KPI step, a virtual 21 s apart from `t` (now by default), until nothing is running
+        or waiting. The last virtual time stepped is kept in `self.last_t`."""
+        t, end = (time.time() if t is None else t), time.time() + seconds
         while time.time() < end:
             kpi.step(self.ledger, self.log, t=t, wait=True)
+            self.last_t = t
             st = kpi.load_state(self.ledger)
             if not st["job"] and not any(r["pending"] for r in st["repos"].values()):
                 return st
@@ -204,8 +206,8 @@ class Measuring(KpiCase):
             st = kpi.load_state(self.ledger)
             st["repos"]["acme acme/widget"]["pending"].append({"commit": self.c0, "kpi": "lines", "at": 0, "tries": 0, "seq": 99})
             write_json(kpi.state_path(self.ledger), st)
-        time.sleep(0.01)
-        self.drive()
+        # Under load the first drive's virtual clock can end ahead of the wall clock: go on from it.
+        self.drive(t=max(time.time(), self.last_t + 21))
         self.assertEqual(len(self.measuring(self.c0)), 2)
         points = kpi.load_points(self.ledger)
         self.assertEqual(len([k for k in points if k.startswith("acme|%s|" % self.c0)]), 2)  # lines and docs, once each
