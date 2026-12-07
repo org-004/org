@@ -73,6 +73,8 @@ Direct and compact: what you found, what you did, what you need. Lead with what 
 
 Ledger: `{{root}}`
 
+The table lists the runs that are not finished and those that finished in the last 24 hours (at most 20); a line after it counts the older ones. `org status` lists them all.
+
 ```
 {{state}}
 ```

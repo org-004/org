@@ -1201,7 +1201,11 @@ def message(ledger: Ledger, running: dict, now: float) -> str:
       - why it was woken, and for each run in `running.runs`: its spec, its outcome or what holds
         it, its forecast (`expect_usd`, `expect_hours` of the spec's header), what it took
         (cost, hours), and the two commands `org report <run>` and `org review <run>`;
-      - `org status` as text (`status.render(status.collect(ledger, do_sync=False))`);
+      - `org status` as text, limited (`status.render(..., limit=status.RECENT_LIMIT)`): the table holds
+        every run that is not terminal (executing, queued, waiting, held, draining…) and the terminal runs
+        that finished in the last 24 hours, newest first, at most 20 (a run with no `finished_at` counts
+        by its `started_at`; one with neither is left out); the `!` lines are those runs' only; a last line
+        says how many older runs are not shown and that `org status` on the command line has them all;
       - the budget: every weekly window from `budget.windows` with its share used, how old the
         reading is and when it resets; dollars per point (`budget.usd_per_pct`); the points and
         dollars left below the brake; what running and queued runs may still spend (each one's
@@ -1255,7 +1259,7 @@ def message(ledger: Ledger, running: dict, now: float) -> str:
     section("Why you were woken", why_section)
     if program:
         section("Your program", lambda: _program_section(ledger, program, now))
-    section("`org status`", lambda: "## `org status` (data)\n\n" + _fenced(status.render(status.collect(ledger, do_sync=False), width=160)))
+    section("`org status`", lambda: "## `org status` (data)\n\n" + _fenced(status.render(status.collect(ledger, do_sync=False), width=160, limit=status.RECENT_LIMIT, at=now)))
     section("Budget", lambda: _budget_section(ledger, now))
     section("The last turns", lambda: _turns_section(ledger, now, program))
     journal = (ledger.desk / "programs" / program / "journal") if program else (ledger.desk / "journal")
