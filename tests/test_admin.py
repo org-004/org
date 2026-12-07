@@ -5,12 +5,16 @@ stands for ~/src/org; `SOURCE` and `SHARE` point into the test's own directory, 
 What would touch the machine is stubbed: the container (`admin.Incus`), `incus/up.sh`
 (`admin._install`), the suite run in the container (`admin.test_commit`) and `systemctl`.
 """
+import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -320,6 +324,190 @@ class Rollback(AdminCase):
         self.assertIn("no longer on disk", str(cm.exception))
         self.assertEqual(self.links(), {"current": "releases/b", "previous": "releases/gone"})
         run.assert_not_called()
+
+    def test_it_refuses_when_there_is_no_current_link_and_changes_nothing(self):
+        # Run 274: os.readlink on the missing link raised a bare FileNotFoundError.
+        (self.share / "current").unlink()
+        with mock.patch.object(subprocess, "run") as run:
+            with self.assertRaises(AdminError) as cm:
+                admin.rollback(self.ledger, log=self.log)
+        self.assertIn("there is no release in use", str(cm.exception))
+        self.assertIn("nothing to go back from", str(cm.exception))
+        self.assertEqual(self.links(), {"current": None, "previous": "releases/a"})
+        self.assertEqual(sorted(p.name for p in self.share.iterdir()), ["previous", "releases"], "no temporary link was left")
+        run.assert_not_called()
+        self.assertEqual(self.log.lines, [])
+
+    def test_it_refuses_when_current_is_a_directory_and_changes_nothing(self):
+        (self.share / "current").unlink()
+        (self.share / "current").mkdir()
+        with mock.patch.object(subprocess, "run") as run:
+            with self.assertRaises(AdminError):
+                admin.rollback(self.ledger, log=self.log)
+        self.assertEqual(self.links(), {"current": None, "previous": "releases/a"})
+        self.assertTrue((self.share / "current").is_dir())
+        run.assert_not_called()
+
+
+class Reply:
+    """What `urllib.request.urlopen` returns: a context manager with a body."""
+
+    def __init__(self, body):
+        self.body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self):
+        return self.body if isinstance(self.body, bytes) else json.dumps(self.body).encode()
+
+
+def http_error(code):
+    return urllib.error.HTTPError("https://api.github.com/x", code, "no", {}, None)
+
+
+class Repos(unittest.TestCase):
+    ROW = {"full_name": "acme/widget", "description": None, "default_branch": "main", "pushed_at": "2026-12-01T00:00:00Z", "archived": 0}
+
+    def repos(self, *answers, owner="acme"):
+        """admin.repos against a GitHub that gives each answer in turn: a reply, or an exception to raise."""
+        seen = []
+
+        def urlopen(req, timeout=None):
+            seen.append((req.full_url, req.get_header("User-agent"), timeout))
+            answer = answers[len(seen) - 1]
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+
+        with mock.patch.object(admin.urllib.request, "urlopen", urlopen):
+            try:
+                return admin.repos(owner), seen
+            except AdminError as e:
+                return e, seen
+
+    def test_an_organizations_public_repositories_are_listed_with_the_fields_the_manager_reads(self):
+        got, seen = self.repos(Reply([self.ROW, dict(self.ROW, full_name="acme/old", description="d", archived=True)]))
+        self.assertEqual(got, [
+            {"name": "acme/widget", "description": "", "default_branch": "main", "pushed_at": "2026-12-01T00:00:00Z", "archived": False},
+            {"name": "acme/old", "description": "d", "default_branch": "main", "pushed_at": "2026-12-01T00:00:00Z", "archived": True}])
+        self.assertEqual(seen, [("https://api.github.com/orgs/acme/repos?per_page=100&type=public&sort=pushed", "org", 20)])
+
+    def test_a_name_that_is_no_organization_is_tried_as_a_user(self):
+        got, seen = self.repos(http_error(404), Reply([self.ROW]))
+        self.assertEqual([r["name"] for r in got], ["acme/widget"])
+        self.assertEqual([u.split("/repos")[0] for u, _, _ in seen], ["https://api.github.com/orgs/acme", "https://api.github.com/users/acme"])
+
+    def test_a_name_that_is_neither_is_an_admin_error(self):
+        got, seen = self.repos(http_error(404), http_error(404))
+        self.assertIsInstance(got, AdminError)
+        self.assertEqual(str(got), "GitHub has no organization or user named acme")
+        self.assertEqual(len(seen), 2)
+
+    def test_another_http_error_is_an_admin_error_that_names_it_and_does_not_try_the_next_kind(self):
+        got, seen = self.repos(http_error(403), Reply([self.ROW]))
+        self.assertIsInstance(got, AdminError)
+        self.assertIn("GitHub answered 403", str(got))
+        self.assertEqual(len(seen), 1)
+
+    def test_an_unreachable_github_and_a_body_that_is_not_json_are_admin_errors(self):
+        got, _ = self.repos(urllib.error.URLError("no route"))
+        self.assertIsInstance(got, AdminError)
+        self.assertIn("could not reach GitHub", str(got))
+        got, _ = self.repos(Reply(b"<html>"))
+        self.assertIsInstance(got, AdminError)
+        self.assertIn("could not reach GitHub", str(got))
+        got, _ = self.repos(socket.timeout("timed out"))
+        self.assertIn("could not reach GitHub", str(got))
+
+    def test_an_answer_that_is_not_a_list_is_no_repositories(self):
+        got, _ = self.repos(Reply({"message": "odd"}))
+        self.assertEqual(got, [])
+
+
+class DrainWait(AdminCase):
+    """`org drain --wait`: polls (here every 10 ms) until no run holds a machine."""
+
+    def setUp(self):
+        super().setUp()
+        self.log = Quiet()
+        self.syncs = []
+
+    def running(self, run_id="901-live-r1", state="executing"):
+        self.ledger.run_dir(run_id).mkdir(parents=True, exist_ok=True)
+        self.ledger.save_run(run_id, {"run_id": run_id, "state": state, "final": False, "machine": {"kind": "incus", "name": "x"}})
+        return run_id
+
+    def finish(self, run_id):
+        rec = self.ledger.run(run_id)
+        rec.update(state="done", final=True)
+        self.ledger.save_run(run_id, rec)
+
+    def wait(self, sync, **kw):
+        kw.setdefault("poll", 0.01)
+        with mock.patch("org.sync.sync_all", side_effect=sync):
+            started = time.monotonic()
+            code = admin.drain(self.ledger, wait=True, reason="upgrade", log=self.log, **kw)
+        self.assertLess(time.monotonic() - started, 5)
+        return code
+
+    def test_with_nothing_running_it_drains_at_once(self):
+        self.assertEqual(self.wait(lambda ledger: self.syncs.append(1) or []), 0)
+        self.assertEqual(len(self.syncs), 1)
+        self.assertIn("draining since", self.log.lines[0])
+        self.assertEqual(self.log.lines[-1], "drained: no run holds a machine")
+        self.assertEqual(dispatch.draining(self.ledger)["reason"], "upgrade", "the drain stays in force: lifting it is the caller's")
+
+    def test_it_waits_while_a_run_holds_a_machine_says_which_once_and_ends_when_it_finishes(self):
+        run_id = self.running()
+
+        def sync(ledger):
+            self.syncs.append(1)
+            if len(self.syncs) == 3:
+                self.finish(run_id)
+            return []
+
+        self.assertEqual(self.wait(sync), 0)
+        self.assertEqual(len(self.syncs), 3)
+        self.assertEqual([l for l in self.log.lines if l.startswith("waiting for")], ["waiting for: " + run_id], "said once")
+        self.assertEqual(self.log.lines[-1], "drained: no run holds a machine")
+
+    def test_a_queued_run_and_a_finished_one_are_not_waited_for(self):
+        self.running("902-q-r1", state="queued")
+        self.running("903-d-r1", state="dispatch_failed")
+        self.assertEqual(self.wait(lambda ledger: []), 0)
+
+    def test_a_sync_that_raises_does_not_end_the_wait(self):
+        run_id = self.running()
+
+        def sync(ledger):
+            self.syncs.append(1)
+            if len(self.syncs) == 2:
+                self.finish(run_id)
+            raise TransportError("the machine does not answer")
+
+        self.assertEqual(self.wait(sync), 0)
+        self.assertEqual(len(self.syncs), 2)
+
+    def test_a_timeout_returns_one_and_leaves_the_drain_in_force(self):
+        run_id = self.running()
+        self.assertEqual(self.wait(lambda ledger: [], timeout=0.05), 1)
+        self.assertEqual(self.log.lines[-1], "still running after the wait; the drain stays in force")
+        self.assertIn("waiting for: " + run_id, self.log.lines)
+        self.assertIsNotNone(dispatch.draining(self.ledger))
+
+    def test_a_run_provisioning_for_a_dead_process_is_reaped_so_the_wait_ends(self):
+        run_id = self.running(state="provisioning")
+        rec = self.ledger.run(run_id)
+        rec["provisioner"] = {"pid": 2 ** 22 + 12345, "boot": dispatch._me().get("boot"), "at": 1.0}
+        self.ledger.save_run(run_id, rec)
+        self.assertTrue(dispatch._gone(rec["provisioner"]))
+        with mock.patch.object(dispatch.backends, "get"):
+            self.assertEqual(self.wait(lambda ledger: []), 0)
+        self.assertEqual(self.ledger.run(run_id)["state"], "dispatch_failed")
 
 
 class FakeContainer:

@@ -594,6 +594,61 @@ class Afterwards(TeardownCase):
         rec = self.ledger.run("921-synced-r1")
         self.assertEqual((rec["final"], bool(rec["machine_removed_at"])), (True, True))
 
+    def cli_args(self, **kw):
+        import argparse
+        return argparse.Namespace(home=str(self.ledger.root), **kw)
+
+    def test_org_sync_of_a_final_run_writes_its_record_under_the_plans_lock_and_keeps_what_the_tick_wrote(self):
+        # The flaw noted at aa34414: sync wrote a final run's record under the run's lock only, and
+        # could undo what the plan's tick, under its own lock, had just put there.
+        from org import cli, graph
+        self.finished("925-final-r1", state="done", alive=False)
+        write_json(self.ledger.root / "graph.json", {})  # a ledger with a plan: the tick has a lock
+        self.assertTrue(graph.has_plan(self.ledger))
+        done = []
+
+        def sync():
+            with mock.patch("org.sync.sync_all", return_value=[]):
+                done.append(cli.cmd_sync(self.cli_args(run="925-final-r1")))
+
+        with graph.writing(self.ledger) as tick:  # the tick is writing
+            self.assertTrue(tick)
+            t = threading.Thread(target=sync)
+            t.start()
+            time.sleep(0.3)
+            self.assertEqual(done, [], "org sync waits for the tick's lock")
+            self.assertTrue(self.ledger.run("925-final-r1")["final"], "and has written nothing while the tick holds it")
+            rec = self.ledger.run("925-final-r1")
+            rec["review_started_at"] = 123.0
+            self.ledger.save_run("925-final-r1", rec)
+        t.join(10)
+        self.assertEqual(done, [0])
+        rec = self.ledger.run("925-final-r1")
+        self.assertFalse(rec["final"], "an explicit sync asks the machine again")
+        self.assertEqual(rec.get("review_started_at"), 123.0, "what the tick wrote was read again, not overwritten")
+
+    def test_org_resume_refuses_while_another_process_holds_the_run_and_changes_nothing(self):
+        # The flaw noted at aa34414 named `org resume`: it takes the run's lock, as sync does.
+        from org import cli
+        self.finished("926-died-r1", state="executing", final=False, alive=False)
+        before = self.ledger.run("926-died-r1")
+        real = self.ledger.run_lock
+        asked = []
+
+        def quick(run_id, wait=0.0):
+            asked.append(wait)
+            return real(run_id, wait=0.2)
+
+        with self.ledger.run_lock("926-died-r1") as held, mock.patch("org.ledger.Ledger.run_lock", lambda self_, r, wait=0.0: quick(r, wait)), \
+                mock.patch.object(cli, "die", side_effect=SystemExit) as die:
+            self.assertTrue(held)
+            with self.assertRaises(SystemExit):
+                cli.cmd_resume(self.cli_args(run="926-died-r1", interrupted=False))
+        self.assertTrue(asked and asked[0] > 0, "the lock is asked for")
+        self.assertIn("try again", str(die.call_args.args[0]))
+        self.assertEqual(self.ledger.run("926-died-r1"), before)
+        self.assertEqual([c for c in self.calls() if c[0] in ("exec", "start")], [], "no runner was started")
+
     def test_org_stop_and_org_machine_rm_say_in_a_sentence_that_the_machine_is_gone(self):
         self.finished("922-gone-r1")
         mirror = self.ledger.mirror_dir("922-gone-r1")

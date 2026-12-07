@@ -238,8 +238,15 @@ def cmd_sync(args) -> int:
                 print("%s: its machine was deleted; the ledger has all there is of it" % only[0])
                 return 0
             if held:
-                rec["final"] = False  # an explicit sync always asks the machine
-                ledger.save_run(only[0], rec)
+                # An explicit sync always asks the machine. A final run's record is also written by
+                # the plan's tick, under its own lock and not the run's: take that too, and read the
+                # record again under it, so that a count or a review the tick just wrote stays.
+                from . import graph
+
+                with graph.writing(ledger):
+                    rec = ledger.run(only[0])
+                    rec["final"] = False
+                    ledger.save_run(only[0], rec)
     for rec in sync.sync_all(ledger, only):
         ok = "ok" if rec.get("reachable") else ("unreachable: " + str(rec.get("last_error")))
         print("%-34s %-12s %s" % (rec.get("run_id"), rec.get("state"), ok))

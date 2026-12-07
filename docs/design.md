@@ -356,7 +356,7 @@ commit:
   restarted so it runs the new release, and the drain is lifted. Engineers already at work are
   not waited for: they keep the code they were bundled with.
 
-`org upgrade --rollback` swaps `current` and `previous` and restarts the dashboard. It moves
+`org upgrade --rollback` swaps `current` and `previous` and restarts the dashboard. It moves With no `current` link it refuses in a sentence (`AdminError`) and changes nothing.
 links only: it does not drain, and it does not undo anything the newer release wrote to the
 ledger. The first install, `org-vm install <ref>`, is `org-host`'s and takes the ref it is given.
 
@@ -448,7 +448,7 @@ pump.
 **The lock.** The measuring and the deletion hold the run's own lock, the one sync holds, so a
 dashboard loop and an `org status` that pump at the same moment end with one record: one of them
 calls Incus, or the second finds the container gone, and neither loses the other's write. `org
-resume` and `org machine rm` take the same lock now. A final run's record has one more writer, the
+resume`, `org machine rm` and `org sync <run>` take the same lock now. A final run's record has one more writer, the
 plan's tick, which writes it under its own lock (`runs/.graph.lock`) and not the run's. A deletion
 takes seconds, so what it learned is not saved onto the record as it was read before: under the
 tick's lock the record is read again and only the machine's fields are laid over it (`telemetry`,
@@ -1599,10 +1599,14 @@ none is claimed for this layout.
   as something an engineer may learn.
 - The limits hold against two pumps at once and against a process that ends between two steps: a
   verdict that was recorded and not acted on becomes a pause, and a pause is told again rather
-  than never. One thing the owner does at the same instant as a pump is not guarded: `org sync
-  <run>` writes a final run's record under the run's lock and not the tick's, and could undo a count
-  or a review that was just written. It leaves a run whose machine is deleted alone: sync would never
-  ask a machine that is gone, and the run would stay not final for good. A review still running when its
-  spec is approved again or dispatched again by hand is left to end by itself, and its cost is
-  not recorded.
+  than never. `org sync <run>` of a final run
+  writes the record under the tick's lock as well as the run's, and reads it again under it
+  (`graph.writing`), so that a count or a review the tick just wrote stays. It leaves a run whose
+  machine is deleted alone: sync would never ask a machine that is gone, and the run would stay not
+  final for good. `org resume` and `org machine rm` take the run's lock (`dispatch.resume`,
+  `remove_machine`); `org stop --force` too; `org stop` of a queued run and `org release` take the
+  placing lock a queued run is written under. A review still running when its spec is approved
+  again or dispatched again by hand is left to end by itself; when it ends, `graph.reviews`
+  puts its cost on the run (`review.cost_usd`, which `_spent` adds up) and closes it as `superseded`;
+  its answer is not acted on.
 - The Docker plugin's host script still asks for a whole GitHub login and should not be used.
