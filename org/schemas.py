@@ -78,7 +78,7 @@ RESULT = {
     "required": ["status", "msg", "acceptance"],
     "properties": {
         "status": {"type": "string", "enum": ["done", "partial", "fail"]},
-        "msg": {"type": "string", "description": "The reason, in one or two sentences"},
+        "msg": {"type": "string", "description": "The reason, in one or two sentences, in plain words for a reader who does not read code"},
         "acceptance": {
             "type": "array",
             "items": {
@@ -145,7 +145,7 @@ TURN = {
     "required": ["did", "wake_in_min", "tell"],
     "properties": {
         "did": {"type": "array", "items": {"type": "string"},
-                "description": "What this turn did, one plain sentence each; the first is what `org loop status` shows"},
+                "description": "What this turn did, one plain sentence each for the owner (no file names, identifiers, hashes, task or run numbers); the first is what `org loop status` shows"},
         "wake_in_min": {"type": ["number", "null"], "minimum": 15, "maximum": 1440,
                         "description": "Wake me this many minutes after this turn ends, or null: a run's end or trouble wakes me anyway"},
         "tell": {"type": ["string", "null"],

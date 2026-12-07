@@ -1275,7 +1275,7 @@ def message(ledger: Ledger, running: dict, now: float) -> str:
     elif last and last.get("outcome") == "failed":
         failure = read_state(ledger).get("last_failure") or "turn %d: %s" % (last["turn"], last.get("reason") or "no reason was recorded")
         parts.append("## The last turn failed\n\nWhy, as org recorded it (data):\n\n" + _fenced(str(failure)))
-    parts.append("## Your answer\n\nEnd the turn with the structured answer: `did`, a list of plain sentences saying what this turn did; "
+    parts.append("## Your answer\n\nEnd the turn with the structured answer: `did`, a list of plain sentences saying what this turn did, for the owner, without file names, identifiers, hashes or task and run numbers; "
                  "`wake_in_min`, null or a number of minutes from 15 to 1440 after this turn ends; `tell`, null or one line for the owner.")
     return "\n\n".join(parts) + "\n"
 

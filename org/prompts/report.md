@@ -30,4 +30,4 @@ Anything listed as uncommitted or unpushed is lost: this machine is deleted as s
    - **For the library**: at most three facts that the next engineer would otherwise pay to find again, each one line, each with the library page it belongs on. Leave the section out when there is none.
 3. Finish with the structured output.
 
-`status` is `done` only when every MUST requirement is met and every acceptance criterion passes. `partial` means useful work was delivered and something required is missing. `fail` means the task was not met. `msg` is the reason in one or two sentences, written for someone who has not read the report.
+`status` is `done` only when every MUST requirement is met and every acceptance criterion passes. `partial` means useful work was delivered and something required is missing. `fail` means the task was not met. `msg` is the reason in one or two sentences, written for someone who has not read the report and does not read code: the dashboard shows it. Say what changed and what it means for the program's measure, in plain words; no file names, code identifiers, commit hashes, or task and run numbers (those are in the report).
