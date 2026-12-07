@@ -356,9 +356,10 @@ commit:
   restarted so it runs the new release, and the drain is lifted. Engineers already at work are
   not waited for: they keep the code they were bundled with.
 
-`org upgrade --rollback` swaps `current` and `previous` and restarts the dashboard. It moves With no `current` link it refuses in a sentence (`AdminError`) and changes nothing.
+`org upgrade --rollback` swaps `current` and `previous` and restarts the dashboard. It moves
 links only: it does not drain, and it does not undo anything the newer release wrote to the
 ledger. The first install, `org-vm install <ref>`, is `org-host`'s and takes the ref it is given.
+With no `current` link, or no `previous`, it refuses in a sentence (`AdminError`) and changes nothing.
 
 **The dashboard's port.** `org-dash.service` serves the page on the VM's loopback, port 8787,
 and Lima forwards that one port to the Mac's `127.0.0.1`. Nothing else a process in the VM
