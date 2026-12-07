@@ -6,7 +6,7 @@ These read from the engineers' machines without touching their sessions:
 
 | command | shows |
 |---|---|
-| `org status` (`--json` for all of it) | every run: state, milestones done, elapsed, ETA, spend, share of the weekly limit; held runs and the cause of a pause |
+| `org status` (`--json` for all of it) | every run (the state given to a chat or a turn holds only the unfinished ones and those of the last 24 hours): state, milestones done, elapsed, ETA, spend, share of the weekly limit; held runs and the cause of a pause |
 | `org peek <run>` | one run in detail, with its recent activity and running subagents |
 | `org logs <run>` | its activity feed |
 | `org plan <run>` | the plan as frozen before execution (`--current` includes amendments) |

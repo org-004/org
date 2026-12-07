@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 import shutil
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from . import budget, dispatch, graph, hostcap, loop, notify, programs, spec
 from .ledger import Ledger
@@ -423,7 +423,27 @@ def _table(rows: List[List[str]], width: int) -> List[str]:
     return out
 
 
-def render(state: dict, width: Optional[int] = None) -> str:
+RECENT_LIMIT = (20, 86400)  # (most terminal runs, how many seconds back) in a turn's and a chat's table
+
+
+def limit_runs(runs: List[dict], limit: Tuple[int, float], at: Optional[float] = None) -> Tuple[List[dict], int]:
+    """The runs a limited table holds, and how many are left out: every run that is not terminal,
+    and the terminal ones that finished (or, with no `finished_at`, started) within `limit[1]`
+    seconds of `at`, newest first, at most `limit[0]` of them. A terminal run with neither time is left out."""
+    most, back = limit
+    at = now() if at is None else at
+    live = [v for v in runs if not v["terminal"]]
+    recent = [v for v in runs if v["terminal"] and (v["finished_at"] or v["started_at"]) and at - (v["finished_at"] or v["started_at"]) <= back]
+    recent.sort(key=lambda v: -(v["finished_at"] or v["started_at"]))
+    recent = recent[:max(most, 0)]
+    keep = {v["run_id"] for v in live + recent}
+    return [v for v in runs if v["run_id"] in keep], len(runs) - len(keep)
+
+
+def render(state: dict, width: Optional[int] = None, limit: Optional[Tuple[int, float]] = None, at: Optional[float] = None) -> str:
+    """The text of `org status`. With `limit` (`RECENT_LIMIT`; what a turn's message and a chat's state use) the table
+    holds the runs that are not terminal and the recent terminal ones (`limit_runs`), the `!` lines only those runs',
+    and a line after the table says how many are left out. Without it, every run."""
     width = width or shutil.get_terminal_size((140, 40)).columns
     lines = [budget_line(state["budget"])]
     if state.get("pool"):
@@ -439,7 +459,7 @@ def render(state: dict, width: Optional[int] = None) -> str:
     if state.get("loop"):
         lines.append(state["loop"].get("line") or "loop: unknown")
     lines.append("")
-    runs = state["runs"]
+    runs, hidden = limit_runs(state["runs"], limit, at) if limit else (state["runs"], 0)
     if runs:
         rows = [["RUN", "STATE", "DONE", "ELAPSED", "ETA", "SPEND", "PLAN", "CAP", "MACHINE", "NOW"]]
         for v in runs:
@@ -471,8 +491,10 @@ def render(state: dict, width: Optional[int] = None) -> str:
                 lines.append("  ! %s: %s" % (v["run_id"], clip(w, width - 8)))
             if oom_line(v):
                 lines.append("  ! %s: %s" % (v["run_id"], oom_line(v)))
-    else:
+    elif not hidden:
         lines.append("No runs yet.")
+    if hidden:
+        lines.append("… %d older run%s not shown: org status" % (hidden, "" if hidden == 1 else "s"))
     if state["drafts"]:
         lines += ["", "DRAFTS"]
         rows = []

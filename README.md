@@ -250,7 +250,9 @@ spec or reads a run (`org/prompts/manager/specs.md`, `runs.md`). Its last sectio
 session may do itself, and is one of two texts: the confined chat's (the owner approves each
 spec, nothing outside the desk is written) or the direct chat's (see `manager.direct` below).
 A turn of the loop is given the same persona with the direct chat's note, and `org/prompts/turn.md`
-after it. Every chat and every turn has `ORG_ACTOR=manager` in its environment, which is how
+after it. The table of runs in a turn's message, in a chat's persona and in `org ask` holds only the runs
+that are not finished and those that finished in the last 24 hours (at most 20), with a line counting the older ones; `org status` prints every run.
+Every chat and every turn has `ORG_ACTOR=manager` in its environment, which is how
 `org approve`, `org dispatch` and `org release` know the manager is the one asking; `org ask`
 and the reviews do not.
 The table below is the confined chat's.

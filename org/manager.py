@@ -623,7 +623,7 @@ def mode_note(ledger: Ledger) -> str:
 
 def persona(ledger: Ledger, live_state: bool = True, extra: str = "", with_sandbox: bool = False) -> str:
     if live_state:
-        state = status.render(status.collect(ledger, do_sync=False), width=160)
+        state = status.render(status.collect(ledger, do_sync=False), width=160, limit=status.RECENT_LIMIT)
         projects = ledger.projects()
         if projects:
             state += "\n\nPROJECTS\n" + "\n".join(
@@ -731,7 +731,7 @@ def ask(ledger: Ledger, question: str, on_text: Optional[Callable[[str], None]] 
         return {"text": "", "error": "the claude CLI is not on PATH"}
     mgr = ledger.config().get("manager") or {}
     state = status.collect(ledger, do_sync=True)
-    message = "State as of %s:\n\n```\n%s\n```\n\nQuestion: %s" % (fmt_stamp(now()), status.render(state, width=200), question.strip())
+    message = "State as of %s:\n\n```\n%s\n```\n\nQuestion: %s" % (fmt_stamp(now()), status.render(state, width=200, limit=status.RECENT_LIMIT), question.strip())
     session_path = ledger.chat / "session.json"
     session = read_json(session_path, {}) or {}
 
