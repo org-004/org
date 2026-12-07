@@ -671,6 +671,29 @@ def reviews(ledger: Ledger, log=lambda message: None) -> None:
                     pause(ledger, run_id, "review", said)
         except Exception as e:  # noqa: BLE001  (one review's trouble must not stop the others)
             log("plans: the review of %s failed: %s: %s" % (run_id, type(e).__name__, e))
+    current = {current_run(ledger, s) for s in _named_specs(ledger)}
+    for run_id in ledger.run_ids():
+        if run_id in current or (ledger.run(run_id).get("review") or {}).get("state") != "running":
+            continue
+        try:
+            _review_superseded(ledger, run_id, ledger.run(run_id))
+        except Exception as e:  # noqa: BLE001
+            log("plans: the review of %s failed: %s: %s" % (run_id, type(e).__name__, e))
+
+
+def _review_superseded(ledger: Ledger, run_id: str, rec: dict) -> None:
+    """A review still running when its spec was approved or dispatched again: the run is no longer
+    its spec's `current_run`, so nothing reads its answer, but the session was paid for. Its cost goes
+    onto the run (`_spent` adds it), its verdict is not acted on, and the review is closed as `superseded`."""
+    from . import dispatch, review
+
+    rv = rec["review"]
+    out = review.outcome(ledger, run_id, int(rv.get("attempts") or 1))
+    if not out and not dispatch._gone(rv.get("proc") or {}):
+        return  # still running: its cost is taken when it ends
+    cost = out.get("cost_usd") if out and isinstance(out.get("cost_usd"), (int, float)) else 0.0
+    _save(ledger, run_id, lambda r: r["review"].update(state="done", verdict="superseded", finished_at=now(),
+                                                       cost_usd=round(float(r["review"].get("cost_usd") or 0) + cost, 6)))
 
 
 def _finished(rec: dict) -> bool:

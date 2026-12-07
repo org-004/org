@@ -19,7 +19,8 @@ the first words of its message (TURN_OPENING, which is org/loop.py's OPENING) an
 has that key, else "turn"; n is the number its message gives as "(turn <n>)". A turn entry may hold: structured, files,
 commands (argument lists run in the session's working directory and environment before its result, their output on
 stderr), cost, sleep, die, prose, limit (seconds until reset), shells (background shell tasks),
-budget, subagents, no_session, api_error, wakeups. `api_error` ends the turn as an API error that used
+budget, subagents, no_session, api_error, wakeups, trailing. `trailing` is a list of lines printed after the turn's
+result, in order: an object is printed as an event, a string as it is (not JSON, or an empty line). `api_error` ends the turn as an API error that used
 no tokens: cumulative cost and usage unchanged and `model_usage_since_last_result: {}`, as Claude Code
 2.1.330 printed it in run 013. `wakeups: N` prints N further results after the turn's first, each after a
 `system/init`, with `num_turns: 0`, an empty `result` text and an empty per-turn field: a process woken
@@ -262,6 +263,12 @@ def main():
         "id": "msg_" + uuid.uuid4().hex[:12], "model": model, "usage": usage,
         "content": [{"type": "tool_use", "id": "toolu_2", "name": "StructuredOutput", "input": entry["structured"]}]}})
     emit(dict(base, subtype="success", is_error=False, structured_output=entry["structured"], result=json.dumps(entry["structured"])))
+    for extra in entry.get("trailing") or []:
+        if isinstance(extra, str):
+            sys.stdout.write(extra + "\n")
+            sys.stdout.flush()
+        else:
+            emit(extra)
     wake_ups()
     return 0
 

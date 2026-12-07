@@ -239,6 +239,30 @@ class RunnerCase(unittest.TestCase):
         self.assertEqual(sum(1 for e in events if e.get("type") == "result" and e.get("model_usage_since_last_result") == {}), 4)
         self.assertEqual(list(read_json(self.run_dir / "state.json")["cumulative_total"].values()), [0.8])
 
+    def test_lines_after_a_turns_result_do_not_make_the_runner_resume_it(self):
+        # Flaw noted at edb67de: the CLI may print more after `result` (a late notification, an
+        # assistant event, a rate-limit event, text that is not JSON, an empty line). The turn is
+        # over at its result: no `--resume` of it, and the cost is the result's, counted once.
+        sid = "late"
+        late = [
+            {"type": "system", "subtype": "task_notification", "task_id": "t9", "status": "completed", "session_id": sid},
+            {"type": "assistant", "session_id": sid, "parent_tool_use_id": None, "message": {
+                "id": "msg_late", "model": "claude-fable-5-2", "usage": {"input_tokens": 10, "output_tokens": 500,
+                "cache_read_input_tokens": 20000, "cache_creation_input_tokens": 3000},
+                "content": [{"type": "text", "text": "One more thing."}]}},
+            {"type": "rate_limit_event", "session_id": sid, "rate_limit_info": {"status": "allowed"}},
+            "not json at all", "", "[1, 2]",
+        ]
+        turns = {"plan": PLAN_TURN, "milestone:M1": dict(DONE("M1"), trailing=late), "milestone:M2": dict(DONE("M2"), trailing=late),
+                 "report": dict(REPORT, trailing=late)}
+        self.job(turns)
+        self.assertEqual(self.go(), 0)
+        st = self.status()
+        self.assertEqual(st["state"], "done", st.get("end_reason"))
+        self.assertEqual([c["label"] for c in self.calls()], ["plan", "milestone:M1", "milestone:M2", "report"], "no turn ran twice")
+        self.assertAlmostEqual(st["cost"]["confirmed_usd"], 0.25 + 0.3 + 0.3 + 0.1, places=6)
+        self.assertEqual(st["warnings"], [])
+
     def test_no_tokens_a_state_json_from_before_the_fix_is_read(self):
         self.job({"plan": PLAN_TURN})
         old = runner.Runner(self.run_dir)._new_state()

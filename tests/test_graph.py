@@ -453,6 +453,37 @@ class Bounds(GraphCase):
         self.assertEqual(rv["notes"], {"002-second": "note"})
         self.assertIsNone(graph.blocked(self.ledger, self.rec(waiting)))
 
+    def test_a_review_running_when_its_spec_is_run_again_is_costed_and_closed_without_a_verdict(self):
+        # Noted at aa34414: the plan reads the review of its spec's current run only, so the answer
+        # of a review that was running when the spec was approved again was never read, and its
+        # dollars were never put on the run, which `_spent` (the plan's brake) adds up.
+        a, run_id, waiting = self.finished("failed")
+        self.tick()
+        self.assertEqual(self.rec(run_id)["review"]["state"], "running")
+        again = self.made(a, "queued")  # approved or dispatched again: the newest run of the spec
+        self.assertEqual(graph.current_run(self.ledger, a), again)
+        self.tick()
+        self.assertEqual(self.rec(run_id)["review"]["state"], "running", "its session is still running: nothing to cost yet")
+        self.answer(run_id, verdict="retry")
+        spent = graph._spent(self.ledger, run_id)
+        self.tick()
+        rv = self.rec(run_id)["review"]
+        self.assertEqual((rv["state"], rv["verdict"], rv["cost_usd"]), ("done", "superseded", 0.25))
+        self.assertAlmostEqual(graph._spent(self.ledger, run_id), spent + 0.25)
+        self.assertNotIn("paused", self.rec(run_id), "its verdict is not acted on")
+        self.assertEqual(graph.current_run(self.ledger, a), again, "and no run was dispatched for it")
+        self.tick()
+        self.assertEqual(self.rec(run_id)["review"]["cost_usd"], 0.25, "once")
+
+    def test_a_review_that_ended_without_an_answer_after_its_spec_was_run_again_is_closed(self):
+        a, run_id, _ = self.finished("failed")
+        self.tick()
+        self.update(run_id, review=dict(self.rec(run_id)["review"], proc=gone_proc()))
+        self.made(a, "queued")
+        self.tick()
+        rv = self.rec(run_id)["review"]
+        self.assertEqual((rv["state"], rv["verdict"], rv["cost_usd"]), ("done", "superseded", 0.0))
+
     def test_an_invalid_answer_twice_is_a_pause(self):
         _, run_id, _ = self.finished()
         self.tick()

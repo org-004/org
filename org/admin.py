@@ -272,6 +272,8 @@ def rollback(ledger: Ledger, log=print) -> int:
     prev = SHARE / "previous"
     if not prev.is_symlink():
         raise AdminError("there is no earlier release to go back to")
+    if not (SHARE / "current").is_symlink():
+        raise AdminError("there is no release in use (no `current` link in %s), so there is nothing to go back from" % SHARE)
     target = os.readlink(prev)
     now_ = os.readlink(SHARE / "current")
     if not (SHARE / target).is_dir():
