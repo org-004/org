@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from . import budget, spec
 from .ledger import Ledger
@@ -228,6 +228,7 @@ def usage(ledger: Ledger, t: Optional[float] = None, win: Optional[dict] = None)
     rows: Dict[str, dict] = {p["key"]: blank(p["key"], p["name"], p["usd_share"], p["slot_share"]) for p in table["programs"]}
     unassigned = blank(NONE, "(no program)", None, None)
     unassigned["chats_usd"] = 0.0  # of its sessions, the chats: the owner's conversations with the manager
+    unassigned["parts"] = {}  # what the row holds, by `row_part`: {(group, program, kind): {"n": sessions, "usd": cost}}
 
     def row_of(key: str) -> dict:
         return rows.get(key, unassigned)
@@ -261,13 +262,36 @@ def usage(ledger: Ledger, t: Optional[float] = None, win: Optional[dict] = None)
             row = row_of(str(entry.get("program") or NONE))
             row["turns_usd"] += float(cost)
             row["committed_usd"] += float(cost)
-            if entry.get("kind") == "chat" and row is unassigned:
-                unassigned["chats_usd"] += float(cost)
+            if row is unassigned:
+                if entry.get("kind") == "chat":
+                    unassigned["chats_usd"] += float(cost)
+                part = unassigned["parts"].setdefault(row_part(entry), {"n": 0, "usd": 0.0})
+                part["n"] += 1
+                part["usd"] += float(cost)
     for row in list(rows.values()) + [unassigned]:
         row["spent_usd"] = row["runs_usd"] + row["turns_usd"]
         row["standing"] = _standing(row)
     return {"window": win, "window_usd": total_usd, "window_slot_hours": total_hours, "problems": table["problems"],
             "programs": [rows[p["key"]] for p in table["programs"]], "unassigned": unassigned}
+
+
+def row_part(entry: dict) -> Tuple[str, str, str]:
+    """(group, program, kind) of a manager session that is in the "(no program)" row, which says what it is.
+
+    Groups, in the order a report lists them: `chat` (the owner's conversations with the manager),
+    `program` (a session of a program the desk's allocations no longer name, or never named: its
+    `program` is the name and its kind says turn, review or question), `none` (a turn, review or
+    question that names no program) and `audit` (a spend audit recorded as a turn of no program, as
+    audits were before kind `audit` came out of the rows; one of kind `audit` is left out of every row).
+    """
+    kind, program = str(entry.get("kind") or "other"), str(entry.get("program") or NONE)
+    if kind == "chat":
+        return "chat", NONE, kind
+    if program:
+        return "program", program, kind
+    if kind == "turn" and str(entry.get("what") or "").endswith(": audit"):
+        return "audit", NONE, kind
+    return "none", NONE, kind
 
 
 def _standing(row: dict) -> Optional[float]:

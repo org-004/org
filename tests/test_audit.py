@@ -42,6 +42,25 @@ class AuditCase(LoopCase):
         self.old = self.made("done", program="big", dispatched_at=self.closed_end - 3 * DAY, finished_at=self.closed_end - 2.9 * DAY,
                              last_sync_at=self.closed_end - 2.9 * DAY)
 
+    def git(self, cwd, *args):
+        return subprocess.run(["git", "-C", str(cwd)] + list(args), capture_output=True, text=True, check=True).stdout.strip()
+
+    def desk_repo(self):
+        """The desk as a git repository with a remote, as on the installation."""
+        remote = self.tmp / "desk-remote.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], check=True)
+        desk = self.ledger.desk
+        desk.mkdir(parents=True, exist_ok=True)
+        self.git(desk, "init", "-q", "-b", "main")
+        for k, v in (("user.name", "org"), ("user.email", "org@example.invalid")):
+            self.git(desk, "config", k, v)
+        (desk / "journal.md").write_text("a manager's line\n")
+        self.git(desk, "add", "-A")
+        self.git(desk, "commit", "-q", "-m", "first")
+        self.git(desk, "remote", "add", "origin", str(remote))
+        self.git(desk, "push", "-q", "-u", "origin", "main")
+        return remote
+
     def reading(self, resets_at, utilization=0.2):
         write_json(self.ledger.budget_path, {"weekly": {"at": time.time(), "utilization": utilization, "resets_at": resets_at,
                                                         "status": "allowed", "run_id": "x"}})
@@ -156,6 +175,92 @@ class OncePerWindow(AuditCase):
         self.assertEqual(loop.status(self.ledger, self.clock)["window_cost_usd"], 0.0)
 
 
+class ManagerOverhead(AuditCase):
+    """R3, R4: the "(no program)" row of the manager overhead is split into parts that add up to it,
+    and the commits of the desk that changed the shares in the window are listed."""
+
+    def setUp(self):
+        super().setUp()
+        self.win = {"start": self.now - 8 * DAY, "end": self.now - 1 * DAY, "source": "reading"}
+        at = self.now - 4 * DAY
+        rec = lambda kind, cost, what, program=None, when=at: manager.record_session(  # noqa: E731
+            self.ledger, kind, "opus", cost, what, at=when, program=program)
+        for i, cost in enumerate((1.5, 2.25, 0.25)):
+            rec("chat", cost, "chat %d: 3 messages" % i)
+        for cost in (10.0, 2.5):
+            rec("turn", cost, "turn 1: wake", program="layout-gen")
+        rec("review", 1.75, "review of 001-x-r1", program="layout-gen")
+        rec("turn", 0.5, "turn 2: wake")
+        rec("turn", 1.0, "turn 3: wake")
+        rec("review", 0.125, "review of 002-y-r1")
+        rec("turn", 0.875, "turn 4: audit")  # an audit as older versions recorded it: a turn of no program
+        rec("audit", 3.0, "turn 5: audit")  # as this one does: in no row at all
+        rec("turn", 4.0, "turn 6: wake", program="big")  # a current program's: not in the row
+        rec("chat", 99.0, "chat before the window", when=self.win["start"] - DAY)
+
+    def section(self):
+        text = audit.facts(self.ledger, self.win, self.now)
+        return text.split("## Manager overhead")[1]
+
+    def test_the_row_is_split_into_parts_that_add_up_to_it(self):
+        used = programs.usage(self.ledger, self.win["end"], win=self.win)
+        row = used["unassigned"]
+        self.assertAlmostEqual(row["turns_usd"], 4.0 + 12.5 + 1.75 + 1.5 + 0.125 + 0.875, places=6)
+        self.assertAlmostEqual(sum(v["usd"] for v in row["parts"].values()), row["turns_usd"], places=6)
+        self.assertEqual(sum(v["n"] for v in row["parts"].values()), 10)
+        text = self.section()
+        for line in (
+                "- the owner's chats with the manager, on this machine, at list prices: 3, $4.00",
+                "- `layout-gen`, a program the allocations do not name: turns: 2, $12.50",
+                "- `layout-gen`, a program the allocations do not name: reviews: 1, $1.75",
+                "- turns that name no program: 2, $1.50",
+                "- reviews that name no program: 1, $0.12",
+                "- earlier spend audits, recorded as turns of no program: 1, $0.88",
+                "- Sum of the parts: $20.75 (the row: $20.75)",
+                "- Not in the row, and not in any program's: 1 spend audit recorded as such, $3.00."):
+            self.assertIn(line, text)
+        self.assertIn("(which add up to the row; the chats are inside it)", text)
+        self.assertNotIn("in no program's row", text)
+        # chats first, then the programs by name, then the rest
+        order = [text.index(x) for x in ("owner's chats", "`layout-gen`, a program the allocations do not name: turns", "turns that name no program",
+                                         "earlier spend audits")]
+        self.assertEqual(order, sorted(order))
+
+    def test_a_row_with_nothing_in_it_says_so(self):
+        self.win = {"start": self.now - 30 * DAY, "end": self.now - 20 * DAY, "source": "reading"}
+        self.assertIn("- nothing in this window", self.section())
+
+    def commit_allocations(self, when, text, subject):
+        desk = self.ledger.desk
+        (desk / "directives").mkdir(exist_ok=True)
+        (desk / "directives" / "allocations.md").write_text(text)
+        env = dict(os.environ, GIT_COMMITTER_DATE="%d +0000" % when, GIT_AUTHOR_DATE="%d +0000" % when)
+        self.git(desk, "add", "-A")
+        subprocess.run(["git", "-C", str(desk), "commit", "-q", "-m", subject], check=True, env=env)
+        return self.git(desk, "rev-parse", "--short", "HEAD")
+
+    def test_the_commits_that_changed_the_shares_in_the_window_are_listed(self):
+        self.desk_repo()
+        before = self.commit_allocations(self.win["start"] - DAY, "a\n", "shares: before the window")
+        first = self.commit_allocations(self.now - 5 * DAY, "b\n", "shares: 60/40 to 70/30")
+        second = self.commit_allocations(self.now - 2 * DAY, "c\n", "shares: retire layout-gen")
+        (self.ledger.desk / "journal.md").write_text("another line\n")
+        self.git(self.ledger.desk, "commit", "-q", "-am", "journal only")
+        text = self.section()
+        self.assertIn("Commits in the window that changed that file, newest first", text)
+        self.assertIn("`%s` shares: retire layout-gen" % second, text)
+        self.assertIn("`%s` shares: 60/40 to 70/30" % first, text)
+        self.assertLess(text.index(second), text.index(first))
+        self.assertNotIn(before, text)
+        self.assertNotIn("journal only", text)
+
+    def test_no_commit_in_the_window_is_said_and_so_is_a_desk_that_is_not_a_repository(self):
+        self.assertIn("The desk is not a git repository", self.section())
+        self.desk_repo()
+        self.commit_allocations(self.win["start"] - DAY, "a\n", "shares: before the window")
+        self.assertIn("No commit in the window changed that file.", self.section())
+
+
 class ChangesNothing(AuditCase):
     """R2: a fresh session, read-only rules, and only its report written, by org."""
 
@@ -194,24 +299,6 @@ class ChangesNothing(AuditCase):
             self.assertIsNone(self.loop_state().get("paused"))
             self.assertEqual(self.org("status", "--no-sync")[0], 0)
 
-    def git(self, cwd, *args):
-        return subprocess.run(["git", "-C", str(cwd)] + list(args), capture_output=True, text=True, check=True).stdout.strip()
-
-    def desk_repo(self):
-        """The desk as a git repository with a remote, as on the installation."""
-        remote = self.tmp / "desk-remote.git"
-        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], check=True)
-        desk = self.ledger.desk
-        desk.mkdir(parents=True, exist_ok=True)
-        self.git(desk, "init", "-q", "-b", "main")
-        for k, v in (("user.name", "org"), ("user.email", "org@example.invalid")):
-            self.git(desk, "config", k, v)
-        (desk / "journal.md").write_text("a manager's line\n")
-        self.git(desk, "add", "-A")
-        self.git(desk, "commit", "-q", "-m", "first")
-        self.git(desk, "remote", "add", "origin", str(remote))
-        self.git(desk, "push", "-q", "-u", "origin", "main")
-        return remote
 
     def test_the_audit_is_a_fresh_session_that_writes_only_its_report_which_org_commits_and_pushes(self):
         remote = self.desk_repo()

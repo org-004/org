@@ -929,7 +929,13 @@ SIGKILL of the runner's session) and records the run final as `stopped`, `ended_
 `org stop --force`, with an error saying the runner did not answer. What is lost: uncommitted
 work in the container, once the machine is deleted (the next pump deletes a finished run's
 machine). If anything still answers, push it first with `org exec <run> -- ...`. It prints
-which way the run ended.
+which way the run ended. Syncs of the run (the plan's tick, `org sync`, the dashboard) hold its
+lock for at most their transport timeout plus 10 s (`sync.hold_bound`: 55 s for the default 45 s),
+and a forced stop that has got this far writes `.force-stop` in the run's directory, which makes
+them leave the run alone (for up to 10 min) while it waits up to 60 s for the lock, copies what
+can be read (20 s), halts the machine and writes the record under that lock. So against a machine
+that answers nothing a forced stop ends the run in about 60 s (the normal stop's timeout) + 90 s
+(only when memory was raised) + 60 s + 20 s at the most.
 `org graph` prints every plan. Set the address with `org config set notify.url '"https://..."'`
 and check it with `org notify test`.
 

@@ -309,6 +309,60 @@ def _chains(ledger: Ledger, key: str, touched: set) -> List[List[dict]]:
     return out
 
 
+_KIND_WORDS = {"turn": "turns", "review": "reviews", "ask": "questions"}
+
+
+def _unassigned_lines(row: dict, sessions: List[dict]) -> List[str]:
+    """What the "(no program)" row of the table holds, in parts that add up to it: the owner's
+    chats, each program the allocations do not name (retired or never there) by name, the turns
+    and reviews that name no program, and spend audits that were recorded as such a turn."""
+    order = {"chat": 0, "program": 1, "none": 2, "audit": 3}
+    parts = sorted((row.get("parts") or {}).items(), key=lambda kv: (order[kv[0][0]], kv[0][1], kv[0][2]))
+    out = ["The `(no program)` row holds %s of manager sessions that no current program's share is charged: %d sessions, in these parts "
+           "(which add up to the row; the chats are inside it):" % (fmt_usd(row.get("turns_usd") or 0.0), sum(v["n"] for _, v in parts)), ""]
+    for (group, program, kind), v in parts:
+        if group == "chat":
+            what = "the owner's chats with the manager, on this machine, at list prices"
+        elif group == "program":
+            what = "`%s`, a program the allocations do not name: %s" % (program, _KIND_WORDS.get(kind, kind + " sessions"))
+        elif group == "audit":
+            what = "earlier spend audits, recorded as turns of no program"
+        else:
+            what = "%s that name no program" % {"turn": "turns", "review": "reviews", "ask": "questions"}.get(kind, kind + " sessions")
+        out.append("- %s: %d, %s" % (what, v["n"], fmt_usd(v["usd"])))
+    if not parts:
+        out.append("- nothing in this window")
+    else:
+        out.append("- Sum of the parts: %s (the row: %s)" % (fmt_usd(sum(v["usd"] for _, v in parts)), fmt_usd(row.get("turns_usd") or 0.0)))
+    off = [e for e in sessions if e.get("kind") == "audit" and _num(e.get("cost_usd"))]
+    if off:
+        out.append("- Not in the row, and not in any program's: %d spend audit%s recorded as such, %s." % (
+            len(off), "" if len(off) == 1 else "s", fmt_usd(sum(float(e["cost_usd"]) for e in off))))
+    return out
+
+
+def allocation_changes(ledger: Ledger, win: dict) -> List[str]:
+    """The commits of the desk in the window that changed `directives/allocations.md`, one line each
+    (date, short hash, subject): the shares in the tables above are today's, applied to the whole
+    window, and these say when they moved. Says so when there were none, or when the desk is not a git repository."""
+    head = "Shares: the tables above apply the current `directives/allocations.md` to the whole window."
+    try:
+        p = _git(ledger.desk, "log", "--format=%ct|%h|%s", "--", "directives/allocations.md", timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
+        return [head + " The desk's history could not be read (%s), so when the shares changed is not known." % clip(e, 100)]
+    if p.returncode != 0:
+        return [head + " The desk is not a git repository (or has no history of that file), so when the shares changed is not known."]
+    found = []
+    for line in p.stdout.splitlines():
+        t, _, rest = line.partition("|")
+        short, _, subject = rest.partition("|")
+        if t.strip().isdigit() and win["start"] <= int(t) <= win["end"]:
+            found.append("- %s `%s` %s" % (time.strftime("%Y-%m-%d %H:%M", time.localtime(int(t))), short, clip(subject, 120)))
+    if not found:
+        return [head + " No commit in the window changed that file."]
+    return [head + " Commits in the window that changed that file, newest first:", ""] + found
+
+
 def facts(ledger: Ledger, win: dict, now: float) -> str:
     """What org's code holds about window `win`, per program, as Markdown: the numbers the audit
     reads before it reads anything else. Built from the ledger alone."""
@@ -431,8 +485,9 @@ def facts(ledger: Ledger, win: dict, now: float) -> str:
         cost = sum(float(t.get("cost_usd") or 0) for t in mine)
         out.append("| %s | %d | %s | %s | %s |" % (key or "(no program)", len(mine), fmt_usd(cost), fmt_usd(other),
                                                   ("%.0f%%" % (100.0 * p["turns_usd"] / p["spent_usd"])) if p["spent_usd"] > 0 else "—"))
-    chats = used["unassigned"].get("chats_usd") or 0.0
-    out += ["", "- The owner's chats with the manager, on this machine, at list prices: %s (in no program's row)." % fmt_usd(chats), ""]
+    out += [""] + _unassigned_lines(used["unassigned"], sessions)
+    out += [""] + allocation_changes(ledger, win)
+    out.append("")
     return "\n".join(out)
 
 
