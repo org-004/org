@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import threading
 import time
 from typing import Dict, List, Optional
 
@@ -70,8 +71,11 @@ def _run(ledger, node: str, argv: List[str]) -> Optional[str]:
         out = open(logs / ("power-%s.log" % node), "a")
         out.write("%s $ %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), " ".join(argv)))
         out.flush()
-        subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
         out.close()
+        # Nobody waits for it here, and the pump lives on: reaped from a thread, so that it is not left a zombie
+        # (and the interpreter does not warn that a subprocess is still running).
+        threading.Thread(target=proc.wait, daemon=True).start()
         return None
     except OSError as e:
         return str(e)

@@ -8,8 +8,8 @@
     org task new "<title>"         start a draft            org task check <task>
     org task show <task>           print a draft or task    org task ls
                                    (org spec ... is the same command)
-    org approve <spec> [--sha <8+>]  freeze the draft and dispatch an engineer
-    org dispatch <spec>            run an approved spec again
+    org approve <task> [--sha <8+>]  freeze the draft and dispatch an engineer
+    org dispatch <task>            run an approved task again
 
     org plan|report|review <run>   the frozen plan, the report, plan against outcome
     org peek <run>                 what the engineer is doing right now
@@ -31,8 +31,8 @@
     org login                      the logins engineers are given: Claude, GitHub, git identity
     org doctor                     check that this machine is ready to manage engineers
 
-A <run> may be a run id, a unique prefix, or a spec reference (meaning that spec's latest run).
-A <spec> may be its id, its number, or a unique prefix.
+A <run> may be a run id, a unique prefix, or a task reference (meaning that task's latest run).
+A <task> may be its id, its number, or a unique prefix.
 """
 from __future__ import annotations
 
@@ -81,7 +81,7 @@ def cmd_engineer(args) -> int:
     return 2
 
 
-# ---------------------------------------------------------------- specs
+# ---------------------------------------------------------------- tasks
 
 
 def cmd_init(args) -> int:
@@ -283,7 +283,7 @@ def cmd_review(args) -> int:
     print(status.scorecard(ledger, run_id))
     from . import graph
 
-    said = graph.review_text(ledger, run_id)  # the review between specs of a plan, if this run had one
+    said = graph.review_text(ledger, run_id)  # the review between tasks of a plan, if this run had one
     if said:
         print("\n" + said)
     return 0
@@ -337,7 +337,7 @@ def cmd_peek(args) -> int:
         return 0
     p = v["progress"]
     print("%s — %s" % (run_id, status.state_label(v)))
-    print("spec:      %s v%s  %s" % (v["spec_id"], v["spec_version"], clip(v["title"] or "", 70)))
+    print("task:      %s v%s  %s" % (v["spec_id"], v["spec_version"], clip(v["title"] or "", 70)))
     print("machine:   %s %s%s" % (v["machine"]["kind"], v["machine"]["name"], ("   " + v["attach"]) if v.get("attach") else ""))
     print("measured:  %s" % status.machine_line(v))
     print("elapsed:   %s   started %s" % (fmt_dur(v["elapsed_s"]), fmt_clock(v["started_at"])))
@@ -499,7 +499,7 @@ def cmd_project(args) -> int:
         if not brief.exists():
             brief.parent.mkdir(parents=True, exist_ok=True)
             brief.write_text("# %s\n\nProject brief. The manager keeps this current: how to build and test, conventions,\n"
-                             "hot paths, and what past runs learned. Engineers receive it with every spec.\n" % args.name)
+                             "hot paths, and what past runs learned. Engineers receive it with every task.\n" % args.name)
         print("%s: %s" % (args.name, ", ".join(entry["repos"]) or "(no repos yet)"))
         print(brief)
         from . import kpi
@@ -1208,11 +1208,11 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("approve", help="freeze a draft and dispatch an engineer")
     s.add_argument("spec")
     s.add_argument("--sha", help="first 8+ characters of the draft's sha256, from `org spec check`; optional: without it the draft is approved as it stands")
-    s.add_argument("--machine", help="incus, ssh:<name> or local (overrides the spec header)")
+    s.add_argument("--machine", help="incus, ssh:<name> or local (overrides the task header)")
     s.add_argument("--no-dispatch", action="store_true")
     s.set_defaults(fn=cmd_approve)
 
-    s = sub.add_parser("dispatch", help="start a new run of an approved spec")
+    s = sub.add_parser("dispatch", help="start a new run of an approved task")
     s.add_argument("spec")
     s.add_argument("--machine")
     s.set_defaults(fn=cmd_dispatch)
@@ -1372,12 +1372,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(fn=cmd_pump)
 
     s = sub.add_parser("release", help="start a held run of a plan whatever it waited for")
-    s.add_argument("run", help="a run, or a spec (its latest run)")
+    s.add_argument("run", help="a run, or a task (its latest run)")
     s.set_defaults(fn=cmd_release)
     s = sub.add_parser("notify", help="where pauses of a plan are told to you")
     s.add_subparsers(dest="action", required=True).add_parser("test", help="send one test message to notify.url")
     s.set_defaults(fn=cmd_notify)
-    sub.add_parser("graph", help="every plan: its specs in order, their runs, what waits and why").set_defaults(fn=cmd_graph)
+    sub.add_parser("graph", help="every plan: its tasks in order, their runs, what waits and why").set_defaults(fn=cmd_graph)
     s = sub.add_parser("loop", help="the manager's loop: whether it is on, what it waits for; pause and resume it")
     ls = s.add_subparsers(dest="action", required=True)
     a = ls.add_parser("status", help="on or off, paused and why, the last three turns, what it waits for")
