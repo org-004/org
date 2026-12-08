@@ -34,7 +34,7 @@ from .backends import BackendError, for_machine
 from .ledger import Ledger
 from .runner import TERMINAL_STATES
 from .transport import Transport, TransportError
-from .util import now, read_json, read_text, write_json
+from .util import now, read_json, read_text, write_json, write_text
 
 # Resolved, so that a process started from one release keeps bundling that release after the
 # `current` link has moved to another.
@@ -864,6 +864,9 @@ def stop(ledger: Ledger, run_id: str) -> str:
 
 STOP_TIMEOUT_S = 60  # how long the signal of `org stop` may take to be answered
 EXEC_WAIT_S = 90  # how long `org stop --force` waits, after giving a container more memory, for exec to answer
+# How long `org stop --force` waits for the run's lock before it gives up: longer than any sync holds it
+# (`sync.hold_bound`), since the syncs stand off once the stop has said it is waiting.
+FORCE_LOCK_WAIT_S = sync.hold_bound(sync.DEFAULT_TIMEOUT_S) + 5
 FORCE_SYNC_S = 20  # how long `org stop --force` may spend copying the run's files before it halts the machine
 
 
@@ -915,24 +918,37 @@ def stop_force(ledger: Ledger, run_id: str, log=lambda message: None) -> str:
                 break
             time.sleep(1)
         log("it did not answer within %ds" % EXEC_WAIT_S)
-    # Halting loses what the machine alone holds (uncommitted work). Copy what can still be read first.
+    # Halting loses what the machine alone holds (uncommitted work): what can still be read is copied
+    # first, under the lock the halt and the record are written under. Syncs of the run (the plan's
+    # tick, `org sync`, the dashboard) are told to stand off while this waits for it (`sync.FORCE_MARK`):
+    # each holds the lock for at most `sync.hold_bound`, and without the mark a new one would start
+    # the moment the last ended, for as long as the machine does not answer.
+    mark = ledger.run_dir(run_id) / sync.FORCE_MARK
     try:
-        sync.sync_run(ledger, run_id, timeout=FORCE_SYNC_S, slices=2)
-    except Exception:  # noqa: BLE001  (a machine that does not answer is the reason we are here)
-        pass
-    with ledger.run_lock(run_id, wait=5) as held:
-        if not held:
-            raise DispatchError("%s is being synced or its machine removed by another process; try again in a moment" % run_id)
-        rec = ledger.run(run_id)
-        if rec.get("final") or rec.get("machine_removed_at"):
-            return "%s ended meanwhile (%s)" % (run_id, rec.get("state"))
+        write_text(mark, "%r\n" % time.time())
+        with ledger.run_lock(run_id, wait=FORCE_LOCK_WAIT_S) as held:
+            if not held:
+                raise DispatchError("%s is being synced or its machine removed by another process; try again in a moment" % run_id)
+            rec = ledger.run(run_id)
+            if rec.get("final") or rec.get("machine_removed_at"):
+                return "%s ended meanwhile (%s)" % (run_id, rec.get("state"))
+            try:
+                sync._sync_locked(ledger, run_id, rec, FORCE_SYNC_S, 2)
+            except Exception:  # noqa: BLE001  (a machine that does not answer is the reason we are here)
+                pass
+            rec = ledger.run(run_id)
+            try:
+                said = hostcap.halt_machine(ledger, run_id, rec, cfg)
+            except (BackendError, TransportError, OSError) as e:
+                raise DispatchError("%s could not be halted from the host: %s" % (run_id, str(e)[:300]))
+            error = "the runner did not answer `org stop` (%s), so `org stop --force` ended it from the host (%s)" % (cause[:200], said[:200])
+            rec.update(state="stopped", final=True, finished_at=now(), ended_by=hostcap.FORCED_BY, error=error, alive=False)
+            ledger.save_run(run_id, rec)
+    finally:
         try:
-            said = hostcap.halt_machine(ledger, run_id, rec, cfg)
-        except (BackendError, TransportError, OSError) as e:
-            raise DispatchError("%s could not be halted from the host: %s" % (run_id, str(e)[:300]))
-        error = "the runner did not answer `org stop` (%s), so `org stop --force` ended it from the host (%s)" % (cause[:200], said[:200])
-        rec.update(state="stopped", final=True, finished_at=now(), ended_by=hostcap.FORCED_BY, error=error, alive=False)
-        ledger.save_run(run_id, rec)
+            mark.unlink()
+        except OSError:
+            pass
     return "%s was ended from the host: %s" % (run_id, error)
 
 
