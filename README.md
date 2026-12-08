@@ -936,6 +936,8 @@ them leave the run alone (for up to 10 min) while it waits up to 60 s for the lo
 can be read (20 s), halts the machine and writes the record under that lock. So against a machine
 that answers nothing a forced stop ends the run in about 60 s (the normal stop's timeout) + 90 s
 (only when memory was raised) + 60 s + 20 s at the most.
+The host's time cap (`hostcap`) does the same when it acts on a run past its grace: it writes the mark and waits
+up to 60 s (`hostcap.LOCK_WAIT_S`) for the lock, so that syncs back to back do not make it miss the run at every pump.
 `org graph` prints every plan. Set the address with `org config set notify.url '"https://..."'`
 and check it with `org notify test`.
 
