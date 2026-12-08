@@ -43,6 +43,7 @@ turn needs) the host acts, each step after a fresh sync and only while the run i
 from __future__ import annotations
 
 import json
+import time
 from typing import List, Optional, Tuple
 
 from . import backends
@@ -50,12 +51,14 @@ from .backends import BackendError, for_machine
 from .ledger import Ledger
 from .runner import TERMINAL_STATES
 from .transport import TransportError
-from .util import fmt_dur, now, read_json
+from .util import fmt_dur, now, read_json, write_text
 
 GRACE_MIN = 15  # host_cap.grace_min: how long past max_hours the host leaves a run to its runner
 KILL_AFTER_MIN = 5  # host_cap.kill_after_min: how long after asking the host waits before it ends a run itself
 CONFIRM_S = 60  # how long a run must stay past its cap and grace, over two checks, before it is asked
 SYNC_TIMEOUT_S = 30  # how long a fresh sync of a run past its cap may take
+# How long the pump waits for the run's lock: longer than any sync holds it (`sync.hold_bound`), since syncs stand off meanwhile.
+LOCK_WAIT_S = 60  # `sync.hold_bound(sync.DEFAULT_TIMEOUT_S)` is 55 (`sync` is imported late, see `_one`); a test pins it
 BY = "host_cap"  # the record's `ended_by` for a run ended here
 FORCED_BY = "org stop --force"  # the `ended_by` of a run the manager ended from the host (dispatch.stop_force)
 
@@ -166,7 +169,28 @@ def _one(ledger: Ledger, run_id: str, log) -> bool:
     # Decided again from a fresh sync: the record may be minutes old, and a runner that has ended
     # by itself meanwhile is left alone.
     rec = sync.sync_run(ledger, run_id, timeout=SYNC_TIMEOUT_S, slices=2) or rec
-    with ledger.run_lock(run_id, wait=5) as held:
+    # Syncs of the run (the plan's tick, `org sync`, the dashboard) follow one another on a slow machine,
+    # each holding the lock for up to `sync.hold_bound`: they are told to stand off, as for a forced stop
+    # (`sync.FORCE_MARK`), while this waits for it, so that a run that qualifies is not missed every pump.
+    mark_file = ledger.run_dir(run_id) / sync.FORCE_MARK
+    marked = not sync.force_marked(ledger, run_id)  # a stop's own mark is left to it
+    if marked:
+        try:
+            write_text(mark_file, "%r\n" % time.time())
+        except OSError:
+            marked = False
+    try:
+        return _one_locked(ledger, run_id, log)
+    finally:
+        if marked:
+            try:
+                mark_file.unlink()
+            except OSError:
+                pass
+
+
+def _one_locked(ledger: Ledger, run_id: str, log) -> bool:
+    with ledger.run_lock(run_id, wait=LOCK_WAIT_S) as held:
         if not held:
             return False  # another process is pulling or resuming it: the next pump looks again
         rec = ledger.run(run_id)
