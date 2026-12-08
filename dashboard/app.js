@@ -218,9 +218,12 @@ function fmt(value, unit) {
   if (unit === "$") return usd(v);
   if (/^of \d+$/.test(unit || "")) return v.toLocaleString("en-US") + " " + unit;
   if (unit === "h") return v.toFixed(1) + " h";
+  if (unit === "%") return (100 * v).toLocaleString("en-US", { maximumFractionDigits: 1 }) + "%";
   return v.toLocaleString("en-US", { maximumFractionDigits: 2 }) + (unit ? " " + unit : "");
 }
-const outOf = (unit) => { const m = /^of (\d+)$/.exec(unit || ""); return m ? Number(m[1]) : null; };
+// A KPI of unit "%" is a share stored as a fraction (0 to 1) and shown as a percentage, its axis
+// ending at 100%; one of unit "of N" is a count whose axis ends at N.
+const outOf = (unit) => { if (unit === "%") return 1; const m = /^of (\d+)$/.exec(unit || ""); return m ? Number(m[1]) : null; };
 
 function kpisOf(data, program) {
   return data.org_kpis.filter((k) => k.program === program).sort((a, b) => (a.ord || 0) - (b.ord || 0)).map((k) => {
@@ -274,9 +277,9 @@ function chart(k, width, band) {
     root.append(svg("rect", { x: a, y: m.t, width: Math.max(0, b - a), height: ih, class: "band" }),
       svg("text", { x: a + 4, y: m.t + 11, class: "axis-label" }, "chosen cycle"));
   }
-  for (let v = 0; v <= top + 1e-9; v += outOf(k.unit) ? niceStep(top, 3) : step) {
+  for (let v = 0; v <= top + 1e-9; v += k.unit === "%" ? 0.25 : outOf(k.unit) ? niceStep(top, 3) : step) {
     root.append(svg("line", { x1: m.l, x2: m.l + iw, y1: y(v), y2: y(v), class: v === 0 ? "axis" : "grid" }),
-      svg("text", { x: m.l - 6, y: y(v) + 4, "text-anchor": "end", class: "axis-label" }, fmt(v, k.unit === "$" ? "$" : "").replace(/\.00$/, "")));
+      svg("text", { x: m.l - 6, y: y(v) + 4, "text-anchor": "end", class: "axis-label" }, fmt(v, k.unit === "$" || k.unit === "%" ? k.unit : "").replace(/\.00$/, "")));
   }
   const { step: tstep, ticks } = timeTicks(t0, t1, Math.max(2, Math.floor(iw / 80)));
   for (const t of ticks) root.append(svg("text", { x: k.columns ? x(t + DAY / 2) : x(t), y: H - 8, "text-anchor": "middle", class: "axis-label" }, tickLabel(t, k.columns ? DAY : tstep)));
