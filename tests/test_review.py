@@ -176,7 +176,7 @@ class TheMessage(ReviewCase):
         self.assertIn(status.scorecard(self.ledger, run_id).strip(), text)
         self.assertIn((self.ledger.spec_dir(self.second) / "spec.md").read_text().strip(), text)
         self.assertIn("Second", text)
-        self.assertEqual(text.strip().splitlines()[-1], "The waiting specs, whose ids are the `spec` values your notes must use: %s." % self.second)
+        self.assertEqual(text.strip().splitlines()[-1], "The waiting tasks, whose ids are the `spec` values your notes must use: %s." % self.second)
         self.assertIn("data", text)
 
     def test_a_run_without_a_report_says_so(self):

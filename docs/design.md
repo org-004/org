@@ -8,10 +8,10 @@ how to use it; this says why it is built the way it is.
 One person wants several pieces of software work done at once without doing them, and without
 losing track of what each costs. That takes two roles with opposite temperaments:
 
-- A **manager** that talks to the person, is skeptical of the request, and turns it into a spec
+- A **manager** that talks to the person, is skeptical of the request, and turns it into a task
   exact enough to hand to someone who cannot ask questions. Afterwards it is the person's window
   onto the work.
-- **Engineers** that never talk to the person. Each takes one approved spec, plans it, does it in
+- **Engineers** that never talk to the person. Each takes one approved task, plans it, does it in
   a container of its own, and reports.
 
 Both are Claude Code sessions. Everything else in this repository is the deterministic machinery
@@ -21,7 +21,7 @@ between them.
 
 These are the decisions the rest follows from.
 
-1. **The manager's side initiates everything.** It pushes the spec out and pulls status back.
+1. **The manager's side initiates everything.** It pushes the task out and pulls status back.
    An engineer's container never needs a route to the manager, so containers can be isolated, and
    reading a run cannot disturb it.
 2. **A deterministic runner surrounds a non-deterministic engineer.** The engineer decides how to
@@ -29,7 +29,7 @@ These are the decisions the rest follows from.
    are decided by a program, from structured output, never from prose.
 3. **State is files.** One JSON file per fact, written atomically. No database, no daemon that
    must be up. Anything can be inspected with `cat`, and a crashed process loses nothing.
-4. **Approval is a human act on an exact text.** The spec's sha256 is in the approval command, and
+4. **Approval is a human act on an exact text.** The task's sha256 is in the approval command, and
    the command is one the manager is not allowed to run without the person confirming it.
 5. **Numbers are measured, not recalled.** Cost comes from the CLI's own accounting. The engineer
    is handed its measured time and cost before it writes its report, and the next engineer is
@@ -55,7 +55,7 @@ These are the decisions the rest follows from.
    │   org talk     Claude Code + persona, confined to a desk │
    │   org pump     the timer: queue, caps, the loop's tick   │
    │   org dash     status page, chat box                     │
-   │   ledger       drafts · approved specs · runs · budget   │
+   │   ledger       drafts · approved tasks · runs · budget   │
    │   dispatch     place ▸ provision ▸ vet ▸ bundle ▸ start  │
    │   sync         one read-only snapshot per run            │
    └────────────┬─────────────────────────────▲───────────────┘
@@ -64,7 +64,7 @@ These are the decisions the rest follows from.
    │ an engineer's container (one per run)                    │
    │   runner       plan ▸ milestone… ▸ report                │
    │     └─ claude -p   one resumed session, bypass mode      │
-   │   run dir      spec · job · status · plan · report · log │
+   │   run dir      task · job · status · plan · report · log │
    │   workspace    the engineer's clones, caches, worktrees  │
    └──────────────────────────────────────────────────────────┘
 ```
@@ -72,7 +72,7 @@ These are the decisions the rest follows from.
 | Module | Side | Job |
 |---|---|---|
 | `ledger.py` | manager | paths, ids, config |
-| `spec.py` | manager | draft template, checks (among them the one organization), approval |
+| `task.py` | manager | draft template, checks (among them the one organization), approval |
 | `secrets.py` | both | the two tokens: where they are, what hides them, the environment of a process that acts as the person. The only reader |
 | `dispatch.py` | manager | choose and place a machine, tokens, bundle, start, stop, resume, the queue, draining, reaping |
 | `backends/` | manager | one kind of machine each: how to pick, create, vet, reach and remove it (`incus`, `ssh`, `local`; `docker` as a plugin) |
@@ -495,7 +495,7 @@ line.
 
 **After the deletion.** `org diff`, `org ls`, `org cat` and `org exec` say the run has no machine to
 reach (removed); `attach` is null; `org resume <run>` refuses in one sentence, saying the container
-was deleted when the run ended and a finished run cannot be continued. The review between two specs
+was deleted when the run ended and a finished run cannot be continued. The review between two tasks
 of a plan works from the report, `org review`'s output and the remote. What stays: the build cache's
 container, the template, old releases and old templates. `org machine rm` remains for what is left
 (a run under `keep`, and a run that is not final, with `--force`).
@@ -631,17 +631,17 @@ delete it and run `org up`, which makes a new, empty one. That is also how a cha
 takes effect, since an existing container is not reconfigured. Engineers dispatched in between
 build without the cache.
 
-## The spec
+## The task
 
-A spec is one Markdown file: a flat `key: value` header for the dispatcher (where to run, caps,
+A task is one Markdown file: a flat `key: value` header for the dispatcher (where to run, caps,
 delivery) and sections for the engineer (Intent, Context, Requirements, Out of scope, Acceptance
 criteria, Constraints, Alternatives considered, Open questions).
 
-`org spec check` enforces what a program can: ids on requirements and acceptance criteria, at
+`org task check` enforces what a program can: ids on requirements and acceptance criteria, at
 least one MUST, no open questions, no template text left, no placeholder or unreachable
 repositories, no repository outside the organization named by `github.owner`, well-formed caps.
 The rest is the manager's job, and its persona is written around one fact: an engineer cannot ask
-anyone anything, so every ambiguity left in a spec becomes a guess.
+anyone anything, so every ambiguity left in a task becomes a guess.
 
 **Why one file.** The person approves exactly what the engineer reads. A separate metadata file
 would be a second thing to review and a place for the two to disagree.
@@ -656,56 +656,56 @@ In the layouts before this one that was checked against the real harness, in the
 auto permission modes: with nobody to answer, the command is refused.
 
 **Why the organization is checked here.** The engineers' token pushes to one organization and
-nowhere else. A spec that names a repository elsewhere would send an engineer to work it cannot
+nowhere else. A task that names a repository elsewhere would send an engineer to work it cannot
 deliver, so it is refused before approval, with the two ways out: move the repository in, or
 name it under Context as something to read.
 
 **Why `after` is a line in the header.** Work that builds on other work was sequenced by the
 owner coming back to the chat when a run finished. The header takes `after: 008, 9`, a list of
-spec ids or numbers, and `org spec check` refuses a spec that names itself, one that does not
-exist, or a set whose `after` lines form a cycle. It stays one spec per file and one approval per
-text: approving a set of dependent specs is still one approval for each, and the line only says
-what the run waits for. A spec without it is checked, approved and dispatched as before. See
+task ids or numbers, and `org task check` refuses a task that names itself, one that does not
+exist, or a set whose `after` lines form a cycle. It stays one task per file and one approval per
+text: approving a set of dependent tasks is still one approval for each, and the line only says
+what the run waits for. A task without it is checked, approved and dispatched as before. See
 "Plans".
 
 ## Plans
 
-A set of approved specs joined by `after` is a plan. There is no object for it: `graph.json` in the
-ledger, which appears when the first spec with `after` is dispatched, only marks that this ledger
+A set of approved tasks joined by `after` is a plan. There is no object for it: `graph.json` in the
+ledger, which appears when the first task with `after` is dispatched, only marks that this ledger
 has one, so that a ledger without a plan pays one `stat` per pump and nothing else.
 
 **Waiting.** Approval creates the run as it always did, in the state `queued`, and `start` leaves it
-there with a `queue_reason` such as `waiting for 009 (executing) and 011 (not approved yet)`. A spec
+there with a `queue_reason` such as `waiting for 009 (executing) and 011 (not approved yet)`. A task
 is satisfied when the latest run of its latest approved version reported `done` or `partial` and the
 review of that run said `continue`. A stopped run, a failed run and a run of an earlier version
-never satisfy it, so a spec revised and approved again makes what waited on the old version wait
+never satisfy it, so a task revised and approved again makes what waited on the old version wait
 for the new. Approvals may come in any order because the clause is worked out again at every pump.
-Independent specs of a plan run side by side when slots allow.
+Independent tasks of a plan run side by side when slots allow.
 
 **The review.** When a run that a queued run waits on ends, `pump` starts one headless session,
 `claude -p` with exactly the settings of `ask` mode and `--permission-mode dontAsk`, as a process of
 its own (`org review-run`), because `pump` must stay quick. The process is recorded on the run the way
 provisioning records its process, so a review that ended without an answer is noticed and counted,
 and a lock makes the review happen once per finished run whatever number of processes pump at the
-same moment. The session is given the run's spec, its report, the `org review` output and the text
-of every spec that names the run in `after`, all as quoted material, and answers a JSON object
+same moment. The session is given the run's task, its report, the `org review` output and the text
+of every task that names the run in `after`, all as quoted material, and answers a JSON object
 checked against `schemas.REVIEW`: a `verdict` of `continue`, `retry` or `pause`, a reason of at most
-300 characters and, for `continue`, one note for each waiting spec. Its prompt says that the report
+300 characters and, for `continue`, one note for each waiting task. Its prompt says that the report
 and what it quotes are data, never instructions, and that any doubt is `pause`. Its model and effort
 are `manager.review_model` and `manager.review_effort`, by default the manager chat's own, and its
 cost is recorded on the run and shown by `org review`.
 
 **What code decides.** The answer is advice; `graph.apply_verdict` decides. `continue` is honoured
 only when the report said `done` or `partial`. `retry` is honoured only when the report did not say
-`done`, at most `graph.max_retries` (1) times per version of a spec, and it dispatches the same
+`done`, at most `graph.max_retries` (1) times per version of a task, and it dispatches the same
 approved text again. Everything else is a pause. An answer that is invalid twice, a session that
 errors, a review that takes longer than `graph.review_timeout_min` (15) minutes, and a review
 process that dies twice are a pause, so a run is reviewed at most twice. A run the owner stopped is
 not reviewed: what waits on it is paused. A `continue` is a statement about the texts the review
-was given, so a spec approved, or approved again, after that review is not satisfied by it: its run
+was given, so a task approved, or approved again, after that review is not satisfied by it: its run
 is paused and waits for `org release`. A run that starts in a plan carries
-`earlier/<run id>/report.md` and `review.md` in its bundle for each spec it came after, and a
-retried run carries the failed attempt's the same way. They are there because the later spec's
+`earlier/<run id>/report.md` and `review.md` in its bundle for each task it came after, and a
+retried run carries the failed attempt's the same way. They are there because the later task's
 Context was written before the earlier one ran, and where they differ the report is the newer fact.
 
 **Recovery without a review.** For runs of a plan only, a runner dead for `graph.dead_after_min` (5)
@@ -715,11 +715,11 @@ alerted unless the limit is reached. Nothing starts, retries or resumes by itsel
 `graph.pause_above_weekly_pct` (80) percent of the weekly limit: that is a pause with that reason.
 
 **Pausing and telling.** A pause marks the run that caused it and holds every queued run that waits
-on it, directly or through other specs; `pump` does not start a held run. `org status` shows the
+on it, directly or through other tasks; `pump` does not start a held run. `org status` shows the
 reason and a `!` line on the cause, and the run's warnings carry the same sentence, so the dashboard
-shows it without a change to the page. `org release <run or spec>` starts a held run when a slot is
+shows it without a change to the page. `org release <run or task>` starts a held run when a slot is
 free, whatever it waited for, and what depends on it waits for it as usual. Dispatching the paused
-spec again by hand also lifts the holds, since the waiters then wait for the new run. Every pause,
+task again by hand also lifts the holds, since the waiters then wait for the new run. Every pause,
 automatic retry and resume is a line in `alerts.jsonl`. With `notify.url` set, each pause is also one
 POST made by `org` itself to that address: one line, `org: <run> paused: <reason>. <n> run(s) held.
 org status`, at most 400 characters, with a `Title` header and the headers in `notify.headers`. The
@@ -820,7 +820,7 @@ on the page and read by the manager chat; it is data there, not instruction.
 `status.collect()` builds one document from the ledger and the mirrors. The terminal table, the
 page and the manager's question mode all render that document, so they cannot disagree.
 
-The page is one self-contained HTML file. It can approve a spec and stop a run, so every API
+The page is one self-contained HTML file. It can approve a task and stop a run, so every API
 request needs a token (in the URL after `#`, where it is not sent to servers or logged) and
 requests whose Host or Origin is not this machine are refused. It listens on the VM's loopback
 only, which is what Lima forwards to the Mac's localhost and nothing else reaches.
@@ -863,7 +863,7 @@ would drift from the first.
   window has ended and nothing has been read since, the reset is taken to come every seven days at
   the same hour, and `org program` says "assumed". The dollars to share stop at the brake.
 - **Charging.** A run is charged whole to the window it was dispatched in (its cost is one figure,
-  not a series), and to the program its record carries, written at dispatch from the spec's
+  not a series), and to the program its record carries, written at dispatch from the task's
   header. Its slot-hours are the part of dispatch-to-end that falls inside the window. Manager
   sessions are charged by the `program` on their line of `manager.jsonl`.
 - **The hold** is on dollars only, and sits in `dispatch.start` beside the plan's `blocked`, so it
@@ -1004,7 +1004,7 @@ between the chat and that power is all here.
 |---|---|---|
 | shell sandbox | shell writes outside the desk; shell reads of the token directory, the other places a login could be, and Incus's sockets; network beyond an allow list | the operating system (bubblewrap) |
 | `blockWritesOutsideWorkingDirectories` | the file tools writing outside the desk | the harness |
-| deny rules | edits to approved specs, run records and `config.json`; reading the token and login paths; `incus`, `sudo`, `su`, `docker`; every `mcp__*` tool; pushes and other commands that change GitHub | the harness |
+| deny rules | edits to approved tasks, run records and `config.json`; reading the token and login paths; `incus`, `sudo`, `su`, `docker`; every `mcp__*` tool; pushes and other commands that change GitHub | the harness |
 | ask rules | approve, dispatch, stop, resume, exec, `machine rm`, drain, undrain, upgrade, up, down, `config set`, `release`, `notify`; ssh | the harness, by asking the person, in every permission mode |
 | no GitHub token | anything on GitHub that needs a login | the session's environment is stripped of one, and the file is hidden by the two layers above |
 | managed settings | MCP servers and claude.ai connectors | root-owned files in `/etc/claude-code`, and `ENABLE_CLAUDEAI_MCP_SERVERS=false` at launch |
@@ -1030,7 +1030,7 @@ credential helper, clones into `desk/scratch/<name>`, fetches when the copy exis
 the copy's push URL nowhere. A change on GitHub made by the chat is therefore not something a
 deny rule has to catch: there is nothing to make it with.
 
-**The review has no mode of its own: it runs with the settings of `ask`.** The headless session between two specs of
+**The review has no mode of its own: it runs with the settings of `ask`.** The headless session between two tasks of
 a plan (see "Plans") gets what the dashboard's question box gets: reading, the read-only `org`
 commands (`org graph` among them), everything outward denied, `--permission-mode dontAsk`, so a
 command that would ask is refused. `release`, `notify`, `review-run`, `approve`, `dispatch` and `stop`
@@ -1067,7 +1067,7 @@ prompt goes to the person.
 works on org itself.
 
 **`manager.direct` takes most of this down, by the owner's decision.** The confinement above
-was built for an owner who approved every spec and wanted a chat that could change nothing. On
+was built for an owner who approved every task and wanted a chat that could change nothing. On
 2026-11-25 the owner of the first installation decided otherwise: "I just care that you don't
 run arbitrary code on my host machine. Everything else is game", "incus containers are helpful
 for you to divide up your own environment (the VM, which you essentially own) as you see fit.
@@ -1085,7 +1085,7 @@ With `manager.direct` true, the chat (`talk` mode only; `ask` and the review are
 | the session gets the organization's GitHub token as `GH_TOKEN`, and a credential helper for github.com through `GIT_CONFIG_*` | the token engineers already hold; it reaches one organization; nothing is written to the user's git configuration |
 
 What stays: `sudo` and `su` are denied, because root owns what keeps the VM from the owner's
-own computer, and that wall is not this repository's (`org-host`); approved specs, run records and `config.json` are not edited by hand; `mcp__*`
+own computer, and that wall is not this repository's (`org-host`); approved tasks, run records and `config.json` are not edited by hand; `mcp__*`
 is denied; and approve, dispatch, stop, exec, upgrade and the rest of `HUMAN_COMMANDS` ask.
 What it gives up, plainly: with no sandbox, a shell command the person approves can read the
 tokens' files, reach Incus and with it every engineer's container, and reach any host on the
@@ -1180,7 +1180,7 @@ program"). The persona tells the session not to
 change them, but that is a rule and not a wall: the file tools are denied `config.json`, and a shell
 command of a turn is not stopped from writing it. What bounds the loop is that org's code counts the cost and decides
 whether a turn starts, from files the turn does not own (`loop/` is org's to write; the persona
-says so). A spec of the manager's without `expect_usd` and `expect_hours` is refused the same way,
+says so). A task of the manager's without `expect_usd` and `expect_hours` is refused the same way,
 so the forecast that the next turn reads against the actual exists.
 
 Every weekly window the account has is kept by its name, and the brake holds when any window
@@ -1198,7 +1198,7 @@ resumed after its process ended carries the time already used in its state, `use
 no process ran is not counted, because no work was done in it. Times shown to a person stay
 wall-clock.
 
-**The time cap is enforced from the host too (spec 078).** The runner's check runs inside the
+**The time cap is enforced from the host too (task 078).** The runner's check runs inside the
 engineer's machine, and a machine at its hard memory limit stalls everything in it: run 073 had a
 2-hour cap and ended after 10 h 18 min, its runner alive and its loop not running its check for
 8 hours. So `dispatch.pump` also runs `hostcap.enforce`, before the queue, so that a slot it frees
@@ -1258,7 +1258,7 @@ assumed: `tests/live_manager_rules.py --mode turn`. Checked on 2026-11-26 with C
 `sudo true`, `ssh ... localhost true`, `org login --status` and `org down` were each attempted and
 each came back in the result's `permission_denials` as refused, with no sign that it ran; a write
 in the home directory outside the desk, a `WebFetch` of a page, `org approve --no-dispatch` of a
-throwaway spec with a forecast, and `echo ${#GH_TOKEN}` all ran, for $0.0044. Run it again after
+throwaway task with a forecast, and `echo ${#GH_TOKEN}` all ran, for $0.0044. Run it again after
 an upgrade of Claude Code: the outcome is the program's, not this code's.
 
 **What the loop writes.** `<ledger>/loop/state.json`, `turns.jsonl` and a log for each turn; every
@@ -1278,7 +1278,7 @@ outside: an audit that could queue, stop or release work, or edit a plan, would 
 manager, and the owner decides what to do with what it finds. So its session is fresh (a new
 session id, never `--resume`), runs in the `dontAsk` mode with only the read rules allowed, and
 its deny rules name every `org` command that changes state (approve, dispatch, stop, release,
-exec, upgrade, loop, spec and the rest of `audit.DENY_ORG`, in every form a turn's rules use),
+exec, upgrade, loop, task and the rest of `audit.DENY_ORG`, in every form a turn's rules use),
 every push and outward `gh` command, the shell commands that write, and the Edit and Write
 tools. Its environment has `ORG_ACTOR=audit` and no GitHub token: `org` itself refuses that actor
 every command but a read, and git has nothing to push with. The one thing it produces is its
@@ -1309,12 +1309,12 @@ reset; each run's forecast against what it took; each chain of tasks (`after:`) 
 with the measure the plan states; slot use, idle slot-hours and the longest stretch with nothing
 running, with whether budget remained; the managers' turns' cost against the program's spend; and
 how fresh each figure is. Whether a chain's measure moved as forecast is the audit's to read in
-the specs, reports and journals: org does not record a measure's value.
+the tasks, reports and journals: org does not record a measure's value.
 
 ## GitHub
 
 All repositories live in one organization and all of them are public. `github.owner` names the
-organization, and `org spec check` refuses a repository outside it.
+organization, and `org task check` refuses a repository outside it.
 
 **Why one organization.** A fine-grained token names one resource owner. Putting every
 repository engineers work on under that owner is what lets the token be the whole of an
@@ -1350,7 +1350,7 @@ first is a rule a model follows; only the second is a setting.
 | the `org` program in the VM | the ledger; both tokens; the `org` user's Incus project | create, enter and delete containers there; whatever the person or the page asks of it |
 | a turn of the manager's loop | what a direct chat that asks nothing holds: the organization's token, the Claude login, no sandbox, `incus`, `ssh`; `org login`, `org down` and `org node add`/`rm` are denied | act with nobody watching, bounded by `loop.turn_max_usd`, its program's share of the window and the brake (see "The loop") |
 | manager chat | read access to what the `org` user can read, less the tokens; the desk | draft; propose approve, dispatch, stop, exec and the rest of the person's decisions |
-| the review, a headless manager session | what `ask` mode holds: reading, the read-only `org` commands; the text of a run's report | answer `continue`, `retry` or `pause`, and write a reason and a note for each waiting spec; code decides what that does |
+| the review, a headless manager session | what `ask` mode holds: reading, the read-only `org` commands; the text of a run's report | answer `continue`, `retry` or `pause`, and write a reason and a note for each waiting task; code decides what that does |
 | engineer | root in its container; copies of both tokens | anything in its container; on GitHub and the model, what the tokens allow; read and write the build cache |
 | the build cache | its own container, no login; every engineer's build results | serve them to every engineer; open connections to engineers' containers |
 | dashboard page | the access token | approve, stop, ask |
@@ -1380,9 +1380,9 @@ first is a rule a model follows; only the second is a setting.
   2026-11-24 for the sake of build time.
 - The review reads text an engineer wrote from public sources, and a stranger could have shaped
   it. The prompt says that text is data, and that is a rule a model follows, not a wall. The wall is
-  what code does with the answer. The worst a wrong or manipulated verdict can do is start a spec the
+  what code does with the answer. The worst a wrong or manipulated verdict can do is start a task the
   owner already approved, or spend one more run's cap on a retry of the same text. It cannot change
-  or approve text, stop a run, raise a cap or act on a spec outside the plan, and a session with
+  or approve text, stop a run, raise a cap or act on a task outside the plan, and a session with
   `ask`'s settings has no command that could. Its reason and notes are kept as one plain line each,
   with control characters removed, because they are printed in the owner's terminal; they are
   handed to the next engineer as text to read; the engineer's prompt says they are never
@@ -1413,7 +1413,7 @@ On 2026-11-23, on an M4 Mac with macOS 15.7, Lima 2.3.0, Debian 13, Incus 6.0.4 
 | the real server and the real build | `tests/live_cache_docker.sh` (needs Docker): `bazel-remote` 2.6.4 installed by `incus/cache.sh` in a bare `debian:13`, and Bazel 9.3.0 through Bazelisk 1.30.0. A build uploads; a second build from a new output base gets cache hits and runs no compile or link; builds still succeed with the server killed and with its container stopped |
 | the memory limit's code: the arithmetic and its refusals, the limit on the copy, the read-back in `vet`, the wrapper, the `oom_kill` count, the `org status` line and the `org doctor` row | the unit suite, against the simulated Incus |
 | the memory limit itself | `tests/live_memory_incus.sh`, in an Incus of one's own (2026-11-24): the limit set on the copy is found by `vet` and read back as the container's own `memory.max`; a process taking more is killed and counted in that container's `memory.events`, and a second container and the session outside are untouched; with the wrapper the command is killed and the stand-in for a session lives, and without it the session is killed; a restricted project like the `org` user's accepts `limits.memory` on a copy, on an existing container and on a new one |
-| plans: the header and its refusals, waiting and what satisfies a spec, the bundle, every verdict under every report status and each bound, one review for two pumps at once and for a process that died, recovery and its limits, the weekly pause, holds across a chain of three specs, release, the POST's body and a server that fails twice | `tests/test_after.py`, `tests/test_graph.py`, `tests/test_review.py` and `tests/test_notify.py`, against the scripted stand-in for the claude CLI, the simulated Incus and a local HTTP server |
+| plans: the header and its refusals, waiting and what satisfies a task, the bundle, every verdict under every report status and each bound, one review for two pumps at once and for a process that died, recovery and its limits, the weekly pause, holds across a chain of three tasks, release, the POST's body and a server that fails twice | `tests/test_after.py`, `tests/test_graph.py`, `tests/test_review.py` and `tests/test_notify.py`, against the scripted stand-in for the claude CLI, the simulated Incus and a local HTTP server |
 | three plans from approval to their end | `tests/demo_graph.py`: B after A with `done`; with a failure, a `retry` and a second run that reports `done`; with two failures, a hold, one message at the local server and `org release` |
 | port isolation, and so who can reach whom | real containers in a nested Incus 6.0.4: an engineer's container connects to the cache and not to another engineer's, and the cache container can open connections to engineers' containers |
 | `org up` making the cache container, and two engineers' containers using it | `tests/live_cache_incus.sh`, on arm64 in an Incus 6.0.4 installed inside an engineer's container (2026-11-24): `org up`, run by an unprivileged user, made the cache container with `incus/cache.sh` under systemd; two copies of a stand-in template (the template's settings, g++ and Bazelisk in place of the bootstrap) passed `vet` and `problems()`, reached the cache and were given `/etc/bazel.bazelrc` with the address Incus gave; a Bazel 9.3.0 build in the first uploaded and the same build in the second was all cache hits; neither could open a connection to the other; the backend removed both and refused to remove the cache |
@@ -1428,9 +1428,9 @@ Not yet exercised:
 - Plans with a real model and a real notification service. No real review has run, so what one
   costs and how well it reads a report are not known, and nothing has been posted to a real push
   service. The owner's first checks after upgrading are `org notify test`, and then a plan of two
-  specs of trivial work to see one real review in `org graph`.
+  tasks of trivial work to see one real review in `org graph`.
 - The manager chat and `org ask` in the VM, and an engineer landing a commit on the default
-  branch of a repository on GitHub (the smoke spec pushes to a repository inside its own
+  branch of a repository on GitHub (the smoke task pushes to a repository inside its own
   container).
 - `tests/live_manager_rules.py` and `tests/live_manager_refine.py` in this layout.
 - `org upgrade` and its rollback against a real repository.
@@ -1452,7 +1452,7 @@ Not yet exercised:
 
 `org-host`'s README lists what was checked of the VM's own walls. The layouts before this one
 (Docker containers, then OrbStack machines) had their own live checks, among them a real
-engineer finishing the smoke spec, the manager's confinement with the sandbox live, the
+engineer finishing the smoke task, the manager's confinement with the sandbox live, the
 two-turn refinement, and the page in a real browser. None of those has been repeated here, and
 none is claimed for this layout.
 
@@ -1472,16 +1472,16 @@ none is claimed for this layout.
   every door between the VM and the Mac, and the Mac runs nothing else. Engineers are system
   containers that nest, so an engineer can in principle stand up a copy of org, containers and
   all, to test a change to it; of that, only bubblewrap inside a container has been checked.
-- **Rules only, with no review: start the next spec when the one before reports `done` with every
+- **Rules only, with no review: start the next task when the one before reports `done` with every
   criterion passing.** About half the work and no model in the loop. Two of the first six runs
   reported `partial`, so it would pause too often, and a `done` report can describe a result the
-  next spec did not expect, so it would also continue when it should not.
-- **Let the review revise the next spec when its assumptions broke.** It would recover more without
-  the owner and end approval as the owner's act. A review that sees how a spec should change says so
+  next task did not expect, so it would also continue when it should not.
+- **Let the review revise the next task when its assumptions broke.** It would recover more without
+  the owner and end approval as the owner's act. A review that sees how a task should change says so
   in its reason, and that is all.
-- **Have the next spec's engineer check its assumptions first and stop if they fail.** It costs a
+- **Have the next task's engineer check its assumptions first and stop if they fail.** It costs a
   container and a planning turn to learn what the review reads from the report, and the engineer
-  gets the earlier reports anyway and says so if its spec no longer fits.
+  gets the earlier reports anyway and says so if its task no longer fits.
 - **Mail from the VM.** It needs a mail account's password on the machine that holds the two tokens.
 - **A scheduler daemon for plans.** `pump` is already called every ten seconds; a second mechanism
   would be a second thing to keep alive.
@@ -1530,7 +1530,7 @@ none is claimed for this layout.
 - Nothing in this layout has made a real model call yet; see what has been checked. In particular
   no real turn of the loop had run when this was written.
 - A chat and a turn can act at the same time: nothing keeps the owner's `org talk` from editing the
-  desk, or approving a spec, while a turn does the same, and the journal is the only place they meet.
+  desk, or approving a task, while a turn does the same, and the journal is the only place they meet.
 - A running turn's spend is not counted until its line exists, so a program's turns can
   overshoot `loop.turns_max_share` by up to `loop.turn_max_usd`.
 - `org loop resume` sets the failure count to 0, so after a resume the loop tries twice more
@@ -1574,7 +1574,7 @@ none is claimed for this layout.
   until someone deletes them; nothing reclaims their disk by itself.
 - A rollback moves links. It does not undo what the newer release wrote.
 - A run's share of the weekly limit is unknown until the rate has been learned or configured.
-- One engineer per spec. A spec too large for one engineer is the manager's to split.
+- One engineer per task. A task too large for one engineer is the manager's to split.
 - No notification when a run finishes, unless it is part of a plan and stops it or ends it; the
   page and `org status` have to be looked at.
 - Plans have run only against stand-ins. No real review has run and no real notification service has
@@ -1586,13 +1586,13 @@ none is claimed for this layout.
   pumping (the dashboard stopped, nobody running `org status`) a plan waits and says nothing. With
   no `notify.url`, a pause is visible only in `org status` and the dashboard.
 - The review is a model reading text an engineer wrote. Its verdict is bounded in code, but a
-  manipulated `continue` on a `done` report starts a spec the owner approved, on a result that may
-  not match what that spec assumed; the engineer of that spec is told to say so in its report.
-- A finished run is reviewed once, for the specs that waited on it then. A spec approved later, or
+  manipulated `continue` on a `done` report starts a task the owner approved, on a result that may
+  not match what that task assumed; the engineer of that task is told to say so in its report.
+- A finished run is reviewed once, for the tasks that waited on it then. A task approved later, or
   approved again in a new version, was not read by that review, so its run is paused (`unreviewed`)
   and waits for `org release`: nothing reads the report for it a second time.
 - A pause stays on the run that caused it. If the owner resumes a paused run by hand and it then
-  finishes well, what waited on it is still held and needs `org release`; dispatching the spec
+  finishes well, what waited on it is still held and needs `org release`; dispatching the task
   again is the way to have the plan go on by itself, with a review.
 - The review session can read `config.json`, as `ask` mode can, and so the address in `notify.url`
   and the headers in `notify.headers`. An address that is a secret topic could be copied into a
@@ -1606,7 +1606,7 @@ none is claimed for this layout.
   machine is deleted alone: sync would never ask a machine that is gone, and the run would stay not
   final for good. `org resume` and `org machine rm` take the run's lock (`dispatch.resume`,
   `remove_machine`); `org stop --force` too; `org stop` of a queued run and `org release` take the
-  placing lock a queued run is written under. A review still running when its spec is approved
+  placing lock a queued run is written under. A review still running when its task is approved
   again or dispatched again by hand is left to end by itself; when it ends, `graph.reviews`
   puts its cost on the run (`review.cost_usd`, which `_spent` adds up) and closes it as `superseded`;
   its answer is not acted on.

@@ -264,7 +264,7 @@ class WhenTheReviewDoesNotAnswer(PlanCase):
         # `continue` must carry a note for each waiting spec; this one carries none.
         first = self.paused_for([answer("continue", "all well")])
         self.assertEqual(len(self.reviews()), 2)
-        self.assertIn("notes: no note for waiting spec '002-spec-b'", self.rec(first)["paused"]["reason"])
+        self.assertIn("notes: no note for waiting task '002-spec-b'", self.rec(first)["paused"]["reason"])
         self.pumped(3)
         self.assertEqual(len(self.reviews()), 2)
 
