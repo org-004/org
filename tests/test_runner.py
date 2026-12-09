@@ -11,6 +11,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -355,6 +356,78 @@ class RunnerCase(unittest.TestCase):
         self.assertEqual(len(state["waits"]), 1)
         self.assertIn("usage limit", self.output)
         self.assertIn("has now reset", self.calls()[1]["prompt"])
+
+    # ------------------------------------------------------------ the usage limit, checked again (R2 of spec 433)
+    def fake_clock(self):
+        """The runner's clock and its sleeping, made one: a sleep moves the clock and takes no time. Returns the
+        record of what each `_sleep` was asked for, with the `waiting_until` the status showed at that moment."""
+        offset = [0.0]
+        sleeps = []
+        real = runner.Runner._sleep
+
+        def clock():
+            return time.time() + offset[0]
+
+        def advance(seconds):
+            offset[0] += seconds
+
+        def spy(runner_self, seconds):
+            sleeps.append({"for": seconds, "shows": (runner_self.state.get("waiting_until") or 0) - clock()})
+            return real(runner_self, seconds)
+
+        for patcher in (mock.patch.object(runner, "now", clock), mock.patch.object(runner.time, "sleep", advance),
+                        mock.patch.object(runner.Runner, "_sleep", spy)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return sleeps, offset
+
+    def test_a_run_at_the_limit_checks_again_and_goes_on_when_the_reset_came_early_with_a_new_reset_time(self):
+        sleeps, offset = self.fake_clock()
+        later = dict(PLAN_TURN, resets_in=7 * 86400, util=0.05)
+        self.job({"plan": [{"limit": 7200}, {"limit": 7200}, later], "milestone:M1": DONE("M1"), "milestone:M2": DONE("M2"), "report": REPORT},
+                 engineer={"limit_recheck_min": 30, "limit_pad_s": 60})
+        self.go()
+        self.assertEqual(self.status()["state"], "done")
+        self.assertEqual([round(s["for"]) for s in sleeps], [1800, 1800], "two checks, each half an hour on, instead of one sleep of two hours")
+        self.assertTrue(all(abs(s["shows"] - s["for"]) < 5 for s in sleeps), "waiting_until is the next check: %s" % sleeps)
+        self.assertLess(offset[0], 3700, "the run went on an hour in, long before the reset it first read")
+        plan_calls = [c for c in self.calls() if c["label"] == "plan"]
+        self.assertEqual(len(plan_calls), 3)
+        self.assertIn("has now reset", plan_calls[-1]["prompt"])
+        waits = read_json(self.run_dir / "state.json")["waits"]
+        self.assertEqual(len(waits), 1)
+        self.assertAlmostEqual(waits[0]["until"] - waits[0]["from"], 3600, delta=5)
+
+    def test_a_run_at_the_limit_goes_on_when_only_the_use_fell_and_the_reset_time_stayed(self):
+        sleeps, offset = self.fake_clock()
+        same = dict(PLAN_TURN, resets_in=7200, util=0.02)
+        self.job({"plan": [{"limit": 7200}, same], "milestone:M1": DONE("M1"), "milestone:M2": DONE("M2"), "report": REPORT},
+                 engineer={"limit_recheck_min": 30})
+        self.go()
+        self.assertEqual(self.status()["state"], "done")
+        self.assertEqual([round(s["for"]) for s in sleeps], [1800])
+        self.assertLess(offset[0], 1900)
+
+    def test_a_run_at_the_limit_with_no_early_reset_keeps_waiting_until_the_reset(self):
+        sleeps, offset = self.fake_clock()
+        self.job({"plan": [{"limit": 3000}, {"limit": 3000}, PLAN_TURN], "milestone:M1": DONE("M1"), "milestone:M2": DONE("M2"), "report": REPORT},
+                 engineer={"limit_recheck_min": 30, "limit_pad_s": 60})
+        self.go()
+        self.assertEqual(self.status()["state"], "done")
+        self.assertEqual(len(sleeps), 2)
+        self.assertEqual(round(sleeps[0]["for"]), 1800)
+        self.assertAlmostEqual(sleeps[1]["for"], 3000 + 60 - 1800, delta=5, msg="the second stretch ends at the reset (and its pad)")
+        self.assertGreaterEqual(offset[0], 3000, "it did not go on before the reset")
+        self.assertEqual(len([c for c in self.calls() if c["label"] == "plan"]), 3)
+        self.assertEqual(self.status()["retries"], 0)
+
+    def test_a_recheck_of_zero_sleeps_to_the_reset_as_before(self):
+        sleeps, offset = self.fake_clock()
+        self.job({"plan": [{"limit": 7200}, PLAN_TURN], "milestone:M1": DONE("M1"), "milestone:M2": DONE("M2"), "report": REPORT},
+                 engineer={"limit_recheck_min": 0, "limit_pad_s": 60})
+        self.go()
+        self.assertEqual(len(sleeps), 1)
+        self.assertAlmostEqual(sleeps[0]["for"], 7260, delta=5)
 
     def test_lost_session_is_replaced(self):
         self.job({"plan": PLAN_TURN, "milestone:M1": [{"no_session": True}, {"no_session": True}, DONE("M1")],

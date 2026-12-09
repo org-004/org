@@ -19,7 +19,7 @@ the first words of its message (TURN_OPENING, which is org/loop.py's OPENING) an
 has that key, else "turn"; n is the number its message gives as "(turn <n>)". A turn entry may hold: structured, files,
 commands (argument lists run in the session's working directory and environment before its result, their output on
 stderr), cost, sleep, die, prose, limit (seconds until reset), shells (background shell tasks),
-budget, subagents, no_session, api_error, wakeups, trailing. `trailing` is a list of lines printed after the turn's
+budget, subagents, no_session, api_error, wakeups, trailing, util and resets_in (what the turn's reading of the limit says: 0..1 and seconds to reset). `trailing` is a list of lines printed after the turn's
 result, in order: an object is printed as an event, a string as it is (not JSON, or an empty line). `api_error` ends the turn as an API error that used
 no tokens: cumulative cost and usage unchanged and `model_usage_since_last_result: {}`, as Claude Code
 2.1.330 printed it in run 013. `wakeups: N` prints N further results after the turn's first, each after a
@@ -154,6 +154,11 @@ def main():
 
     util = scenario.get("utilization", 0.2) + 0.01 * sum(counts.values())
     resets = int(time.time()) + 36 * 3600
+    # A turn's reading of the limit may be made to say something else: `util` (0..1) and `resets_in` (seconds).
+    if entry.get("util") is not None:
+        util = entry["util"]
+    if entry.get("resets_in") is not None:
+        resets = int(time.time()) + int(entry["resets_in"])
     if entry.get("limit") is not None:
         resets = int(time.time()) + int(entry["limit"])
         emit({"type": "rate_limit_event", "session_id": sid, "rate_limit_info": {

@@ -197,7 +197,11 @@ after a restart or a lost `loop/state.json`, and a failed one is not tried again
    `org config set`. `graph.pause_above_weekly_pct` (default 80) is the brake: when any weekly
    window of the account that is not stale is at or above it, no turn starts, and `org approve`,
    `org dispatch` and `org release` run by the manager are refused; one message is sent when it
-   first holds a turn back, saying when the limit resets. `loop.turns_max_share` (default 0.4) is
+   first holds a turn back, saying when the limit resets. While the brake holds on a reading older
+   than `loop.probe_after_min` minutes (default 30; 0: never), the loop takes a fresh reading itself,
+   at most once per interval, with a minimal `claude -p` call on `loop.probe_model` (default `haiku`;
+   a fraction of a cent, recorded as run `loop:probe`), so that an early reset of the limit lifts the
+   brake without anyone acting; a call that fails is logged and nothing else happens. `loop.turns_max_share` (default 0.4) is
    the part of a program's dollars its manager's turns may cost in a window. And
    `loop.window_max_usd` (default 150) bounds the turns of a window where there are no programs or
    their dollars are not known yet.
@@ -357,7 +361,8 @@ The runner, not the engineer, owns the things that must not depend on a model re
   `host_cap.kill_after_min` (5) later is ended by halting its machine (`incus stop --force`)
   and recorded `partial` or `failed` with an error that names the host's time cap.
 - **Recovery.** A turn that crashes or ends in prose is resumed with a nudge. A usage limit is
-  waited out until the reset. A session that cannot be resumed is replaced, and the engineer is
+  waited out until the reset, trying the turn again every `engineer.limit_recheck_min` minutes
+  (default 30; 0: sleep to the reset) so that an early reset of the limit lets the run go on. A session that cannot be resumed is replaced, and the engineer is
   told to read its own plan and the repositories. A runner that dies is restarted with
   `org resume` and continues from the last finished step.
 - **Honesty.** `done` is lowered to `partial` unless every acceptance criterion in the task is

@@ -350,6 +350,9 @@ def tick(ledger: Ledger, log=lambda message: None, clock: Optional[Clock] = None
          title `PAUSED_TITLE`, body "<reason through notify.clean>. org talk". The state is
          written as soon as this step is done, so that a later step that fails sends nothing twice.
       3. `notify.flush`, so what step 2 queued leaves now (graph.tick flushes only with a plan).
+      3b. `probe.maybe` (R1 of spec 433): while the brake holds on a reading older than
+         `loop.probe_after_min` (30), and none was tried in that time, take a reading with a minimal
+         `claude -p` call and record it as run `loop:probe`; a call that fails is logged, nothing more.
       4. Nothing more when paused, when `manager.turn_problems` lists anything, or while a turn
          runs.
       5. `due`: the reason a turn is due, or None. The first ticks of `settled` and `trouble` are
@@ -395,6 +398,11 @@ def _tick(ledger: Ledger, log, clock: Clock) -> Optional[str]:
     step("reap", lambda: reap(ledger, state, now))
     step("state", lambda: _write_state(ledger, state))
     step("notify", lambda: notify.flush(ledger))
+    # While the brake holds on an old reading nothing starts and so none arrives: take one (R1 of spec 433).
+    from . import probe
+
+    if step("probe", lambda: probe.maybe(ledger, state, now, log)):
+        step("state", lambda: _write_state(ledger, state))
     if state.get("paused") or state.get("running"):
         return None
     from . import audit

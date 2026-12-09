@@ -589,6 +589,13 @@ class Runner:
             return min(resets) - now() + float(self.cfg.get("limit_pad_s", 60))
         return float(self.cfg.get("limit_default_wait_s", 900))
 
+    def _limit_recheck(self) -> float:
+        """Seconds between tries while the usage limit holds; 0 when the run sleeps to the reset time."""
+        value = self.cfg.get("limit_recheck_min", 30)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            value = 30
+        return max(float(value), 0.0) * 60.0
+
     def _why(self, res: dict) -> str:
         if res.get("silent"):
             return "the process produced no output for too long and was restarted"
@@ -603,6 +610,7 @@ class Runner:
         max_retries = int(self.cfg.get("max_turn_retries", 3))
         backoff = float(self.cfg.get("retry_backoff_s", 30))
         retries, text, lost_sessions = 0, prompt, 0
+        episode, previous = None, None  # the usage-limit wait in progress, and the state before it
         while True:
             if self._stop_now():
                 raise Stop()
@@ -632,18 +640,30 @@ class Runner:
             wait = self._limit_wait(res)
             if wait is not None:
                 until = now() + wait
-                st["waits"].append({"from": now(), "until": until, "reason": "usage limit"})
-                st["waiting_until"] = until
-                previous = st["state"]
-                self.set(state="waiting", detail="usage limit reached; resuming at %s" % time.strftime("%a %H:%M", time.localtime(until)))
-                self.say("usage limit reached; waiting %s" % fmt_dur(wait))
-                self._sleep(wait)
+                recheck = self._limit_recheck()
+                if episode is None:
+                    episode = {"from": now(), "until": until, "reason": "usage limit"}
+                    st["waits"].append(episode)
+                    self.say("usage limit reached; waiting %s, checking again every %s" % (fmt_dur(wait), fmt_dur(recheck))
+                             if recheck else "usage limit reached; waiting %s" % fmt_dur(wait))
+                previous = st["state"] if previous is None else previous
+                # Sleep to the reset time, or to the next check if that comes first: an early reset of the
+                # limit shows then as a turn that is no longer rejected.
+                nxt = min(until, now() + recheck) if recheck else until
+                episode["until"] = nxt
+                st["waiting_until"] = nxt
+                clock = time.strftime("%a %H:%M", time.localtime(nxt))
+                self.set(state="waiting", detail="usage limit reached; %s %s" % ("resuming at" if nxt >= until else "next check at", clock))
+                self._sleep(nxt - now())
                 st["waiting_until"] = None
                 if self.meter.rate_limit:
                     self.meter.rate_limit["status"] = None
-                self.set(state=previous, detail="resuming after the usage limit reset")
+                self.set(state=previous, detail="resuming after the usage limit reset" if nxt >= until else "checking whether the usage limit is lifted")
+                if nxt >= until:
+                    episode, previous = None, None
                 text = render(NUDGE, why="the usage limit was reached and has now reset", original=prompt)
                 continue
+            episode, previous = None, None
             retries += 1
             st["retries"] = st.get("retries", 0) + 1
             if retries > max_retries:

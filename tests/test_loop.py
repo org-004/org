@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
-from org import budget, dispatch, loop, manager, notify, schemas, status  # noqa: E402
+from org import budget, dispatch, loop, manager, notify, probe, schemas, status  # noqa: E402
 from org.runner import TERMINAL_STATES  # noqa: E402
 from org.util import read_json, write_json  # noqa: E402
 from fake_notify import Receiver  # noqa: E402
@@ -1075,6 +1075,146 @@ class AnUnreadableState(LoopCase):
         loop.message_path(self.ledger, 2).write_text("")
         self.assertEqual(self.tick(), "bootstrap")
         self.assertEqual(self.launches, [3])
+
+
+class TheProbe(LoopCase):
+    """R1 of spec 433: while the brake holds on a reading older than `loop.probe_after_min`, the loop takes
+    one itself. The clock is the test's (`self.now`); the readings are written by hand, as `read` is stood in
+    for by a function that returns what a `claude -p` call's `rate_limit_event` would say."""
+
+    def reading(self, utilization, age_min, resets_at=None):
+        """The newest reading in the budget file, taken `age_min` minutes before the test's now."""
+        self.resets = resets_at or time.time() + 50 * 3600
+        write_json(self.ledger.budget_path, {"weekly": {"at": self.now - age_min * 60, "utilization": utilization, "resets_at": self.resets,
+                                                        "status": "allowed", "run_id": "x"},
+                                             "windows": {"seven_day": {"at": self.now - age_min * 60, "utilization": utilization,
+                                                                       "resets_at": self.resets, "status": "allowed", "run_id": "x"}}})
+
+    def stand_in(self, utilization, resets_at=None, fail=None):
+        """What `probe.read` answers: this utilization, this reset time (default: the held reading's)."""
+        self.calls = []
+
+        def read(ledger):
+            self.calls.append(self.now)
+            if fail:
+                raise RuntimeError(fail)
+            return {"status": "allowed", "type": "seven_day", "resets_at": resets_at or self.resets, "at": 0, "probe_cost_usd": 0.0004,
+                    "windows": {"seven_day": {"utilization": utilization, "resets_at": resets_at or self.resets, "status": "allowed"}}}
+
+        patcher = mock.patch.object(probe, "read", read)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_an_early_reset_with_a_new_reset_time_lifts_the_brake_and_the_turn_starts(self):
+        self.reading(0.85, age_min=40)
+        self.stand_in(0.04, resets_at=time.time() + 7 * 86400)
+        self.assertEqual(self.tick(), "bootstrap")
+        self.assertEqual(len(self.calls), 1)
+        week = budget.weekly(self.ledger)
+        self.assertEqual((week["run_id"], week["utilization"]), ("loop:probe", 0.04))
+        self.assertIsNone(__import__("org.graph", fromlist=["x"]).over_budget(self.ledger))
+
+    def test_an_early_reset_with_the_same_reset_time_and_a_lower_use_lifts_the_brake_too(self):
+        self.reading(0.85, age_min=40)
+        self.stand_in(0.04)
+        self.assertEqual(self.tick(), "bootstrap")
+        week = budget.weekly(self.ledger)
+        self.assertEqual((week["run_id"], week["utilization"], week["resets_at"]), ("loop:probe", 0.04, self.resets))
+        self.assertEqual(self.loop_state()["probe_at"], self.now)
+
+    def test_a_queued_run_starts_once_the_probe_lifts_the_brake(self):
+        from org import graph
+
+        self.reading(0.85, age_min=40)
+        record = self.ledger.run(self.made("queued", retry_of="x"))
+        self.assertIn("weekly limit", graph.blocked(self.ledger, record))
+        self.stand_in(0.04)
+        self.tick()
+        self.assertIsNone(graph.blocked(self.ledger, record))
+
+    def test_while_the_brake_holds_one_probe_per_interval_and_the_brake_stays(self):
+        self.reading(0.85, age_min=40)
+        self.stand_in(0.86)
+        for minutes, calls in ((0, 1), (10, 1), (19, 1), (1, 2), (29, 2), (1, 3)):
+            self.assertIsNone(self.tick(minutes))
+            self.assertEqual(len(self.calls), calls, (minutes, self.calls))
+        self.assertEqual(self.launches, [])
+        self.assertEqual(budget.weekly(self.ledger)["run_id"], "loop:probe")
+
+    def test_a_reading_younger_than_the_interval_is_not_probed_until_it_is_older(self):
+        self.reading(0.85, age_min=10)
+        self.stand_in(0.04)
+        self.assertIsNone(self.tick())
+        self.assertIsNone(self.tick(19))
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.tick(2), "bootstrap")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_the_interval_is_a_setting(self):
+        self.turn_on(probe_after_min=5)
+        self.reading(0.85, age_min=6)
+        self.stand_in(0.86)
+        self.tick()
+        self.assertEqual(len(self.calls), 1)
+        self.set(loop={"probe_after_min": 0})
+        self.tick(600)
+        self.assertEqual(len(self.calls), 1, "0 turns probing off")
+        self.assertEqual(loop_default("probe_after_min"), 30)
+
+    def test_no_probe_while_the_brake_is_off_or_there_is_no_reading_or_it_is_stale(self):
+        self.stand_in(0.86)
+        for kind in ("none", "low", "stale"):
+            if kind == "low":
+                self.reading(0.3, age_min=600)
+            elif kind == "stale":
+                self.reading(0.9, age_min=600, resets_at=time.time() - 60)
+            else:
+                self.ledger.budget_path.exists() and self.ledger.budget_path.unlink()
+            self.tick(10)
+        self.assertEqual(self.calls, [])
+
+    def test_a_probe_that_fails_is_logged_and_the_loop_goes_on(self):
+        self.reading(0.85, age_min=40)
+        self.stand_in(0.04, fail="Not logged in")
+        said = []
+        self.now += 0
+        self.assertIsNone(loop.tick(self.ledger, said.append, clock=self.clock))
+        self.assertTrue(any("probe failed" in m and "Not logged in" in m for m in said), said)
+        self.assertIn("Not logged in", self.loop_state()["probe_failed"])
+        self.assertIsNone(self.loop_state().get("paused"))
+        self.assertIsNone(self.tick(5))
+        self.assertEqual(len(self.calls), 1, "a failed try counts as a try")
+        self.assertEqual(budget.weekly(self.ledger)["run_id"], "x")
+        self.assertIsNone(self.tick(30))
+        self.assertEqual(len(self.calls), 2)
+
+    def test_the_call_is_minimal_and_its_reading_is_kept(self):
+        cmd = probe.command(self.ledger)
+        self.assertEqual(cmd[cmd.index("--model") + 1], "haiku")
+        self.assertEqual(cmd[cmd.index("--tools") + 1], "")
+        for flag in ("-p", "--no-session-persistence", "--max-budget-usd"):
+            self.assertIn(flag, cmd)
+        self.scenario_other({"other": {"util": 0.07, "resets_in": 5 * 86400}})
+        rate = probe.read(self.ledger)
+        self.assertEqual(rate["windows"]["seven_day"]["utilization"], 0.07)
+        (call,) = self.invocations()
+        self.assertEqual(call["label"], "other")
+        self.assertIn("haiku", call["opts"]["--model"])
+
+    def test_a_call_that_carries_no_reading_raises(self):
+        cfg = read_json(self.ledger.config_path, {}) or {}
+        write_json(self.ledger.config_path, dict(cfg, claude_bin="true"))
+        with self.assertRaisesRegex(RuntimeError, "no reading"):
+            probe.read(self.ledger)
+
+    def scenario_other(self, turns):
+        self.scenario(turns)
+
+
+def loop_default(key):
+    from org.ledger import DEFAULT_CONFIG
+
+    return DEFAULT_CONFIG["loop"][key]
 
 
 if __name__ == "__main__":
