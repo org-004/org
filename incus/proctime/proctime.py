@@ -175,9 +175,9 @@ class Tracker:
         self.epoch_of = epoch_of or (lambda ns: ns / 1e9)
         self.cmd: Dict[int, dict] = {}          # pid (or a thread's tid, as its process's) -> {"argv", "from", "pre"}
         self.asked: Dict[int, List[str]] = {}   # pid -> the arguments of its last execve call
-        self.live: Dict[int, dict] = {}         # pid -> the sums of its threads that have exited
+        self.live: Dict[int, dict] = {}         # pid -> the sums of its threads that have exited, until it is written
         self.dying: Dict[int, tuple] = {}       # task address -> (its process's sums, cpu and wait at the exit, when)
-        self.waiting: Dict[int, dict] = {}      # id -> a process whose last thread exited and whose frees are awaited
+        self.waiting: Dict[int, dict] = {}      # id -> a process whose leader exited and whose frees are awaited
         self.attached = False
         self.counts = {"records": 0, "unfreed": 0, "ours": 0}
 
@@ -221,21 +221,26 @@ class Tracker:
         return []
 
     def _exit(self, f: List[str], now: float) -> List[dict]:
-        t, pid, tid, ppid, cpu, wait, live, status, start, task = (int(x) for x in f[1:11])
+        # The process ends with its leader (tid == pid): the kernel frees the leader only once every other
+        # thread is gone and the process is reaped, so the record is written at the leader's free. The
+        # line's `live` (threads left) is not used: threads that exit together (an exit_group) can all read
+        # 0, which split one process into two records (seen 12-09: 9 of ~5,000, among them the heaviest).
+        t, pid, tid, ppid, cpu, wait, _live, status, start, task = (int(x) for x in f[1:11])
         top, comm = f[11], "\t".join(f[12:])
         st = self.live.get(pid)
         if st is None:
-            st = self.live[pid] = {"cpu": 0, "wait": 0, "threads": 0, "open": 0, "rec": None, "done": False}
+            st = self.live[pid] = {"pid": pid, "cpu": 0, "wait": 0, "threads": 0, "open": 0, "rec": None, "done": False,
+                                   "leader": None, "leader_freed": False}
         st["cpu"] += cpu; st["wait"] += wait; st["threads"] += 1; st["open"] += 1
         self.dying[task] = (st, cpu, wait, now)
+        if st["done"]:
+            st["at"] = now
         if tid != pid:
             self.cmd.pop(tid, None)
-        if live != 0:
-            return []  # other threads of the process are still alive
-        del self.live[pid]
+            return []
         info = self.cmd.pop(pid, None)
         self.asked.pop(pid, None)
-        st["done"], st["at"] = True, now
+        st["done"], st["at"], st["leader"] = True, now, task
         name = container_of(top, self.cfg["project"], self.cfg["prefix"])
         if name is not None:
             argv = info["argv"] if info else None
@@ -257,12 +262,16 @@ class Tracker:
             return []
         st, cpu0, wait0, _ = d
         st["cpu"] += cpu - cpu0; st["wait"] += wait - wait0; st["open"] -= 1
-        if st["done"] and st["open"] == 0 and id(st) in self.waiting:
+        if task == st["leader"]:
+            st["leader_freed"] = True
+        if st["leader_freed"] and st["open"] == 0 and id(st) in self.waiting:
             return self._finish(st, False)
         return []
 
     def _finish(self, st: dict, unfreed: bool) -> List[dict]:
         self.waiting.pop(id(st), None)
+        if self.live.get(st["pid"]) is st:
+            del self.live[st["pid"]]
         self.counts["records"] += 1
         if st["rec"] is None:
             return []

@@ -78,6 +78,23 @@ class AProcessBecomesOneRecord(Case):
         self.assertEqual(self.t.dying, {})
         self.assertEqual(self.t.cmd, {}, "nothing of a finished process is kept")
 
+    def test_threads_that_leave_together_and_all_read_no_thread_left_are_one_record(self):
+        self.alive(65, ["placement_sweep", "--threads", "2"])
+        self.feed(["X", "65", "1", TOP], ["F", "65", "66"])
+        out = self.feed(exit_line(65, tid=66, cpu=4 * S, live=0), exit_line(65, tid=65, cpu=1 * S, live=0),
+                        free_line(66, cpu=4 * S), free_line(65, cpu=1 * S))
+        self.assertEqual(len(out), 1)
+        rec = out[0]["record"]
+        self.assertEqual((rec["cpu_ns"], rec["threads"], rec["argv"]), (5 * S, 2, ["placement_sweep", "--threads", "2"]))
+
+    def test_a_thread_that_outlives_its_leader_is_counted_in_the_process(self):
+        self.feed(exit_line(67, tid=67, cpu=1 * S, live=1))
+        self.assertEqual(self.feed(exit_line(67, tid=68, cpu=2 * S, live=0), free_line(68, cpu=2 * S)), [],
+                         "the leader is not freed until the process is gone")
+        (got,) = self.feed(free_line(67, cpu=1 * S))
+        self.assertEqual((got["record"]["cpu_ns"], got["record"]["threads"]), (3 * S, 2))
+        self.assertEqual(self.t.live, {})
+
     def test_a_signal_is_a_signal_and_not_an_exit_code(self):
         self.feed(exit_line(70, status=9))
         (got,) = self.feed(free_line(70, cpu=0))

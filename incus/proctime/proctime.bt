@@ -26,8 +26,9 @@ tracepoint:sched:sched_process_exec
 // F: a new task (a process or a thread): the parent's pid, the child's tid.
 tracepoint:sched:sched_process_fork { printf("F\t%d\t%d\n", pid, args.child_pid); }
 
-// T: a thread exits. Fired after signal->live is decremented (0: the last thread of its process) and
-// before cgroup_exit, so the cgroup is still the task's. Its CPU here is short of the final figure: the
+// T: a thread exits, before cgroup_exit, so the cgroup is still the task's. The process's record is
+// written at its leader's free (R). The field signal->live is printed but not used: read here it is the
+// count after every concurrent decrement, so threads leaving together can each see 0. Its CPU here is short of the final figure: the
 // task still closes its files and switches out, and sum_exec_runtime is as of the last tick.
 tracepoint:sched:sched_process_exit
 {
