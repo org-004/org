@@ -1,0 +1,233 @@
+"""The node's per-process records (incus/proctime/proctime.py): the kernel's lines, as recorded on a node, folded into records."""
+from __future__ import annotations
+
+import importlib.util
+import json
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+_spec = importlib.util.spec_from_file_location("proctime", ROOT / "incus" / "proctime" / "proctime.py")
+proctime = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(proctime)
+
+TOP = "lxc.payload.user-2000_org-eng-409-give-each-module-pallet-its-r2"
+NAME = "org-eng-409-give-each-module-pallet-its-r2"
+S = 1_000_000_000
+
+
+def exit_line(pid, tid=None, ppid=1, cpu=0, wait=0, live=0, status=0, start=0, t=10 * S, task=None, top=TOP, comm="x"):
+    tid = pid if tid is None else tid
+    return ["T", str(t), str(pid), str(tid), str(ppid), str(cpu), str(wait), str(live), str(status), str(start),
+            str(task if task is not None else 7000 + tid), top, comm]
+
+
+def free_line(tid, cpu, wait=0, task=None):
+    return ["R", str(task if task is not None else 7000 + tid), str(cpu), str(wait)]
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(tempfile.mkdtemp(prefix="org-proctime-"))
+        self.addCleanup(shutil.rmtree, str(self.base), ignore_errors=True)
+        self.proc = self.base / "proc"
+        self.proc.mkdir()
+        self.cfg = dict(proctime.DEFAULTS)
+        self.t = proctime.Tracker(self.cfg, proc=self.proc)
+
+    def alive(self, pid, argv):
+        (self.proc / str(pid)).mkdir(exist_ok=True)
+        (self.proc / str(pid) / "cmdline").write_bytes(b"".join(a.encode() + b"\0" for a in argv))
+
+    def gone(self, pid):
+        shutil.rmtree(str(self.proc / str(pid)), ignore_errors=True)
+
+    def feed(self, *lines, now=100.0):
+        out = []
+        for line in lines:
+            out += self.t.feed(list(line), now)
+        return out
+
+
+class AProcessBecomesOneRecord(Case):
+    def test_the_record_waits_for_the_free_and_carries_the_final_cpu(self):
+        self.alive(50, ["python3", "-m", "unittest", "discover"])
+        self.assertEqual(self.feed(["X", "50", "40", TOP]), [])
+        self.assertEqual(self.feed(exit_line(50, ppid=40, cpu=3 * S, wait=1 * S, start=4 * S, t=10 * S, comm="python3")), [],
+                         "the CPU at the exit tracepoint is short of the final figure: nothing is written yet")
+        (got,) = self.feed(free_line(50, cpu=3 * S + 800_000, wait=1 * S + 5))
+        self.assertEqual(got["container"], NAME)
+        self.assertEqual(got["record"], {"v": 1, "end": 10.0, "elapsed_ns": 6 * S, "cpu_ns": 3 * S + 800_000, "wait_ns": 1 * S + 5,
+                                         "threads": 1, "pid": 50, "ppid": 40, "comm": "python3",
+                                         "argv": ["python3", "-m", "unittest", "discover"], "argv_from": "proc",
+                                         "exit": 0, "signal": None})
+
+    def test_the_threads_of_a_process_are_summed_and_the_record_is_written_after_the_last_free(self):
+        self.alive(60, ["bazel", "test", "//..."])
+        self.feed(["X", "60", "1", TOP], ["F", "60", "61"], ["F", "60", "62"])
+        self.assertEqual(self.feed(exit_line(60, tid=61, cpu=2 * S, live=2), free_line(61, cpu=2 * S + 10)), [])
+        self.assertEqual(self.feed(exit_line(60, tid=62, cpu=5 * S, live=1)), [])
+        self.assertEqual(self.feed(exit_line(60, tid=60, cpu=1 * S, live=0, status=256)), [])
+        self.assertEqual(self.feed(free_line(60, cpu=1 * S + 20)), [], "thread 62 is not freed yet")
+        (got,) = self.feed(free_line(62, cpu=5 * S + 30))
+        rec = got["record"]
+        self.assertEqual((rec["cpu_ns"], rec["threads"], rec["exit"], rec["signal"]), (8 * S + 60, 3, 1, None))
+        self.assertEqual(self.t.live, {})
+        self.assertEqual(self.t.dying, {})
+        self.assertEqual(self.t.cmd, {}, "nothing of a finished process is kept")
+
+    def test_a_signal_is_a_signal_and_not_an_exit_code(self):
+        self.feed(exit_line(70, status=9))
+        (got,) = self.feed(free_line(70, cpu=0))
+        self.assertEqual((got["record"]["exit"], got["record"]["signal"]), (None, 9))
+
+    def test_a_process_outside_orgs_containers_leaves_no_record_and_no_state(self):
+        for top in ("", "system.slice", "user.slice", "lxc.payload.other_org-eng-1", "lxc.payload.user-2000_someone-else",
+                    "lxc.payload.user-2000_org-eng-1/../x"):
+            self.assertEqual(self.feed(exit_line(80, top=top), free_line(80, cpu=5)), [], top)
+        self.assertEqual((self.t.dying, self.t.waiting, self.t.live), ({}, {}, {}))
+
+
+class WhereTheCommandLineComesFrom(Case):
+    def record(self, pid):
+        (got,) = self.feed(exit_line(pid), free_line(pid, cpu=1))
+        return got["record"]
+
+    def test_a_process_gone_before_proc_is_read_has_the_six_arguments_the_kernel_saw(self):
+        self.feed(["E", "90", "/usr/bin/git", "rev-parse", "HEAD", "", "", ""], ["X", "90", "1", TOP])
+        rec = self.record(90)
+        self.assertEqual((rec["argv"], rec["argv_from"]), (["/usr/bin/git", "rev-parse", "HEAD"], "bpf"))
+        self.assertEqual(self.t.asked, {})
+
+    def test_a_fork_that_never_execs_has_its_parents(self):
+        self.alive(100, ["bash", "-c", "make all"])
+        self.feed(["X", "100", "1", TOP], ["F", "100", "101"])
+        rec = self.record(101)
+        self.assertEqual((rec["argv"], rec["argv_from"]), (["bash", "-c", "make all"], "fork"))
+
+    def test_an_exec_replaces_what_a_fork_inherited(self):
+        self.alive(100, ["bash"])
+        self.feed(["X", "100", "1", TOP], ["F", "100", "102"])
+        self.alive(102, ["ls", "-l"])
+        self.feed(["X", "102", "100", TOP])
+        self.assertEqual(self.record(102)["argv"], ["ls", "-l"])
+
+    def test_a_process_older_than_the_service_is_found_by_the_scan_and_marked(self):
+        self.alive(110, ["java", "-jar", "server.jar"])
+        (self.proc / "self").mkdir()
+        (self.proc / "111").mkdir()  # a kernel thread: no command line
+        (self.proc / "111" / "cmdline").write_bytes(b"")
+        self.feed(["B", "1"])
+        self.assertTrue(self.t.attached)
+        rec = self.record(110)
+        self.assertEqual((rec["argv"], rec["argv_from"], rec.get("pre")), (["java", "-jar", "server.jar"], "scan", True))
+        self.feed(["B", "1"], ["F", "110", "112"])
+        self.assertNotIn("pre", self.record(112), "its child was born under the service")
+
+    def test_nothing_known_is_said_as_none(self):
+        rec = self.record(120)
+        self.assertEqual((rec["argv"], rec["argv_from"]), (None, "none"))
+        self.feed(["X", "121", "1", TOP])  # exec'd, gone before /proc, and no E line
+        rec = self.record(121)
+        self.assertEqual((rec["argv"], rec["argv_from"]), (None, "none"))
+
+    def test_a_comm_with_a_tab_and_a_mangled_line_do_not_stop_the_service(self):
+        self.assertEqual(self.feed(["T", "x"], ["R", "a", "b", "c"], ["F", "1"], ["X"], ["?"], [""]), [])
+        self.feed(exit_line(130, comm="a") + ["b"])
+        (got,) = self.feed(free_line(130, cpu=1))
+        self.assertEqual(got["record"]["comm"], "a\tb")
+
+
+class WhatIsWritten(Case):
+    def test_secrets_in_a_command_line_are_replaced(self):
+        cases = {
+            "https://x-access-token:abcDEF123456@github.com/org-004/org.git": "https://x-access-token:***@github.com/org-004/org.git",
+            "github_pat_11ABCDEFG0aaaaaaaaaaaa_bbbbbbbbbbbbbbbbbbbbbbbbbbbb": "***",
+            "ghp_abcdefghijklmnopqrstuvwxyz0123456789": "***",
+            "sk-ant-oat01-abcdefgh_ijk-lmn": "***",
+            "Authorization: Bearer abc.def-ghi_jkl": "Authorization: Bearer ***",
+            "GH_TOKEN=abcdef123 gh api user": "GH_TOKEN=*** gh api user",
+            "--password=hunter2": "--password=***",
+            "export CLAUDE_CODE_OAUTH_TOKEN='abc def'; run": "export CLAUDE_CODE_OAUTH_TOKEN=***; run",
+            "curl -H 'x-api-key: abc123' https://example.com": "curl -H 'x-api-key: ***' https://example.com",
+            "bazel test //layout:scorecard_test --test_output=errors": "bazel test //layout:scorecard_test --test_output=errors",
+            "git log --format=%H -1": "git log --format=%H -1",
+            "sort --key=2 -t: tokens.txt": "sort --key=2 -t: tokens.txt",
+            "SSH_PRIVATE_KEY=abc ./deploy": "SSH_PRIVATE_KEY=*** ./deploy",
+        }
+        for given, want in cases.items():
+            self.assertEqual(proctime.redact(given), want)
+
+    def test_a_long_command_line_is_cut_and_says_so(self):
+        got = proctime.clean(["a" * 400] + ["b"] * 30, 24, 300)
+        self.assertEqual(len(got), 25)
+        self.assertEqual(got[0], "a" * 300 + "…")
+        self.assertEqual(got[-1], "…+7")
+
+    def test_a_zombie_nobody_reaps_is_written_after_the_wait_and_marked(self):
+        self.feed(exit_line(140, cpu=7), now=100.0)
+        self.assertEqual(self.t.flush(105.0), [])
+        (got,) = self.t.flush(110.0)
+        self.assertEqual((got["record"]["cpu_ns"], got["record"]["unfreed"]), (7, True))
+        self.assertEqual(self.feed(free_line(140, cpu=9), now=111.0), [], "written once")
+        self.feed(exit_line(141, cpu=1), now=200.0)
+        self.t.flush(210.0)
+        self.assertEqual(len(self.t.dying), 1)
+        self.t.flush(200.0 + proctime.DYING_KEEP_S)
+        self.assertEqual(self.t.dying, {}, "a thread never freed is forgotten in the end")
+
+    def test_each_container_has_its_file_and_a_grown_file_is_named_once(self):
+        directory = self.base / "records"
+        directory.mkdir()
+        r = proctime.Records(directory)
+        self.addCleanup(r.close)
+        r.write([{"container": NAME, "record": {"v": 1, "argv": ["é"]}}, {"container": "org-cache", "record": {"v": 1}},
+                 {"container": NAME, "record": {"v": 1, "pid": 2}}])
+        r.settle()
+        lines = (directory / (NAME + ".jsonl")).read_text(encoding="utf-8").splitlines()
+        self.assertEqual([json.loads(x) for x in lines], [{"v": 1, "argv": ["é"]}, {"v": 1, "pid": 2}])
+        self.assertEqual(r.take_grown(), ["org-cache", NAME])
+        self.assertEqual(r.take_grown(), [])
+
+    def test_the_dropbox_is_given_each_grown_file_and_a_failed_copy_is_tried_again_and_said_once(self):
+        directory = self.base / "records"
+        directory.mkdir()
+        r = proctime.Records(directory)
+        self.addCleanup(r.close)
+        said, calls = [], []
+        box = proctime.Dropbox(dict(self.cfg, dropbox="org-cache"), r, said.append)
+        answers = ["no such instance", "no such instance", None]
+        box.incus = lambda args: (calls.append(args), answers.pop(0))[1]
+        r.write([{"container": NAME, "record": {"v": 1}}])
+        r.settle()
+        box.push()
+        box.push()
+        box.push()
+        box.push()
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0], ["file", "push", "-p", "--mode", "0644", str(directory / (NAME + ".jsonl")),
+                                    "org-cache/var/lib/org-proctime/%s.jsonl" % NAME])
+        self.assertEqual([s["event"] for s in said], ["push-failed"])
+
+    def test_settings_that_cannot_be_meant_are_refused(self):
+        path = self.base / "c.json"
+        for bad in ({"prefx": "org-"}, {"project": "a b"}, {"dropbox": "a/b"}, {"keep_days": 0}, {"push_every_s": True}):
+            path.write_text(json.dumps(bad))
+            with self.assertRaises(ValueError):
+                proctime.load_config(str(path))
+        path.write_text(json.dumps({"dropbox": "", "keep_days": 3}))
+        cfg = proctime.load_config(str(path))
+        self.assertEqual((cfg["dropbox"], cfg["keep_days"], cfg["prefix"]), ("", 3, "org-"))
+
+    def test_the_shipped_settings_load_and_the_program_names_every_line_the_reader_takes(self):
+        proctime.load_config(str(ROOT / "incus" / "proctime" / "org-proctime.json"))
+        program = (ROOT / "incus" / "proctime" / "proctime.bt").read_text()
+        for kind in "BEXFTR":
+            self.assertIn('printf("%s\\t' % kind, program)
+        self.assertEqual(program.count("printf("), 6)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,28 @@
+# org's per-process records on one node (incus/proctime/proctime.py): one record for every process that
+# ends in one of org's containers, from the kernel (eBPF). Installed by incus/proctime/install.sh.
+[Unit]
+Description=org proctime: a record of every process that ends in one of org's containers
+After=incus.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /usr/local/lib/org-proctime/proctime.py --config /etc/org-proctime.json
+Restart=always
+RestartSec=10
+# The service is told to stop and stops bpftrace itself, so the last records are written.
+KillMode=mixed
+TimeoutStopSec=30
+# It reads the kernel's lines on a node whose cores are all busy: a small edge keeps it from falling behind.
+Nice=-5
+# A bound on its own mistakes: it holds a few entries a live process and nothing else.
+MemoryMax=768M
+# Root for eBPF and for the Incus socket. It writes only its own directory.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ReadWritePaths=/var/lib/org-proctime
+Environment=INCUS_CONF=/var/lib/org-proctime/incus-client
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,49 @@
+// org's per-process records, the kernel side: one line per event for proctime.py, which starts this
+// program (bpftrace -q -f json). Fields are separated by tabs; the last field of a line may hold tabs.
+// Checked on Linux 6.12 arm64 with bpftrace 0.23 (BTF); what each line relies on is said beside it.
+//
+// The container is the name of the task's top-level cgroup (cgroup v2: `lxc.payload.<project>_<name>`
+// for an Incus container), read here so that a cgroup gone by the time the line is read costs nothing.
+
+BEGIN { printf("B\t%llu\n", nsecs); }
+
+// E: the command line as the caller gave it (six arguments, each cut at BPFTRACE_MAX_STRLEN). The
+// fallback for a process gone before proctime.py reads /proc/<pid>/cmdline; a failed exec leaves one too.
+tracepoint:syscalls:sys_enter_execve
+{
+  printf("E\t%d\t%s\t%s\t%s\t%s\t%s\t%s\n", pid, str(args.argv[0]), str(args.argv[1]), str(args.argv[2]),
+         str(args.argv[3]), str(args.argv[4]), str(args.argv[5]));
+}
+
+// X: an exec that succeeded.
+tracepoint:sched:sched_process_exec
+{
+  $c = curtask->cgroups->dfl_cgrp;
+  $top = $c->level >= 1 ? str($c->ancestors[1]->kn->name) : "";
+  printf("X\t%d\t%d\t%s\n", pid, curtask->real_parent->tgid, $top);
+}
+
+// F: a new task (a process or a thread): the parent's pid, the child's tid.
+tracepoint:sched:sched_process_fork { printf("F\t%d\t%d\n", pid, args.child_pid); }
+
+// T: a thread exits. Fired after signal->live is decremented (0: the last thread of its process) and
+// before cgroup_exit, so the cgroup is still the task's. Its CPU here is short of the final figure: the
+// task still closes its files and switches out, and sum_exec_runtime is as of the last tick.
+tracepoint:sched:sched_process_exit
+{
+  $c = curtask->cgroups->dfl_cgrp;
+  $top = $c->level >= 1 ? str($c->ancestors[1]->kn->name) : "";
+  printf("T\t%llu\t%d\t%d\t%d\t%llu\t%llu\t%d\t%d\t%llu\t%llu\t%s\t%s\n", nsecs, pid, tid,
+         curtask->real_parent->tgid, curtask->se.sum_exec_runtime, curtask->sched_info.run_delay,
+         curtask->signal->live.counter, curtask->exit_code, curtask->group_leader->start_time,
+         (uint64)curtask, $top, comm);
+}
+
+// R: the task is dead and about to be freed: its CPU and its wait for a core are final. Joined to its
+// T line by the task's address (a tid can be reused before the free). A zombie nobody reaps has no R
+// until it is reaped.
+rawtracepoint:sched_process_free
+{
+  $t = (struct task_struct *)arg0;
+  printf("R\t%llu\t%llu\t%llu\n", arg0, $t->se.sum_exec_runtime, $t->sched_info.run_delay);
+}

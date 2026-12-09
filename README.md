@@ -527,6 +527,30 @@ and, the first time only, `/etc/org-memwatch.json` (thresholds, window, cooldown
 for detect-only, the project); `journalctl -u org-memwatch` and
 `/var/lib/org-memwatch/events.jsonl` hold its events. `incus/memwatch/memwatch.py` says the rest.
 
+### A record of every process on every node
+
+What an engineer's hours go to is not in a run's events: they name the command the session started,
+not what that command started, and a sampler misses what lives less than its interval. Each node
+runs `org-proctime.service` as root: bpftrace (eBPF) reports every exec, fork, thread exit and freed
+task, and the service writes one JSON line for each process that ends in a container whose name
+starts with `org-`: its command line (tokens and passwords replaced), how long it lived, the CPU of
+all its threads, how long they waited for a core, its exit code or signal. Nothing is grouped or
+dropped; what to make of the records is the reader's. They are in
+`/var/lib/org-proctime/records/<container>.jsonl` on the node and, every five minutes, copied into
+the node's `org-cache` container under `/var/lib/org-proctime/`, which is where `org-main` reads a
+remote node's records from (`incus file pull -r <remote>:org-cache/var/lib/org-proctime <dir>`); a
+file not written for 14 days is deleted in both places. It never enters an engineer's container and
+never signals a process. Install or update it on a node, as root, from a checkout of this repository:
+
+```sh
+sudo sh incus/proctime/install.sh
+```
+
+which installs bpftrace from the distribution when it is missing, `/usr/local/lib/org-proctime/`,
+`/etc/systemd/system/org-proctime.service` and, the first time only, `/etc/org-proctime.json`.
+`org` itself reads none of this yet. `incus/proctime/proctime.py` says the rest: each field, what
+was checked against the kernel's own accounting, and the limits.
+
 ## A finished run's machine
 
 A finished engineer leaves no machine behind. When a run is over and fully copied (its record is

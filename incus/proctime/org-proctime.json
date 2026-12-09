@@ -1,0 +1,7 @@
+{
+  "project": "user-2000",
+  "prefix": "org-",
+  "keep_days": 14,
+  "dropbox": "org-cache",
+  "push_every_s": 300
+}

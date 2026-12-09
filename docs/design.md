@@ -511,6 +511,28 @@ once); a fresh (< 15 min) "thrashing" makes the run's health `thrashing`, before
 measurement asks `incus config get` for the key alone. Raising the limit instead was rejected:
 it can oversubscribe the host (2026-11-24). systemd-oomd does not act on Incus payload cgroups.
 
+**What ran, process by process.** A second root service on each node, `incus/proctime/proctime.py`
+under `org-proctime.service` (`incus/proctime/install.sh`), writes one record for every process that
+ends in a container named `org-*`: command line, lifetime, CPU, wait for a core, exit. The kernel
+is the source because nothing else is exact: the runner sees the commands of the session, not their
+children, and a `/proc` sampler misses the thousands of processes of a few milliseconds that a test
+suite is made of. bpftrace was chosen over taskstats and the proc connector (2026-12-09): the
+container (the top-level cgroup's name), the command line and the CPU are all read in the kernel at
+the event, so there is no user-space mirror of the process table to race with. Two facts shaped the
+program (`proctime.bt`, Linux 6.12): the CPU at `sched_process_exit` is short by about 0.8 ms a
+process (7.6 % of a suite's CPU went unnamed), so the final figure is read at `sched_process_free`
+and joined by the task's address; and the kernel's peak memory at exit includes the parent's image
+before the exec, so memory is left to the memory watcher. Checked against `cpu.stat` on a container
+made under the tracer: 99.8 % named, no event lost at 16,299 processes in 8 minutes on a saturated
+4-core node. The service keeps no opinion (no grouping, no filter beyond the container's name) and
+`org` does not read the records yet: what they are for is decided on the data. A remote node's
+records reach `org-main` through the one door it has there, the Incus project: the service copies
+each grown file into the node's `org-cache` container (`incus file push`, the local socket). Command
+lines can carry tokens, so known shapes are replaced before a record is written; the records are
+root's and are still not for publishing as they are. Its walls: it reads kernel memory and
+`/proc/<pid>/cmdline`, writes its own directory and that one directory of `org-cache`, and never
+enters an engineer's container or signals a process.
+
 **After the deletion.** `org diff`, `org ls`, `org cat` and `org exec` say the run has no machine to
 reach (removed); `attach` is null; `org resume <run>` refuses in one sentence, saying the container
 was deleted when the run ended and a finished run cannot be continued. The review between two tasks
