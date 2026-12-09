@@ -363,6 +363,12 @@ class Incus(Transport):
         cls.ok(["config", "set", target, key, value], "incus config set %s %s %s" % (target, key, value), 60)
 
     @classmethod
+    def config_get(cls, container: str, key: str, timeout: float = 60, remote: Optional[str] = None) -> str:
+        """One key of a container, as `incus config get` says it: no question about the container's state."""
+        target = cls.at(remote, container)
+        return cls.ok(["config", "get", target, key], "incus config get %s %s" % (target, key), timeout)
+
+    @classmethod
     def delete(cls, container: str, remote: Optional[str] = None) -> None:
         target = cls.at(remote, container)
         cls.ok(["delete", "-q", "-f", target], "incus delete %s" % target, 120)

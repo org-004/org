@@ -493,6 +493,24 @@ the run's elapsed time; `org peek` as a line; `org status --json` as `telemetry`
 dashboard's page for the run shows it. A run from before this has no measurements and says so in one
 line.
 
+**A container that thrashes.** A container at `memory.max` with nearly all of it anonymous can
+thrash rather than be OOM-killed (run 332: `full avg60` 70 % for two hours, `memory.events` `max`
+15 million, `oom_kill` 0; exec hung, the cgroup files read fine). The runner cannot see it (it
+stalls with the container) and `org` cannot kill in it (container processes are host uid
+1000000+, `cgroup.kill` is root's). So each node runs a small root service,
+`incus/memwatch/memwatch.py` under `org-memwatch.service` (`incus/memwatch/install.sh`), which
+reads `memory.pressure` and `memory.events` of `lxc.payload.<project>_org-eng-*` every 10 s and,
+when `full avg60` >= 30 % has held 5 min while `max` rose and `oom_kill` did not, SIGKILLs the
+container's largest-RSS process (not its PID 1, the runner, or `claude`; through a pidfd after
+checking it is still in the cgroup), once per episode with a 3 min cooldown; `"kill": false`
+makes it detect-only. Its only other act is the instance key `user.org.memwatch` (state, last
+pressure, peak, limit, `oom_kill`, the last five events), which `incus list` returns to
+`org-main` for any node. The measurement folds it into the record's `memwatch` (every event,
+once); a fresh (< 15 min) "thrashing" makes the run's health `thrashing`, before `unreachable`;
+`org peek` and `org review` print each event. When `incus list` does not answer, the
+measurement asks `incus config get` for the key alone. Raising the limit instead was rejected:
+it can oversubscribe the host (2026-11-24). systemd-oomd does not act on Incus payload cgroups.
+
 **After the deletion.** `org diff`, `org ls`, `org cat` and `org exec` say the run has no machine to
 reach (removed); `attach` is null; `org resume <run>` refuses in one sentence, saying the container
 was deleted when the run ended and a finished run cannot be continued. The review between two tasks
