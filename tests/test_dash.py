@@ -334,6 +334,34 @@ class ManagerSettings(unittest.TestCase):
         self.assertIn("Bash(org approve *)", ask["ask"], "a question or a review is not changed by it")
         self.assertIn("Bash(git push *)", ask["deny"])
 
+    def test_root_is_a_direct_chats_only_when_the_owner_sets_manager_root(self):
+        root_rules = ("Bash(sudo *)", "Bash(sudo)", "Bash(su *)", "Bash(su)")
+        self.assertIs(self.ledger.config()["manager"]["root"], False, "off unless the owner turns it on")
+        # Not without manager.direct, and not by a value that is merely truthy.
+        for mgr in ({"root": True}, {"direct": True, "root": "yes"}, {"direct": True, "root": 1}, {"direct": True}):
+            write_json(self.ledger.config_path, {"manager": mgr})
+            self.assertFalse(manager.rooted(self.ledger), mgr)
+            deny = manager.settings(self.ledger, "talk")["permissions"]["deny"]
+            for rule in root_rules:
+                self.assertIn(rule, deny, "%s %s" % (rule, mgr))
+            self.assertNotIn("manager.root", manager.mode_note(self.ledger))
+        for mgr in ({"direct": True, "root": True}, {"direct": True, "root": True, "permission_mode": "bypassPermissions"}):
+            write_json(self.ledger.config_path, {"manager": mgr})
+            self.assertTrue(manager.rooted(self.ledger))
+            p = manager.settings(self.ledger, "talk")["permissions"]
+            for rule in root_rules:
+                self.assertNotIn(rule, p["deny"], rule)
+            self.assertFalse([r for r in p["allow"] if "sudo" in r or r in ("Bash", "Bash(*)")], "not denied is not allowed: it asks unless the mode asks nothing")
+            # What it does not move: tools from outside, the ledger's own records, a question and a review.
+            for rule in ("mcp__*", "Edit(/%s/specs/**)" % self.ledger.root, "Edit(/%s/config.json)" % self.ledger.root):
+                self.assertIn(rule, p["deny"], rule)
+            ask = manager.settings(self.ledger, "ask")["permissions"]["deny"]
+            for rule in root_rules + ("Bash(incus *)",):
+                self.assertIn(rule, ask, rule)
+            note = manager.direct_note(self.ledger)
+            self.assertIn("`sudo` is yours on this machine", note)
+            self.assertNotIn("%(", note)
+
     def test_persona_names_the_desk_and_the_state(self):
         text = manager.persona(self.ledger)
         self.assertIn(str(self.ledger.desk), text)

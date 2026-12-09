@@ -1109,6 +1109,13 @@ file, an approval, a dispatch or an upgrade. `sudo` and `su` stay refused. The m
 the only wall between the chat and everything it can reach; set it only on a machine you have
 given to the organization.
 
+`manager.root` (default `false`) gives a direct chat root as well: with `manager.direct` true and
+`org config set manager.root true`, a new `org talk` no longer refuses `sudo` and `su` (they ask
+like any other command, or run unasked under `bypassPermissions`). Set it only where the machine
+holds nothing but the organization, such as a cloud VM: on a VM on your own computer, root is
+what keeps the two apart. It changes the chat only. A turn of the loop keeps `sudo` and `su`
+refused and cannot set the key, and questions from the dashboard and reviews are as before.
+
 The loop's settings, all under `loop`: `enabled` (default `false`: nothing runs by itself
 until it is `true`); `gap_min`, the minutes from the end of one turn to the start of the next at
 least; `settle_s`, how long a run's end must stand, over two ticks, before it wakes a turn;

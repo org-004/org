@@ -75,9 +75,11 @@ GIT_READ = ["status", "log", "show", "diff", "blame", "ls-files", "ls-remote", "
 # What stands between the chat and the machine that holds it. The chat has no use for either:
 # engineers' containers are reached with `org ls`, `org cat` and `org exec`.
 HOST_COMMANDS = ["incus", "sudo", "su", "docker"]
-# What is kept of those when the owner has set `manager.direct`: root owns the files that keep
-# this machine from the owner's own computer, so root stays out of reach. Incus and Docker
-# then divide the machine for the manager; they are not a wall.
+# What is kept of those when the owner has set `manager.direct`: on a machine that runs on the
+# owner's own computer, root owns the files that keep the two apart, so root stays out of reach.
+# Incus and Docker then divide the machine for the manager; they are not a wall. On a machine
+# that is the organization's alone (a cloud VM) the owner may give a chat root as well, with
+# `manager.root` (`rooted`); a turn of the loop never has it (`turn_settings`).
 ROOT_COMMANDS = ["sudo", "su"]
 # How git finds the organization's token in a direct session: a credential helper for
 # github.com alone, given through the session's environment and written to no file.
@@ -133,6 +135,14 @@ def unasked(ledger: Ledger) -> bool:
     return direct(ledger) and (ledger.config().get("manager") or {}).get("permission_mode") == "bypassPermissions"
 
 
+def rooted(ledger: Ledger) -> bool:
+    """Whether a direct chat may run `sudo` and `su`: the owner has set `manager.direct` and
+    `manager.root`, the literal `true`. For a machine that holds nothing but the organization:
+    where it shares a computer with the owner, root is what keeps the two apart. A chat only:
+    a turn, a question and a review keep the rules whatever this says."""
+    return direct(ledger) and (ledger.config().get("manager") or {}).get("root") is True
+
+
 def sandboxed(ledger: Ledger) -> bool:
     if direct(ledger):
         return False  # a sandboxed shell has no login and cannot write a clone outside the desk
@@ -168,7 +178,7 @@ def settings(ledger: Ledger, mode: str, with_sandbox: Optional[bool] = None) -> 
         with_sandbox = mode == "talk" and sandboxed(ledger)
     free = direct_mode and unasked(ledger)
     outward = [] if direct_mode else ["Bash(%s *)" % c for c in OUTWARD] + ["Bash(%s)" % c for c in OUTWARD_FORMS + OUTWARD_API]
-    host = ROOT_COMMANDS if direct_mode else HOST_COMMANDS
+    host = ([] if rooted(ledger) else ROOT_COMMANDS) if direct_mode else HOST_COMMANDS
     perms = {
         # Read(//**) as well as Read: the harness checks the paths given to ls, cat and the like
         # against read rules by path, and a rule without a path does not satisfy that check.
@@ -293,7 +303,8 @@ def turn_settings(ledger: Ledger) -> dict:
 
     out = settings(ledger, "talk")
     extra = []
-    for c in loop.TURN_DENY_SHELL:
+    # Root is a chat's at most (`manager.root`): the owner is there to see what it is used for.
+    for c in list(loop.TURN_DENY_SHELL) + ROOT_COMMANDS:
         extra += ["Bash(%s)" % c, "Bash(%s *)" % c]
     heads = ["org", "python3 -m org", "python -m org", str(BIN / "org"), "~/.local/bin/org",
              str(Path.home() / ".local" / "bin" / "org")]
@@ -596,6 +607,10 @@ DIRECT_FREE = ("- Nothing asks the owner in this mode: there is no shell sandbox
                "a task of yours that `org task check` reports ready is approved by you, and the journal says why it was worth its caps. "
                "Never pass `--skip-tests` to an upgrade.")
 
+# Added for a direct chat on a machine where the owner has set `manager.root`.
+DIRECT_ROOT = ("\n- `sudo` is yours on this machine (the owner has set `manager.root`), for what the work needs as root: installing a service on a node, "
+               "reading what only root reads. Say what a root command is for before you run it and what it changed after, and never use it to change "
+               "what the rules above keep from you.")
 
 # Said to a chat that is not direct: the owner approves, and the session changes nothing outside its desk.
 CONFINED_NOTE = """
@@ -613,7 +628,8 @@ def direct_note(ledger: Ledger) -> str:
     """What the persona gains in a direct chat; the empty string otherwise."""
     if not direct(ledger):
         return ""
-    return DIRECT_NOTE % {"desk": ledger.desk, "asks": DIRECT_FREE if unasked(ledger) else DIRECT_ASKS}
+    return DIRECT_NOTE % {"desk": ledger.desk, "asks": (DIRECT_FREE if unasked(ledger) else DIRECT_ASKS)
+                          + (DIRECT_ROOT if rooted(ledger) else "")}
 
 
 def mode_note(ledger: Ledger) -> str:
@@ -698,7 +714,8 @@ def talk(ledger: Ledger, prompt: Optional[str] = None, project: Optional[str] = 
     if direct_mode:
         print("org: manager.direct is set: no shell sandbox, and the manager has the organization's GitHub token.\n     "
               + ("manager.permission_mode is bypassPermissions: it asks nothing." if unasked(ledger)
-                 else "It asks before any shell command that is not a read."), file=sys.stderr)
+                 else "It asks before any shell command that is not a read.")
+              + ("\n     manager.root is set: it may run sudo and su." if rooted(ledger) else ""), file=sys.stderr)
     elif not with_sandbox and mgr.get("sandbox", True):
         print("org: no shell sandbox on this machine; the manager will ask before any shell command that is not a read.\n"
               "     `org doctor` says what is missing.", file=sys.stderr)

@@ -108,7 +108,9 @@ RETRIED = ("failed", "stopped")
 TURN_DENY_SHELL: List[str] = []
 TURN_DENY_ORG = ["login", "down", "node add", "node rm"]
 # The two numbers that bound a turn (R12) are not set by a turn, whole section or single key.
-TURN_DENY_CONFIG = ["config set loop*", "config set graph.pause_above_weekly_pct*", "config set graph *"]
+TURN_DENY_CONFIG = ["config set loop*", "config set graph.pause_above_weekly_pct*", "config set graph *",
+                    # Nor is root: `manager.root` is the owner's to give, by key or by section.
+                    "config set manager.root*", "config set manager *"]
 
 # The message R9 sends when the loop pauses itself.
 PAUSED_TITLE = "org: the manager's loop paused"

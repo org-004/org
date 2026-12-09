@@ -91,6 +91,18 @@ class WhatATurnRunsUnder(Base):
         for command in ("ssh host", "ssh", "scp a b:c", "sftp host", "/usr/bin/ssh host", "/usr/bin/scp a b:c"):
             self.assertFalse(listed(deny, command), command)
 
+    def test_a_turn_has_no_root_and_cannot_give_it_whatever_manager_root_says(self):
+        self.set_manager(direct=True, permission_mode="bypassPermissions", root=True)
+        self.assertTrue(manager.rooted(self.ledger))
+        self.assertFalse(listed(manager.settings(self.ledger, "talk")["permissions"]["deny"], "sudo ls"), "the chat has it")
+        deny = manager.turn_settings(self.ledger)["permissions"]["deny"]
+        for command in ("sudo ls", "sudo", "su", "su - root",
+                        "org config set manager.root true", "org config set manager {}",
+                        "org --home /x config set manager.root true"):
+            self.assertTrue(listed(deny, command), command)
+        # The rest of the section is still a turn's to set.
+        self.assertFalse(listed(deny, "org config set manager.turn_model sonnet"))
+
     def test_what_a_turn_runs_under_denies_the_commands_that_stop_the_organization(self):
         deny = manager.turn_settings(self.ledger)["permissions"]["deny"]
         forms = ["org login", "org login --x", "org down", "org down --yes", "org node add a b", "org node rm a",

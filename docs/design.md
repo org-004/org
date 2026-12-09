@@ -1125,6 +1125,17 @@ holds both tokens in its environment, so the rules kept nothing from it. What th
 instead is that a token never be written into anything that leaves the machine, because the
 repositories are public.
 
+**`manager.root` takes the root rule down too, for a chat, where the machine is the
+organization's alone.** The rule above was written for the first installation, a VM on the
+owner's laptop. On 2026-12-09 the owner, working with the chat on a Google Compute Engine VM
+that holds nothing else, said that reason "is no longer true"; the chat needed root to install
+a per-node service. With `manager.direct` and
+`manager.root` both `true` (the literal), `settings(ledger, "talk")` leaves `sudo` and `su` out
+of `deny`, and the persona says what root is for. Off by default, so the laptop VM keeps its
+rule. A turn never has it: `turn_settings` adds the two back and denies `org config set
+manager.root` and a whole-section `config set manager`, because nobody watches a turn; `ask`
+and the review are unchanged.
+
 **And the questions can go too.** The same owner, an hour later: "Can you make it so each command
 doesn't ask me? I want you to essentially run in skip-permissions-run-dangerously, same as the
 engineers". With `manager.direct` true and `manager.permission_mode` `bypassPermissions`, the

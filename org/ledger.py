@@ -72,6 +72,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         # repositories itself: no shell sandbox, so every shell command that is not a read asks;
         # pushes are no longer denied; and the chat is given the organization's GitHub token.
         "direct": False,
+        # True, with `direct`: a chat may run `sudo` and `su`. Only for a machine that holds nothing
+        # but the organization (a cloud VM): on the owner's own computer root is the wall between
+        # the two. A turn of the loop never has it.
+        "root": False,
         # The model and effort of a turn of the loop (org/loop.py). None: the manager's own.
         "turn_model": None,
         "turn_effort": None,
