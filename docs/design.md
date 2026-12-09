@@ -525,7 +525,13 @@ and joined by the task's address; and the kernel's peak memory at exit includes 
 before the exec, so memory is left to the memory watcher. Checked against `cpu.stat` on a container
 made under the tracer: 99.8 % named, no event lost at 16,299 processes in 8 minutes on a saturated
 4-core node. The service keeps no opinion (no grouping, no filter beyond the container's name) and
-`org` does not read the records yet: what they are for is decided on the data. A remote node's
+`org` does not read the records yet: what they are for is decided on the data. Since the first trial
+(2026-12-09) they also carry the `org` user's processes outside containers (they take cores from the
+slots: the pump alone used ~45% of a core on `org-main`), the kernel's delay accounting (switched on by
+the installer: how much of a process's life was disk, swap-in, reclaim or thrashing; the rest of its
+off-CPU time is sleeping on something the record does not name), and "alive" lines every ten minutes for
+long-lived processes, whose CPU would otherwise appear only when they end. A delay under way at the moment
+accounting is switched on reads as the whole uptime; such values are left out and flagged. A remote node's
 records reach `org-main` through the one door it has there, the Incus project: the service copies
 each grown file into the node's `org-cache` container (`incus file push`, the local socket). Command
 lines can carry tokens, so known shapes are replaced before a record is written; the records are

@@ -18,14 +18,15 @@ NAME = "org-eng-409-give-each-module-pallet-its-r2"
 S = 1_000_000_000
 
 
-def exit_line(pid, tid=None, ppid=1, cpu=0, wait=0, live=0, status=0, start=0, t=10 * S, task=None, top=TOP, comm="x"):
+def exit_line(pid, tid=None, ppid=1, cpu=0, wait=0, live=0, status=0, start=0, t=10 * S, task=None, top=TOP, comm="x",
+              second=".lxc"):
     tid = pid if tid is None else tid
     return ["T", str(t), str(pid), str(tid), str(ppid), str(cpu), str(wait), str(live), str(status), str(start),
-            str(task if task is not None else 7000 + tid), top, comm]
+            str(task if task is not None else 7000 + tid), top, second, comm]
 
 
-def free_line(tid, cpu, wait=0, task=None):
-    return ["R", str(task if task is not None else 7000 + tid), str(cpu), str(wait)]
+def free_line(tid, cpu, wait=0, task=None, delay=(0, 0, 0, 0, 0)):
+    return ["R", str(task if task is not None else 7000 + tid), str(cpu), str(wait)] + [str(x) for x in delay]
 
 
 class Case(unittest.TestCase):
@@ -59,7 +60,7 @@ class AProcessBecomesOneRecord(Case):
                          "the CPU at the exit tracepoint is short of the final figure: nothing is written yet")
         (got,) = self.feed(free_line(50, cpu=3 * S + 800_000, wait=1 * S + 5))
         self.assertEqual(got["container"], NAME)
-        self.assertEqual(got["record"], {"v": 1, "end": 10.0, "elapsed_ns": 6 * S, "cpu_ns": 3 * S + 800_000, "wait_ns": 1 * S + 5,
+        self.assertEqual(got["record"], {"v": 2, "kind": "exit", "end": 10.0, "elapsed_ns": 6 * S, "cpu_ns": 3 * S + 800_000, "wait_ns": 1 * S + 5,
                                          "threads": 1, "pid": 50, "ppid": 40, "comm": "python3",
                                          "argv": ["python3", "-m", "unittest", "discover"], "argv_from": "proc",
                                          "exit": 0, "signal": None})
@@ -105,6 +106,58 @@ class AProcessBecomesOneRecord(Case):
                     "lxc.payload.user-2000_org-eng-1/../x"):
             self.assertEqual(self.feed(exit_line(80, top=top), free_line(80, cpu=5)), [], top)
         self.assertEqual((self.t.dying, self.t.waiting, self.t.live), ({}, {}, {}))
+
+
+class WhatElseHeldIt(Case):
+    def test_the_kernels_delays_of_all_threads_are_summed_and_only_those_above_zero_are_written(self):
+        self.feed(exit_line(150, tid=151, live=1), exit_line(150, tid=150))
+        self.feed(free_line(151, cpu=0, delay=(5, 0, 0, 7, 0)))
+        (got,) = self.feed(free_line(150, cpu=0, delay=(1, 0, 2, 0, 0)))
+        self.assertEqual(got["record"]["delay"], {"blkio": 6, "reclaim": 2, "thrashing": 7})
+        self.feed(exit_line(152))
+        (got,) = self.feed(free_line(152, cpu=0))
+        self.assertNotIn("delay", got["record"])
+
+    def test_a_delay_longer_than_the_process_had_lived_is_left_out_and_said(self):
+        self.feed(exit_line(155, start=8 * S, t=10 * S))
+        (got,) = self.feed(free_line(155, cpu=0, delay=(1_162_000 * S, 0, 3, 0, 0)))
+        self.assertEqual((got["record"]["delay"], got["record"]["delay_dropped"]), ({"reclaim": 3}, True))
+        self.assertEqual(self.t.counts["delay_dropped"], 1)
+
+
+class OrgsOwnProcessesOnTheNode(Case):
+    def test_a_kept_user_slice_is_written_to_one_file_a_day_and_other_slices_are_not(self):
+        self.feed(exit_line(160, top="user.slice", second="user-2000.slice", t=0))
+        (got,) = self.feed(free_line(160, cpu=3))
+        self.assertTrue(got["container"].startswith("host-user-2000-19"), got["container"])
+        self.assertEqual(self.feed(exit_line(161, top="user.slice", second="user-1000.slice"), free_line(161, cpu=3)), [])
+        self.assertEqual(self.feed(exit_line(162, top="system.slice", second="user-2000.slice"), free_line(162, cpu=3)), [])
+
+    def test_long_lived_processes_are_written_as_alive_with_their_threads_summed(self):
+        (self.proc / "stat").write_text("cpu 1 2 3\nbtime 1000\n")
+        def proc(pid, cgroup, start_ticks, threads, argv, comm="python3"):
+            d = self.proc / str(pid)
+            (d / "task").mkdir(parents=True)
+            (d / "cgroup").write_text("0::%s\n" % cgroup)
+            (d / "stat").write_text("%d (%s) S 1 %d 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 %d 0\n" % (pid, comm, pid, start_ticks))
+            (d / "cmdline").write_bytes(b"".join(a.encode() + b"\0" for a in argv))
+            for i, (c, w) in enumerate(threads):
+                (d / "task" / str(pid + i)).mkdir()
+                (d / "task" / str(pid + i) / "schedstat").write_text("%d %d 9\n" % (c, w))
+        proc(200, "/user.slice/user-2000.slice/user@2000.service/app.slice/org-pump.service", 0, [(5, 1), (7, 2)],
+             ["python3", "-m", "org", "pump", "--serve"])
+        proc(201, "/lxc.payload.user-2000_%s/.lxc" % NAME, 100 * 100, [(9, 0)], ["bazel(sba)"], comm="java")
+        proc(202, "/lxc.payload.user-2000_%s/.lxc" % NAME, 2000 * 100, [(9, 0)], ["sleep", "1"], comm="sleep")  # too young
+        proc(203, "/system.slice/incus.service", 0, [(9, 0)], ["incusd"], comm="incusd")
+        got = proctime.alive(self.cfg, self.proc, 3000.0, proctime.boot_time(self.proc), 100,
+                             {200: {"cpu": 100, "wait": 10}})
+        by = {g["record"]["pid"]: g for g in got}
+        self.assertEqual(sorted(by), [200, 201])
+        self.assertTrue(by[200]["container"].startswith("host-user-2000-19"))
+        self.assertEqual({k: by[200]["record"][k] for k in ("kind", "start", "cpu_ns", "wait_ns", "threads", "ppid", "argv")},
+                         {"kind": "alive", "start": 1000.0, "cpu_ns": 112, "wait_ns": 13, "threads": 2, "ppid": 1,
+                          "argv": ["python3", "-m", "org", "pump", "--serve"]})
+        self.assertEqual((by[201]["container"], by[201]["record"]["comm"]), (NAME, "java"))
 
 
 class WhereTheCommandLineComesFrom(Case):
@@ -230,7 +283,8 @@ class WhatIsWritten(Case):
 
     def test_settings_that_cannot_be_meant_are_refused(self):
         path = self.base / "c.json"
-        for bad in ({"prefx": "org-"}, {"project": "a b"}, {"dropbox": "a/b"}, {"keep_days": 0}, {"push_every_s": True}):
+        for bad in ({"prefx": "org-"}, {"project": "a b"}, {"dropbox": "a/b"}, {"keep_days": 0}, {"push_every_s": True},
+                    {"host_slices": "user-2000.slice"}, {"host_slices": ["system.slice"]}, {"alive_every_s": 0}):
             path.write_text(json.dumps(bad))
             with self.assertRaises(ValueError):
                 proctime.load_config(str(path))
@@ -244,6 +298,7 @@ class WhatIsWritten(Case):
         for kind in "BEXFTR":
             self.assertIn('printf("%s\\t' % kind, program)
         self.assertEqual(program.count("printf("), 6)
+        self.assertEqual(program.count("$d->"), len(proctime.DELAYS), "the R line carries every delay the reader names")
 
 
 if __name__ == "__main__":

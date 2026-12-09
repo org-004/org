@@ -533,8 +533,12 @@ What an engineer's hours go to is not in a run's events: they name the command t
 not what that command started, and a sampler misses what lives less than its interval. Each node
 runs `org-proctime.service` as root: bpftrace (eBPF) reports every exec, fork, thread exit and freed
 task, and the service writes one JSON line for each process that ends in a container whose name
-starts with `org-`: its command line (tokens and passwords replaced), how long it lived, the CPU of
-all its threads, how long they waited for a core, its exit code or signal. Nothing is grouped or
+starts with `org-`, or among the `org` user's own processes on the node (its services, the manager's
+sessions; one file a day): its command line (tokens and passwords replaced), how long it lived, the
+CPU of all its threads, how long they waited for a core, what else held them (disk, swap-in, memory
+reclaim, thrashing: the kernel's delay accounting, which the installer switches on), its exit code or
+signal. A process that lives ten minutes or more also gets an "alive" line every ten minutes, so a
+build server or a service is seen before it ends. Nothing is grouped or
 dropped; what to make of the records is the reader's. They are in
 `/var/lib/org-proctime/records/<container>.jsonl` on the node and, every five minutes, copied into
 the node's `org-cache` container under `/var/lib/org-proctime/`, which is where `org-main` reads a

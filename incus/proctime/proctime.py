@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """proctime: on one node, as root, write one record for every process that ends in one of org's
-containers: what it was, how long it lived, the CPU it used and how long it waited for a core.
+containers or among org's own processes on the node: what it was, how long it lived, the CPU it used,
+how long it waited for a core and what else held it.
 
 An engineer's hours go to commands nobody sees whole: the events of a run name the command the
 session started, not what that command started, and a sampler misses whatever lives less than its
@@ -9,15 +10,19 @@ exactly. This service starts `proctime.bt` under bpftrace (eBPF: an exec, a fork
 the freeing of a dead task) and folds its lines into one record a process, written when the process
 is gone.
 
-It keeps no opinion: every process of every container whose name starts with `prefix` is written
+It keeps no opinion: every process of every container whose name starts with `prefix`, and of the
+node's user slices named in `host_slices` (org's own services and the manager's sessions), is written
 whole, nothing is grouped, named or dropped. What to make of the records is decided by whoever reads
 them. Checked against the container's own cgroup on Linux 6.12 arm64 (2026-12-09, a container made
 under the tracer, 16,299 processes in 8 minutes): the records' CPU plus what was still alive came to
 99.8 % of `cpu.stat`, no event lost.
 
-A record is one JSON line in `<state_dir>/records/<container>.jsonl`:
+A record is one JSON line in `<state_dir>/records/<container>.jsonl`, or for a host slice
+`host-<slice>-<YYYYMMDD>.jsonl` (`host-user-2000-20261209.jsonl`: one file a day, by the record's date):
 
-    v           1
+    v           2
+    kind        "exit": the process is gone (every field below); "alive": a process that has lived
+                `alive_every_s` or more, written every `alive_every_s` while it lives (below)
     end         when its last thread exited, seconds since the epoch
     elapsed_ns  from the process's start to that moment
     cpu_ns      CPU of all its threads (user and system), final: read when the kernel frees each one
@@ -35,6 +40,20 @@ A record is one JSON line in `<state_dir>/records/<container>.jsonl`:
     pre         true when it was alive before this service started (then `argv_from` is "scan")
     unfreed     true when the kernel had not freed every thread `free_wait_s` after the exit (a
                 zombie nobody reaped): `cpu_ns` and `wait_ns` are then as of the exit, a little short
+    delay_dropped  true when a thread's delay was longer than its process had lived and was left out
+                (a wait under way when accounting was switched on reads as the whole uptime)
+    delay       what else held its threads, in ns, from the kernel's delay accounting (on while
+                `kernel.task_delayacct` is 1; install.sh sets it): `blkio` waiting for disk, `swapin`,
+                `reclaim` (direct memory reclaim), `thrashing` (refaulting its own evicted pages),
+                `compact`; only those above zero, absent when all are. What is left of `elapsed_ns`
+                after CPU, the wait for a core and these is sleeping: on a child, a lock, the network,
+                a pipe or a timer, which the record does not tell apart.
+
+An "alive" record (`v`, `kind`, `at`, `start`, `pid`, `ppid`, `comm`, `argv`, `cpu_ns`, `wait_ns`,
+`threads`) adds the threads alive at `at` (their /proc schedstat) to the threads of the process that
+have exited since this service started (from the kernel's lines), so the difference between two alive
+records of one process is exactly what it used between them; `threads` counts the threads alive. A
+long-lived process (a build server, an agent's session, a service) is otherwise seen only when it ends.
 
 Lines are in the order processes ended. A process still alive when its container is removed is killed
 by the removal and so has a record; one alive when this service stops has none.
@@ -52,7 +71,7 @@ a remote node's records: `incus file pull -r <remote>:<dropbox>/var/lib/org-proc
 not written for `keep_days` is deleted in both places.
 
 What it does as root, and nothing more: runs bpftrace with `proctime.bt` (tracepoints; it reads kernel
-memory and changes nothing), reads `/proc/<pid>/cmdline`, writes under `<state_dir>`, and pushes and
+memory and changes nothing), reads `/proc/<pid>/` (cmdline, stat, cgroup, the threads' schedstat), writes under `<state_dir>`, and pushes and
 deletes files under `/var/lib/org-proctime/` of the one instance `dropbox`. It never enters an
 engineer's container and never signals a process.
 
@@ -72,6 +91,8 @@ Configuration: `/etc/org-proctime.json` (or `--config`), every key optional:
     free_wait_s    10
     dropbox        "org-cache"  "" keeps the records on the node only
     push_every_s   300
+    host_slices    ["user-2000.slice"]  the node's user slices whose processes are kept (org's user)
+    alive_every_s  600
 
 `python3 proctime.py [--config FILE] [--check]`; `--check` attaches for a few seconds, writes nothing,
 and exits 0 when the kernel answered. One JSON line on stdout (the journal) every five minutes says
@@ -102,6 +123,8 @@ DEFAULTS = {
     "free_wait_s": 10,
     "dropbox": "org-cache",
     "push_every_s": 300,
+    "host_slices": ["user-2000.slice"],
+    "alive_every_s": 600,
     "bpftrace": ["bpftrace"],
     "incus": ["incus"],
 }
@@ -113,6 +136,8 @@ CMDLINE_BYTES = 65536
 DYING_KEEP_S = 600      # a thread exited and never freed (a zombie) is forgotten after this
 STATS_EVERY_S = 300
 INCUS_TIMEOUT_S = 120
+SLICE_RE = re.compile(r"user-[0-9]{1,10}\.slice")
+DELAYS = ("blkio", "swapin", "reclaim", "thrashing", "compact")  # the order of proctime.bt's R line
 
 # What is replaced in an argument: (pattern, replacement). Order matters: the specific shapes first.
 SECRETS: List[Tuple["re.Pattern[str]", str]] = [
@@ -154,6 +179,24 @@ def container_of(top: str, project: str, prefix: str) -> Optional[str]:
     return name if name.startswith(prefix) and NAME_RE.fullmatch(name) else None
 
 
+def group_of(top: str, second: str, cfg: dict) -> Optional[str]:
+    """Where a process's record goes, from its first two cgroup levels: an instance's name, `host-<slice>`
+    for a kept user slice of the node, or None (not ours)."""
+    name = container_of(top, cfg["project"], cfg["prefix"])
+    if name is not None:
+        return name
+    if top == "user.slice" and second in cfg["host_slices"]:
+        return "host-" + second[:-len(".slice")]
+    return None
+
+
+def file_of(group: str, end: float) -> str:
+    """A container's records are one file; a host slice's, one a day (it never ends)."""
+    if group.startswith("host-"):
+        return "%s-%s" % (group, time.strftime("%Y%m%d", time.localtime(end)))
+    return group
+
+
 def read_cmdline(proc: Path, pid: int) -> Optional[List[str]]:
     try:
         with open(str(proc / str(pid) / "cmdline"), "rb") as f:
@@ -179,7 +222,7 @@ class Tracker:
         self.dying: Dict[int, tuple] = {}       # task address -> (its process's sums, cpu and wait at the exit, when)
         self.waiting: Dict[int, dict] = {}      # id -> a process whose leader exited and whose frees are awaited
         self.attached = False
-        self.counts = {"records": 0, "unfreed": 0, "ours": 0}
+        self.counts = {"records": 0, "unfreed": 0, "ours": 0, "delay_dropped": 0}
 
     def scan(self) -> None:
         """Every process alive now: its command line, marked as older than this service."""
@@ -196,10 +239,10 @@ class Tracker:
     def feed(self, f: List[str], now: float) -> List[dict]:
         kind = f[0]
         try:
-            if kind == "T" and len(f) >= 13:
+            if kind == "T" and len(f) >= 14:
                 return self._exit(f, now)
-            if kind == "R" and len(f) == 4:
-                return self._free(int(f[1]), int(f[2]), int(f[3]))
+            if kind == "R" and len(f) == 4 + len(DELAYS):
+                return self._free(int(f[1]), int(f[2]), int(f[3]), [int(x) for x in f[4:]])
             if kind == "F" and len(f) == 3:
                 parent = self.cmd.get(int(f[1]))
                 if parent is not None:
@@ -226,13 +269,13 @@ class Tracker:
         # line's `live` (threads left) is not used: threads that exit together (an exit_group) can all read
         # 0, which split one process into two records (seen 12-09: 9 of ~5,000, among them the heaviest).
         t, pid, tid, ppid, cpu, wait, _live, status, start, task = (int(x) for x in f[1:11])
-        top, comm = f[11], "\t".join(f[12:])
+        top, second, comm = f[11], f[12], "\t".join(f[13:])
         st = self.live.get(pid)
         if st is None:
             st = self.live[pid] = {"pid": pid, "cpu": 0, "wait": 0, "threads": 0, "open": 0, "rec": None, "done": False,
-                                   "leader": None, "leader_freed": False}
+                                   "leader": None, "leader_freed": False, "delay": [0] * len(DELAYS)}
         st["cpu"] += cpu; st["wait"] += wait; st["threads"] += 1; st["open"] += 1
-        self.dying[task] = (st, cpu, wait, now)
+        self.dying[task] = (st, cpu, wait, now, max(0, t - start))
         if st["done"]:
             st["at"] = now
         if tid != pid:
@@ -241,11 +284,13 @@ class Tracker:
         info = self.cmd.pop(pid, None)
         self.asked.pop(pid, None)
         st["done"], st["at"], st["leader"] = True, now, task
-        name = container_of(top, self.cfg["project"], self.cfg["prefix"])
+        name = group_of(top, second, self.cfg)
         if name is not None:
             argv = info["argv"] if info else None
             sig = status & 0x7F
-            rec = {"v": 1, "end": round(self.epoch_of(t), 3), "elapsed_ns": max(0, t - start), "cpu_ns": 0, "wait_ns": 0,
+            end = round(self.epoch_of(t), 3)
+            name = file_of(name, end)
+            rec = {"v": 2, "kind": "exit", "end": end, "elapsed_ns": max(0, t - start), "cpu_ns": 0, "wait_ns": 0,
                    "threads": 0, "pid": pid, "ppid": ppid, "comm": comm,
                    "argv": clean(argv, self.cfg["max_args"], self.cfg["max_arg_chars"]) if argv else None,
                    "argv_from": (info["from"] if argv else "none") if info else "none",
@@ -256,12 +301,20 @@ class Tracker:
         self.waiting[id(st)] = st
         return []
 
-    def _free(self, task: int, cpu: int, wait: int) -> List[dict]:
+    def _free(self, task: int, cpu: int, wait: int, delay: Optional[List[int]] = None) -> List[dict]:
         d = self.dying.pop(task, None)
         if d is None:
             return []
-        st, cpu0, wait0, _ = d
+        st, cpu0, wait0, _, lived = d
         st["cpu"] += cpu - cpu0; st["wait"] += wait - wait0; st["open"] -= 1
+        for i, v in enumerate(delay or []):
+            # A thread cannot have waited longer than its process had lived when it exited. More is a delay
+            # that began before accounting was switched on (its start reads 0, so it spans the uptime).
+            if v > lived:
+                self.counts["delay_dropped"] += 1
+                st["delay_dropped"] = True
+            else:
+                st["delay"][i] += v
         if task == st["leader"]:
             st["leader_freed"] = True
         if st["leader_freed"] and st["open"] == 0 and id(st) in self.waiting:
@@ -277,6 +330,11 @@ class Tracker:
             return []
         name, rec = st["rec"]
         rec.update(cpu_ns=st["cpu"], wait_ns=st["wait"], threads=st["threads"])
+        held = {k: v for k, v in zip(DELAYS, st["delay"]) if v > 0}
+        if held:
+            rec["delay"] = held
+        if st.get("delay_dropped"):
+            rec["delay_dropped"] = True
         if unfreed:
             rec["unfreed"] = True
             self.counts["unfreed"] += 1
@@ -291,6 +349,62 @@ class Tracker:
         for task in [k for k, d in self.dying.items() if now - d[3] >= DYING_KEEP_S]:
             del self.dying[task]
         return out
+
+
+def alive(cfg: dict, proc: Path, now: float, boot: float, hz: int, exited: Optional[Dict[int, dict]] = None) -> List[dict]:
+    """An "alive" record for every kept process that has lived `alive_every_s` or more; `exited` is the
+    Tracker's `live` (pid -> the sums of its threads that have exited)."""
+    out: List[dict] = []
+    try:
+        names = [n for n in os.listdir(str(proc)) if n.isdigit()]
+    except OSError:
+        return out
+    for n in names:
+        d = proc / n
+        try:
+            cg = (d / "cgroup").read_text()
+            stat = (d / "stat").read_text()
+        except OSError:
+            continue
+        path = next((line[3:].strip() for line in cg.splitlines() if line.startswith("0::")), "")
+        parts = path.strip("/").split("/")
+        group = group_of(parts[0], parts[1] if len(parts) > 1 else "", cfg)
+        if group is None:
+            continue
+        comm = stat[stat.find("(") + 1:stat.rfind(")")]
+        rest = stat[stat.rfind(")") + 2:].split()
+        try:
+            ppid, start = int(rest[1]), boot + int(rest[19]) / hz
+        except (IndexError, ValueError):
+            continue
+        if now - start < cfg["alive_every_s"]:
+            continue
+        cpu = wait = threads = 0
+        try:
+            for t in os.listdir(str(d / "task")):
+                try:
+                    f = (d / "task" / t / "schedstat").read_text().split()
+                    cpu += int(f[0]); wait += int(f[1]); threads += 1
+                except (OSError, ValueError, IndexError):
+                    pass
+        except OSError:
+            continue
+        gone = (exited or {}).get(int(n))
+        if gone is not None:
+            cpu += gone["cpu"]; wait += gone["wait"]
+        argv = read_cmdline(proc, int(n))
+        out.append({"container": file_of(group, now), "record": {
+            "v": 2, "kind": "alive", "at": round(now, 3), "start": round(start, 3), "pid": int(n), "ppid": ppid,
+            "comm": comm, "argv": clean(argv, cfg["max_args"], cfg["max_arg_chars"]) if argv else None,
+            "cpu_ns": cpu, "wait_ns": wait, "threads": threads}})
+    return out
+
+
+def boot_time(proc: Path) -> float:
+    for line in (proc / "stat").read_text().splitlines():
+        if line.startswith("btime "):
+            return float(line.split()[1])
+    raise ValueError("no btime in %s/stat" % proc)
 
 
 # ---------------------------------------------------------------- files and the dropbox
@@ -405,7 +519,9 @@ def load_config(path: Optional[str]) -> dict:
         raise ValueError("project %r is not an Incus project name" % (cfg["project"],))
     if cfg["dropbox"] and not NAME_RE.fullmatch(str(cfg["dropbox"])):
         raise ValueError("dropbox %r is not an Incus instance name" % (cfg["dropbox"],))
-    for key in ("keep_days", "max_args", "max_arg_chars", "free_wait_s", "push_every_s"):
+    if not isinstance(cfg["host_slices"], list) or not all(isinstance(x, str) and SLICE_RE.fullmatch(x) for x in cfg["host_slices"]):
+        raise ValueError("host_slices must be a list of names like \"user-2000.slice\"")
+    for key in ("keep_days", "max_args", "max_arg_chars", "free_wait_s", "push_every_s", "alive_every_s"):
         if not isinstance(cfg[key], (int, float)) or isinstance(cfg[key], bool) or cfg[key] <= 0:
             raise ValueError("%s must be a positive number" % key)
     cfg["max_args"], cfg["max_arg_chars"] = int(cfg["max_args"]), int(cfg["max_arg_chars"])
@@ -463,6 +579,7 @@ def main(argv: List[str]) -> int:
     sel.register(fd, selectors.EVENT_READ)
     buf = bytearray()
     lost, started, last_stats, last_flush = 0, time.time(), time.time(), time.time()
+    last_alive, boot, hz = time.time(), boot_time(Path("/proc")), os.sysconf("SC_CLK_TCK")
     while True:
         got = lines_of(fd, sel, buf, 1.0)
         now = time.time()
@@ -481,6 +598,9 @@ def main(argv: List[str]) -> int:
         if now - last_flush >= 1.0:
             last_flush = now
             out += tracker.flush(now)
+        if records is not None and now - last_alive >= cfg["alive_every_s"]:
+            last_alive = now
+            out += alive(cfg, Path("/proc"), now, boot, hz, tracker.live)
         if records is not None and out:
             records.write(out)
         if records is not None:

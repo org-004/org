@@ -7,7 +7,8 @@
 # /usr/local/lib/org-proctime/{proctime.py,proctime.bt}, /etc/systemd/system/org-proctime.service and,
 # when it is not there yet, /etc/org-proctime.json (an existing one is kept: it is the node's settings),
 # makes /var/lib/org-proctime, checks that the kernel answers (a few seconds of tracing that writes
-# nothing), then enables and (re)starts org-proctime.service. Run it again to update. To remove:
+# nothing), sets kernel.task_delayacct=1 (/etc/sysctl.d/90-org-proctime.conf), then enables and (re)starts
+# org-proctime.service. Run it again to update. To remove:
 # `systemctl disable --now org-proctime` and delete those files; the records are in
 # /var/lib/org-proctime/records.
 set -eu
@@ -29,6 +30,10 @@ install -d -m 0700 /var/lib/org-proctime
 if [ ! -e /etc/org-proctime.json ]; then
   install -m 0644 "$here/org-proctime.json" /etc/org-proctime.json
 fi
+# The kernel's delay accounting (how long a task waited on disk, swap-in, reclaim, thrashing, compaction):
+# off by default in Debian's kernel; the records carry it as `delay`. Undo: delete the file, sysctl 0.
+printf 'kernel.task_delayacct = 1\n' > /etc/sysctl.d/90-org-proctime.conf
+sysctl -q -w kernel.task_delayacct=1
 systemctl daemon-reload
 # The settings must parse and the kernel must answer before the service is (re)started on them. A running
 # service is stopped first: two tracers would both count, and the check is one.

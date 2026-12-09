@@ -2,8 +2,9 @@
 // program (bpftrace -q -f json). Fields are separated by tabs; the last field of a line may hold tabs.
 // Checked on Linux 6.12 arm64 with bpftrace 0.23 (BTF); what each line relies on is said beside it.
 //
-// The container is the name of the task's top-level cgroup (cgroup v2: `lxc.payload.<project>_<name>`
-// for an Incus container), read here so that a cgroup gone by the time the line is read costs nothing.
+// Where a task runs is the names of its first two cgroup levels (cgroup v2: `lxc.payload.<project>_<name>`
+// for an Incus container; `user.slice`, `user-<uid>.slice` for a user's processes on the node itself),
+// read here so that a cgroup gone by the time the line is read costs nothing.
 
 BEGIN { printf("B\t%llu\n", nsecs); }
 
@@ -34,17 +35,22 @@ tracepoint:sched:sched_process_exit
 {
   $c = curtask->cgroups->dfl_cgrp;
   $top = $c->level >= 1 ? str($c->ancestors[1]->kn->name) : "";
-  printf("T\t%llu\t%d\t%d\t%d\t%llu\t%llu\t%d\t%d\t%llu\t%llu\t%s\t%s\n", nsecs, pid, tid,
+  $second = $c->level >= 2 ? str($c->ancestors[2]->kn->name) : "";
+  printf("T\t%llu\t%d\t%d\t%d\t%llu\t%llu\t%d\t%d\t%llu\t%llu\t%s\t%s\t%s\n", nsecs, pid, tid,
          curtask->real_parent->tgid, curtask->se.sum_exec_runtime, curtask->sched_info.run_delay,
          curtask->signal->live.counter, curtask->exit_code, curtask->group_leader->start_time,
-         (uint64)curtask, $top, comm);
+         (uint64)curtask, $top, $second, comm);
 }
 
-// R: the task is dead and about to be freed: its CPU and its wait for a core are final. Joined to its
-// T line by the task's address (a tid can be reused before the free). A zombie nobody reaps has no R
-// until it is reaped.
+// R: the task is dead and about to be freed: its CPU, its wait for a core and its delays are final.
+// Joined to its T line by the task's address (a tid can be reused before the free). A zombie nobody reaps
+// has no R until it is reaped. The delays (kernel.task_delayacct=1, set by install.sh; zero while it is 0):
+// waiting for block I/O, swap-in, memory reclaim, thrashing (refaulting its own pages), compaction.
 rawtracepoint:sched_process_free
 {
   $t = (struct task_struct *)arg0;
-  printf("R\t%llu\t%llu\t%llu\n", arg0, $t->se.sum_exec_runtime, $t->sched_info.run_delay);
+  $d = $t->delays;
+  printf("R\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\n", arg0, $t->se.sum_exec_runtime,
+         $t->sched_info.run_delay, $d->blkio_delay, $d->swapin_delay, $d->freepages_delay, $d->thrashing_delay,
+         $d->compact_delay);
 }
