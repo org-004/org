@@ -17,6 +17,9 @@ from .telemetry import MEASURED_KINDS
 from .util import clip, fmt_clock, fmt_dur, fmt_pct, fmt_usd, now, read_json, read_text
 
 STALE_AFTER_S = 180
+# The node's memory watcher rewrites its key at least every ten minutes while it holds a container
+# (incus/memwatch/memwatch.py), so a "thrashing" older than this is a watcher that stopped.
+MEMWATCH_FRESH_S = 900
 MARK = {"done": "done ✓", "partial": "partial ◑", "failed": "failed ✗", "stopped": "stopped ■", "waiting": "waiting ⏸"}
 
 
@@ -104,6 +107,37 @@ def machine_block(v: dict) -> List[str]:
     ]
     if t.get("note"):
         lines.append("  note      " + clip(t["note"], 200))
+    return lines + ["  memwatch  " + line for line in memwatch_lines(v)]
+
+
+def thrashing(rec: dict, t: float) -> bool:
+    """Whether the node's memory watcher says the run's container thrashes at its memory limit, and said it lately."""
+    w = rec.get("memwatch") if isinstance(rec.get("memwatch"), dict) else {}
+    seen = w.get("seen_at")
+    return w.get("state") == "thrashing" and _num(seen) and t - seen < MEMWATCH_FRESH_S
+
+
+def memwatch_lines(v: dict) -> List[str]:
+    """What the node's memory watcher did to the run's container, one line an event, for `org peek` and `org review`."""
+    w = v.get("memwatch") or {}
+    lines = []
+    if v.get("health") == "thrashing":
+        lines.append("thrashing at its memory limit: full avg60 %s%%, said %s"
+                     % ("%.1f" % w["full_avg60"] if _num(w.get("full_avg60")) else "?", fmt_clock(w.get("at"))))
+    for e in w.get("events") or []:
+        what = {"killed": "killed", "kill-failed": "could not kill", "would-kill": "would have killed (dry run)",
+                "detect-only": "would have killed (detect-only)"}.get(e.get("action"))
+        pressure = "full avg60 %.1f%%" % e["full_avg60"] if _num(e.get("full_avg60")) else "pressure not read"
+        if what:
+            text = "%s %s %s (pid %s, RSS %s) at %s" % (fmt_clock(e.get("at")), what, _text(e.get("name"), 64) or "?",
+                                                      e.get("pid"), _mib(e.get("rss_bytes")), pressure)
+        else:
+            text = "%s thrashing at %s, nothing killed" % (fmt_clock(e.get("at")), pressure)
+        if _num(e.get("since")) and _num(e.get("at")):
+            text += " after %s at or above the threshold" % fmt_dur(e["at"] - e["since"])
+        if e.get("why"):
+            text += ": " + (_text(e["why"]) or "")
+        lines.append(text)
     return lines
 
 
@@ -191,7 +225,9 @@ def run_view(ledger: Ledger, run_id: str, rate: Optional[float]) -> dict:
     elif rec.get("state") == "queued":
         state, terminal = "queued", False  # no machine yet, so nothing to be unhealthy
     elif not terminal:
-        if rec.get("reachable") is False:
+        if thrashing(rec, now()):
+            health = "thrashing"  # unreachable too, most likely: the watcher says why
+        elif rec.get("reachable") is False:
             health = "unreachable"
         elif st and rec.get("alive") is False:
             health = "dead"  # the runner process is gone and the run never finished
@@ -199,14 +235,18 @@ def run_view(ledger: Ledger, run_id: str, rate: Optional[float]) -> dict:
             health = "stalled"
 
     t = now()
+    skew = rec.get("clock_skew_s") or 0.0
     elapsed = st.get("elapsed_s")
     if elapsed is None:
         elapsed = (t - rec["dispatched_at"]) if rec.get("dispatched_at") and not terminal else None
+    elif not terminal and _num(st.get("started_at")):
+        # From the runner's start, by this machine's clock: the status file is as old as the last
+        # pull, which for an unreachable run may be hours.
+        elapsed = max(elapsed, t - (st["started_at"] + skew))
     elif not terminal and health == "ok" and rec.get("last_sync_at"):
         elapsed += t - rec["last_sync_at"]  # the status file is as old as the last pull
     cost = st.get("cost") or {}
     forecast = st.get("forecast") or {}
-    skew = rec.get("clock_skew_s") or 0.0
     usd = cost.get("usd")
     machine = rec.get("machine") or {}
     activity = st.get("activity") or {}
@@ -242,6 +282,7 @@ def run_view(ledger: Ledger, run_id: str, rate: Optional[float]) -> dict:
                     "removed_by": rec.get("machine_removed_by")},
         "attach": None if removed else rec.get("attach"),
         "telemetry": telemetry_view(rec),
+        "memwatch": rec.get("memwatch") if isinstance(rec.get("memwatch"), dict) else None,
         "leftover": clean_leftover(st.get("leftover")),
         "model": st.get("model"),
         "started_at": (st.get("started_at") + skew) if st.get("started_at") else rec.get("dispatched_at"),

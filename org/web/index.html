@@ -244,7 +244,7 @@ const STATE = {
   failed: ["critical", "cross", "Failed"], dispatch_failed: ["critical", "cross", "Dispatch failed"],
   stopped: ["muted", "square", "Stopped"],
 };
-const HEALTH = {unreachable: "machine unreachable", stalled: "no heartbeat", dead: "runner died"};
+const HEALTH = {thrashing: "thrashing at its memory limit", unreachable: "machine unreachable", stalled: "no heartbeat", dead: "runner died"};
 const MSTATE = {done: ["good", "check", "done"], partial: ["warning", "half", "partial"], blocked: ["critical", "cross", "blocked"],
                 current: ["accent", "dot", "running"], pending: ["muted", "ring", "not started"]};
 function badge(v) {

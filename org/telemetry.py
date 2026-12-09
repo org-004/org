@@ -31,6 +31,9 @@ One measurement is one line of `runs/<run>/machine.jsonl`, a JSON object:
     runner_alive        whether the runner was alive at the last sync (the record's `alive`: the one value
                         that comes from the engineer's machine)
     last                true on the measurement taken just before the machine is deleted
+    thrashing           whether the node's memory watcher says the container thrashes at its memory limit
+                        (below), or null where no watcher has said anything
+    full_avg60          the watcher's last `full avg60` of memory.pressure, in percent, or null
     note                what could not be read, in words, when something could not
 
 A value that could not be read is null. It is never guessed and never zero.
@@ -51,6 +54,25 @@ write of the record lost to another writer is made good by the next measurement:
     note                the last measurement's note, or null
 
 and the record's `oom_kill` is never less than the summary's.
+
+Each node runs a memory watcher as root (`incus/memwatch/memwatch.py`, installed by
+`incus/memwatch/install.sh`): it kills the largest process of a container that thrashes at its
+memory limit, and writes what it sees into the instance's key `user.org.memwatch`, which `incus
+list` returns with the rest of the description, for a container on this machine or on a remote.
+From that key a measurement takes `thrashing` and `full_avg60`, and, where the kernel's files
+cannot be read (a remote node), the peak, the limit and `oom_kill`. When `incus list` does not
+answer, the key alone is asked for (`incus config get`), so a thrashing container is still seen.
+The record keeps the watcher's word as `memwatch`:
+
+    state       "thrashing" or "ok", as the watcher last wrote it
+    at          when the watcher wrote it, by the node's clock
+    full_avg60  its last `full avg60`, percent
+    mode        "kill" or "detect"
+    events      every event the watcher reported, oldest first (at most MEMWATCH_EVENTS): `at`,
+                `action` (killed, kill-failed, would-kill, detect-only, none), `pid`, `name`, `cmd`,
+                `rss_bytes`, `full_avg60`, `since` (when the window began), `max_events`,
+                `memory_bytes`, `limit_bytes`, `why`
+    seen_at     when this machine read it
 """
 from __future__ import annotations
 
@@ -77,7 +99,11 @@ PROJECT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 # The states in which a run has no machine yet, or never got one: sync does not ask them either.
 NO_MACHINE_STATES = ("queued", "provisioning", "dispatch_failed")
 FIELDS = ("memory_bytes", "memory_peak_bytes", "memory_limit_bytes", "cpu_s", "processes", "oom_kill",
-          "disk_bytes", "started_at")
+          "disk_bytes", "started_at", "thrashing", "full_avg60")
+MEMWATCH_KEY = "user.org.memwatch"  # written by incus/memwatch/memwatch.py on the container's node
+MEMWATCH_EVENTS = 50  # the events a record keeps
+MEMWATCH_ACTIONS = ("killed", "kill-failed", "would-kill", "detect-only", "none")
+CONFIG_GET_TIMEOUT_S = 10
 
 
 def path(ledger: Ledger, run_id: str) -> Path:
@@ -159,6 +185,65 @@ def _kernel(directory: Path) -> dict:
     return found
 
 
+# ---------------------------------------------------------------- the node's memory watcher
+
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _words(value, n: int) -> Optional[str]:
+    """Text from the key, without control characters: a process's name is the engineer's to choose."""
+    return _CONTROL.sub("?", value)[:n] if isinstance(value, str) else None
+
+
+def _event(item) -> Optional[dict]:
+    if not isinstance(item, dict) or not _is_at(item.get("at")) or item.get("action") not in MEMWATCH_ACTIONS:
+        return None
+    out = {"at": item["at"], "action": item["action"]}
+    for key in ("pid", "rss_bytes", "max_events", "memory_bytes", "limit_bytes"):
+        if _count(item.get(key)) is not None:
+            out[key] = item[key]
+    for key in ("full_avg60", "since"):
+        if _seconds(item.get(key)) is not None:
+            out[key] = item[key]
+    for key, n in (("name", 64), ("cmd", 160), ("why", 200)):
+        if _words(item.get(key), n):
+            out[key] = _words(item[key], n)
+    return out
+
+
+def memwatch_of(value) -> Optional[dict]:
+    """The watcher's key, checked: {state, at, full_avg60, peak, limit, oom_kill, mode, events}, or None."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        data = json.loads(value)
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or data.get("v") != 1 or data.get("state") not in ("ok", "thrashing") or not _is_at(data.get("at")):
+        return None
+    events = data.get("events") if isinstance(data.get("events"), list) else []
+    return {"state": data["state"], "at": data["at"], "full_avg60": _seconds(data.get("full_avg60")),
+            "peak": _count(data.get("peak")), "limit": _count(data.get("limit")), "oom_kill": _count(data.get("oom_kill")),
+            "mode": data.get("mode") if data.get("mode") in ("kill", "detect") else None,
+            "events": [e for e in (_event(item) for item in events[:20]) if e]}
+
+
+def _fold_memwatch(rec: dict, watch: Optional[dict]) -> None:
+    """Lay the watcher's word over the record's, its events added to those already kept."""
+    if not watch:
+        return
+    held = rec.get("memwatch") if isinstance(rec.get("memwatch"), dict) else {}
+    events = [e for e in held.get("events") or [] if isinstance(e, dict)]
+    known = {(e.get("at"), e.get("pid"), e.get("action")) for e in events}
+    for e in watch["events"]:
+        if (e.get("at"), e.get("pid"), e.get("action")) not in known:
+            events.append(e)
+            known.add((e.get("at"), e.get("pid"), e.get("action")))
+    events.sort(key=lambda e: e.get("at") or 0)
+    rec["memwatch"] = {"state": watch["state"], "at": watch["at"], "full_avg60": watch["full_avg60"], "mode": watch["mode"],
+                       "events": events[-MEMWATCH_EVENTS:], "seen_at": round(now(), 3)}
+
+
 # ---------------------------------------------------------------- one measurement
 
 
@@ -192,7 +277,17 @@ def _measure(ledger: Ledger, rec: dict) -> dict:
     try:
         entry = Incus.info(name, CALL_TIMEOUT_S, remote=remote)
     except Exception as e:  # TransportError for a failure or a timeout; anything else costs the line no more
-        line["note"] = _sentence(["Incus did not answer: %s" % (str(e)[:200] or type(e).__name__)])
+        notes = ["Incus did not answer: %s" % (str(e)[:200] or type(e).__name__)]
+        try:
+            # The one key, which Incus answers without asking the container anything: a container
+            # that thrashes is seen even when its description is slow to come.
+            watch = memwatch_of(Incus.config_get(name, MEMWATCH_KEY, CONFIG_GET_TIMEOUT_S, remote=remote))
+        except Exception:
+            watch = None
+        if watch:
+            line.update(thrashing=watch["state"] == "thrashing", full_avg60=watch["full_avg60"], memwatch=watch)
+            notes.append("the memory watcher's key was read alone")
+        line["note"] = _sentence(notes)
         return line
     if not isinstance(entry, dict):
         line["running"] = False  # Incus answered, and it has no such container to run
@@ -236,12 +331,20 @@ def _measure(ledger: Ledger, rec: dict) -> dict:
             # A stopped container has no directory, which the note above already says.
             notes.append("the kernel's directory for it, %s, is missing" % directory.name)
 
+    watch = memwatch_of(config.get(MEMWATCH_KEY))
+    if watch:
+        line.update(thrashing=watch["state"] == "thrashing", full_avg60=watch["full_avg60"], memwatch=watch)
     line["memory_bytes"] = kernel.get("memory_bytes")
     line["memory_peak_bytes"] = kernel.get("memory_peak_bytes")
     line["cpu_s"] = kernel.get("cpu_s")
     line["processes"] = kernel.get("processes")
-    line["oom_kill"] = kernel.get("oom_kill")  # nothing else says it, so there is no fallback
+    line["oom_kill"] = kernel.get("oom_kill")  # the kernel's files, else the watcher's reading of the same file
     line["memory_limit_bytes"] = kernel.get("memory_limit_bytes")
+    if watch and not kernel:
+        # A remote node's container: the watcher there read the kernel's files this machine cannot.
+        line["memory_peak_bytes"] = watch["peak"]
+        line["oom_kill"] = watch["oom_kill"]
+        line["memory_limit_bytes"] = watch["limit"]
     if line["memory_limit_bytes"] is None:
         mib = size_mib(config.get("limits.memory"))
         line["memory_limit_bytes"] = mib * 1024 * 1024 if mib is not None else None
@@ -383,12 +486,14 @@ def take(ledger: Ledger, run_id: str, rec: dict, last: bool = False) -> Optional
         except Exception as e:  # a mistake here must cost a reading, not the pump
             line = _blank(rec)
             line["note"] = _sentence(["the measurement failed: %s: %s" % (type(e).__name__, str(e)[:200])])
+        watch = line.pop("memwatch", None)  # kept in the record, not repeated in every line
         if last:
             line["last"] = True
         try:
             _append(path(ledger, run_id), line)
         except Exception:
             return None  # a line that is not in the file is not a measurement
+        _fold_memwatch(rec, watch)
         summary = summarize(load(ledger, run_id))
         rec["telemetry"] = summary
         kills = summary.get("oom_kill") if summary else None

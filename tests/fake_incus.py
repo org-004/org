@@ -9,6 +9,7 @@ from Incus's description of it, the token copy, the bundle transfer, the detache
     incus query /1.0/instances/<name>       the container as JSON: status, expanded_config, expanded_devices
     incus copy [-q] <base> <name> [-c key=value]...     incus init [flags] <image> <name>
     incus config set <name> <key> <value>   laid over what `query` and `list` say of the container
+    incus config get <name> <key>           the key's value in what `query` says, or an empty line
     incus start|stop [-q] <name>            incus delete [-q] [-f] <name>
     incus list [-f csv|json] [-c ns] [prefix]
     incus exec <name> [-T|-t] [--env K=V] -- <argv...>
@@ -226,6 +227,14 @@ def main(argv):
             # A container that was starved of memory answers again once it is given more.
             if pair[0] == "limits.memory" and (root / plain[0] / "exec-stuck-until-memory").exists():
                 (root / plain[0] / "exec-stuck-until-memory").rename(root / plain[0] / "exec-was-stuck")
+        return 0
+
+    if cmd == "config" and args[:1] == ["get"]:
+        plain, _ = words(args[1:])
+        if len(plain) != 2 or not box(plain[0]):
+            return fail("Failed to fetch instance \"%s\" in project \"default\": Instance not found" % (plain[:1] or [""])[0])
+        value = describe(plain[0]).get("expanded_config", {}).get(plain[1], "")
+        sys.stdout.write("%s\n" % value)
         return 0
 
     if cmd in NOTHING_DONE:

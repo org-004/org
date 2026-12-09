@@ -1,0 +1,29 @@
+# org's memory watcher on one node (incus/memwatch/memwatch.py): kills the largest process of an
+# engineer's container that thrashes at its memory limit. Installed by incus/memwatch/install.sh.
+[Unit]
+Description=org memwatch: kill the largest process of an engineer's container thrashing at its memory limit
+After=incus.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /usr/local/lib/org-memwatch/memwatch.py --config /etc/org-memwatch.json
+Restart=always
+RestartSec=5
+# It must run while a container thrashes and the host's disk is saturated: keep its pages and its turn.
+Nice=-5
+OOMScoreAdjust=-900
+MemoryMin=64M
+IOSchedulingClass=best-effort
+IOSchedulingPriority=0
+# Root for two things only: signalling processes of other users (CAP_KILL) and the Incus socket (owned by root).
+CapabilityBoundingSet=CAP_KILL
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ReadWritePaths=/var/lib/org-memwatch
+Environment=INCUS_CONF=/var/lib/org-memwatch/incus-client
+
+[Install]
+WantedBy=multi-user.target

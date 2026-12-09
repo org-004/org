@@ -340,6 +340,8 @@ def cmd_peek(args) -> int:
     print("task:      %s v%s  %s" % (v["spec_id"], v["spec_version"], clip(v["title"] or "", 70)))
     print("machine:   %s %s%s" % (v["machine"]["kind"], v["machine"]["name"], ("   " + v["attach"]) if v.get("attach") else ""))
     print("measured:  %s" % status.machine_line(v))
+    for line in status.memwatch_lines(v):
+        print("memory:    %s" % line)
     print("elapsed:   %s   started %s" % (fmt_dur(v["elapsed_s"]), fmt_clock(v["started_at"])))
     est = v.get("estimate") or {}
     if est:

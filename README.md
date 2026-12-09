@@ -493,9 +493,34 @@ machines.incus's values. `auto` on a remote divides the memory that its Incus re
 (`/1.0/resources`), or `memory_total` when it reports none. Without `nodes` the pool is this
 machine alone, sized by machines.incus.slots. `org doctor` checks each remote's template (a missing one is a warning: its first run copies it), build
 cache and memory. The machine telemetry reads the kernel's cgroup files only for containers
-on this machine. For a container on a remote it uses Incus's description of it, which has no
-memory peak. Memory kills are still counted, because the runner reads them inside the
-container.
+on this machine. For a container on a remote it uses Incus's description of it and the key the
+node's memory watcher writes there (below), which carries the peak, the limit and the kills for
+memory.
+
+### The memory watcher on every node
+
+A container at its memory limit whose memory is nearly all anonymous can thrash instead of being
+OOM-killed: nothing dies, the session stalls, the host's disk saturates (run 332 stalled 2 h 08 min
+this way). Each node, this one and every remote, runs `org-memwatch.service` as root: every 10 s
+it reads each `lxc.payload.user-2000_org-eng-*` cgroup's `memory.pressure` and `memory.events`
+from the host, and when `full avg60` has stayed at or above 30 % for 5 minutes while `max` rose
+and `oom_kill` did not, it sends SIGKILL to the container's process with the largest RSS (never
+its PID 1, the runner or `claude`), once, then waits 3 minutes before judging that container
+again. The engineer sees an ordinary `Killed`. It writes what it saw and did into the instance's
+key `user.org.memwatch`; `org status` and `org peek` then say `thrashing` rather than
+`unreachable`, and `org peek` and `org review` list each kill with its time, process, RSS and
+pressure. It never enters a container; it only reads those cgroups and `/proc/<pid>`, signals
+their processes, and sets that one key. Install or update it on a node, as root, from a checkout
+of this repository at the commit to install:
+
+```sh
+sudo sh incus/memwatch/install.sh
+```
+
+which installs `/usr/local/lib/org-memwatch/memwatch.py`, `/etc/systemd/system/org-memwatch.service`
+and, the first time only, `/etc/org-memwatch.json` (thresholds, window, cooldown, `"kill": false`
+for detect-only, the project); `journalctl -u org-memwatch` and
+`/var/lib/org-memwatch/events.jsonl` hold its events. `incus/memwatch/memwatch.py` says the rest.
 
 ## A finished run's machine
 
