@@ -13,7 +13,8 @@ RestartSec=5
 Nice=-5
 OOMScoreAdjust=-900
 MemoryMin=64M
-IOSchedulingClass=realtime
+IOSchedulingClass=best-effort
+IOSchedulingPriority=0
 # Root for two things only: signalling processes of other users (CAP_KILL) and the Incus socket (owned by root).
 CapabilityBoundingSet=CAP_KILL
 AmbientCapabilities=

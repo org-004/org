@@ -149,6 +149,16 @@ class Thrashing(Case):
         self.run_for(w, d, 30, full=12.0, max_events=self.max_count)
         self.assertEqual(self.reports[-1][2]["state"], "ok")
 
+    def test_a_report_that_fails_is_tried_again_in_a_minute_not_at_every_reading(self):
+        d = self.tree.container()
+        self.slot(d)
+        tries = []
+        w = memwatch.Watcher({}, self.tree.cg, self.tree.proc, kill=lambda pid, directory: None,
+                             report=lambda *a: tries.append(a) or "incus: not found", out=self.events.append)
+        self.run_for(w, d, 120, full=0.0)
+        self.assertEqual(len(tries), 3)  # at 0, 60 and 120 s
+        self.assertEqual([e["action"] for e in self.events], ["report-failed"] * 3)
+
     def test_detect_only_records_and_does_not_kill(self):
         d = self.tree.container()
         self.slot(d)

@@ -393,6 +393,8 @@ class Watcher:
                 if why is None:
                     s["written"] = {"at": t, "state": s["state"], "peak": s.get("peak")}
                 else:
+                    # Tried again in a minute, or at the next event or change of state: not at every reading.
+                    s["written"] = {"at": t - float(self.cfg["report_every_s"]) + 60, "state": s["state"], "peak": s.get("peak")}
                     self.out({"at": round(t, 1), "container": name, "action": "report-failed", "why": why})
         return events
 

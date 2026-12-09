@@ -26,5 +26,10 @@ python3 -I /usr/local/lib/org-memwatch/memwatch.py --config /etc/org-memwatch.js
 systemctl daemon-reload
 systemctl enable org-memwatch.service >/dev/null
 systemctl restart org-memwatch.service
-sleep 2
-systemctl is-active org-memwatch.service
+sleep 3
+if ! systemctl is-active --quiet org-memwatch.service; then
+  systemctl --no-pager status org-memwatch.service >&2 || true
+  echo "install.sh: org-memwatch.service did not start" >&2
+  exit 1
+fi
+echo "org-memwatch.service is running; its events: journalctl -u org-memwatch, /var/lib/org-memwatch/events.jsonl"
