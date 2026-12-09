@@ -51,6 +51,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "silence_timeout_min": 90,
         # Held back from a spec's cost cap so a run that hits the cap can still write its report.
         "report_reserve_usd": 3.0,
+        # A run that hit the weekly limit tries its turn again this often (minutes) rather than
+        # sleeping to the reset time: a rejected request costs nothing, and an early reset of the
+        # limit then lets the run go on. 0: sleep to the reset time as before.
+        "limit_recheck_min": 30,
     },
     "manager": {
         "model": None,  # None: whatever the user's Claude Code settings say
@@ -147,6 +151,11 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         # the window just closed; it may cost at most this many points of the weekly limit.
         "audit": True,
         "audit_max_pct": 1,
+        # While the brake holds on a reading older than this many minutes, the loop takes a fresh one
+        # itself (org/probe.py: a `claude -p` call on `probe_model`, a fraction of a cent), at most once
+        # per interval, so that an early reset of the limit lifts the brake. 0: never.
+        "probe_after_min": 30,
+        "probe_model": "haiku",
     },
 }
 

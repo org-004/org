@@ -731,6 +731,15 @@ minutes, or a machine that stopped, is resumed, at most `graph.max_resumes` (2) 
 run that never got a machine is dispatched again once. These cure what needs no judgment and are not
 alerted unless the limit is reached. Nothing starts, retries or resumes by itself at or above
 `graph.pause_above_weekly_pct` (80) percent of the weekly limit: that is a pause with that reason.
+A reading of the limit comes only in a running engineer's or manager's stream, and the brake holds
+on the newest one until the reset time written in it; with the brake on nothing runs and no reading
+comes. So while it holds on a reading older than `loop.probe_after_min` (30; 0 is off) minutes, each
+loop tick may take one itself (`org/probe.py`, spec 433): `claude -p` on `loop.probe_model` (`haiku`),
+no tools, no saved session, a cost ceiling of $0.02, its `rate_limit_event` recorded with
+`budget.record_sample` as run `loop:probe`. At most one try per interval whether it worked or not; a
+failure (no login, no network, no reading) is logged and kept as `probe_failed` in the loop's state.
+Both shapes of an early reset lift the brake: a new `resets_at` and a same `resets_at` with lower use
+are alike a newer reading.
 
 **Pausing and telling.** A pause marks the run that caused it and holds every queued run that waits
 on it, directly or through other tasks; `pump` does not start a held run. `org status` shows the
@@ -784,7 +793,7 @@ original is kept read-only beside them.
 | Event | Response |
 |---|---|
 | turn ends without structured output (prose, a question, a crash) | resume the session with a nudge that restates the instruction; three tries |
-| the account's usage limit is hit | wait until the reset the CLI reported, then resume; not counted as a retry |
+| the account's usage limit is hit | wait for the reset the CLI reported, trying the turn again every `engineer.limit_recheck_min` (30; 0: no tries) minutes, since a rejected request costs nothing and the limit may have been reset early (`waiting_until` is the next try); then resume; not counted as a retry |
 | the session cannot be resumed | start a new one and tell it to read its plan and the repositories first |
 | the process is silent for 90 minutes | kill it and resume |
 | cost cap reached | stop executing; the report gets a reserved allowance so it can still be written |
