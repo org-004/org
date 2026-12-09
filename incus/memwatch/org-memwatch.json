@@ -1,0 +1,9 @@
+{
+  "interval_s": 10,
+  "full_avg60_pct": 30,
+  "window_s": 300,
+  "cooldown_s": 180,
+  "kill": true,
+  "project": "user-2000",
+  "report": true
+}
