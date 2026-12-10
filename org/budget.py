@@ -23,6 +23,7 @@ from .ledger import Ledger
 from .util import now, read_json, write_json
 
 MIN_MOVE = 0.02  # ignore runs that moved the meter by less than two points: rounding dominates
+EARLY_RESET_MIN_POINTS = 5.0  # default of budget.early_reset_min_points
 
 
 _book_lock = threading.Lock()
@@ -49,12 +50,47 @@ def _sample(rl: dict, w: dict, run_id: str) -> dict:
             "status": w.get("status"), "run_id": run_id}
 
 
+def min_points(ledger: Ledger) -> float:
+    """How many points a weekly window's utilization must fall between two readings, inside one
+    window, for the fall to be taken as an early reset (config budget.early_reset_min_points)."""
+    v = (ledger.config().get("budget") or {}).get("early_reset_min_points")
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else EARLY_RESET_MIN_POINTS
+
+
+def _dropped(before: dict, sample: dict, points: float) -> bool:
+    """Whether `sample` shows an early reset against `before`, the newest earlier reading of its
+    window: the utilization fell by more than `points`, and `before`'s window had not reached its
+    regular reset when `sample` was taken (a fall across that reset is the reset itself)."""
+    u0, u1 = before.get("utilization"), sample.get("utilization")
+    if not isinstance(u0, (int, float)) or not isinstance(u1, (int, float)):
+        return False
+    if not (sample["at"] > (before.get("at") or 0)):
+        return False
+    regular = before.get("resets_at")
+    if isinstance(regular, (int, float)) and regular <= sample["at"]:
+        return False
+    return (u0 - u1) * 100.0 > points + 1e-9
+
+
+def _early_record(name: str, before: dict, sample: dict, by: str) -> dict:
+    return {"at": sample["at"], "window": name, "by": by,
+            "before": {"at": before.get("at"), "utilization": before.get("utilization"), "resets_at": before.get("resets_at")},
+            "after": {"at": sample["at"], "utilization": sample.get("utilization"), "resets_at": sample.get("resets_at")}}
+
+
 def _record(ledger: Ledger, rl: dict, wins: dict, run_id: str) -> None:
     book = read_json(ledger.budget_path, {}) or {}
     held = book.setdefault("windows", {})
+    points = min_points(ledger)
     for name, w in wins.items():
         sample = _sample(rl, w, run_id)
-        if sample["at"] >= (held.get(name) or {}).get("at", 0):
+        before = held.get(name) or {}
+        if sample["at"] >= before.get("at", 0):
+            if before and _dropped(before, sample, points):
+                resets = book.setdefault("early_resets", [])
+                if not any(r.get("window") == name and r.get("at") == sample["at"] for r in resets):
+                    resets.append(_early_record(name, before, sample, "reading"))
+                    resets.sort(key=lambda r: r.get("at") or 0)
             held[name] = sample
     week = wins.get("seven_day")
     if week:
@@ -97,6 +133,53 @@ def windows(ledger: Ledger) -> dict:
     return out
 
 
+def early_resets(ledger: Ledger, name: str = "seven_day") -> List[dict]:
+    """The early resets recorded for window `name`, oldest first: [{"at": when it took effect (the
+    first reading that showed it, or the time given by hand), "window", "by": "reading" | "hand",
+    "before": {"at", "utilization", "resets_at"} | None, "after": {...} | None}]."""
+    book = read_json(ledger.budget_path, {}) or {}
+    out = [r for r in (book.get("early_resets") or []) if isinstance(r, dict) and r.get("window") == name
+           and isinstance(r.get("at"), (int, float))]
+    return sorted(out, key=lambda r: r["at"])
+
+
+def add_early_reset(ledger: Ledger, at: float, name: str = "seven_day") -> dict:
+    """Record by hand an early reset of window `name` at `at`. The readings either side of it, where
+    the book has them, are kept with it. Returns the record (the one already there, if any is within
+    a second of `at`)."""
+    with _book_lock:
+        book = read_json(ledger.budget_path, {}) or {}
+        resets = book.setdefault("early_resets", [])
+        for r in resets:
+            if r.get("window") == name and isinstance(r.get("at"), (int, float)) and abs(r["at"] - at) < 1.0:
+                return r
+        samples = [s for s in (book.get("samples") or []) if isinstance(s.get("at"), (int, float))] if name == "seven_day" else []
+        before = max((s for s in samples if s["at"] < at), key=lambda s: s["at"], default=None)
+        after = min((s for s in samples if s["at"] >= at), key=lambda s: s["at"], default=None)
+        rec = {"at": float(at), "window": name, "by": "hand",
+               "before": {k: before.get(k) for k in ("at", "utilization", "resets_at")} if before else None,
+               "after": {k: after.get(k) for k in ("at", "utilization", "resets_at")} if after else None}
+        resets.append(rec)
+        resets.sort(key=lambda r: r.get("at") or 0)
+        write_json(ledger.budget_path, book)
+        return rec
+
+
+def remove_early_reset(ledger: Ledger, at: float, name: str = "seven_day", within_s: float = 120.0) -> Optional[dict]:
+    """Remove the recorded early reset of window `name` nearest `at`, if one is within `within_s`
+    seconds of it. Returns what was removed, or None."""
+    with _book_lock:
+        book = read_json(ledger.budget_path, {}) or {}
+        resets = book.get("early_resets") or []
+        near = [r for r in resets if r.get("window") == name and isinstance(r.get("at"), (int, float)) and abs(r["at"] - at) <= within_s]
+        if not near:
+            return None
+        gone = min(near, key=lambda r: abs(r["at"] - at))
+        book["early_resets"] = [r for r in resets if r is not gone]
+        write_json(ledger.budget_path, book)
+        return gone
+
+
 def finished_actuals(ledger: Ledger) -> List[dict]:
     out = []
     for run_id in ledger.run_ids():
@@ -116,7 +199,11 @@ def usd_per_pct(ledger: Ledger) -> dict:
     if configured:
         return {"value": float(configured), "source": "config", "runs": 0}
     bounds = []
+    early = [r["at"] for r in early_resets(ledger)]
     for a in finished_actuals(ledger):
+        began, ended = a.get("started_at"), a.get("finished_at")
+        if isinstance(began, (int, float)) and isinstance(ended, (int, float)) and any(began < e <= ended for e in early):
+            continue  # its readings straddle an early reset: the meter fell under it, and the move says nothing
         w = a.get("weekly") or {}
         start, end = w.get("utilization_start"), w.get("utilization_end")
         cost = (a.get("total") or {}).get("cost_usd") or 0

@@ -361,7 +361,10 @@ def collect(ledger: Ledger, do_sync: bool = False) -> dict:
     runs = [run_view(ledger, r, rate["value"]) for r in ledger.run_ids()]
     runs.sort(key=lambda v: (v["terminal"], -(v["finished_at"] or v["started_at"] or 0)))
 
-    window_start = (week["resets_at"] - 7 * 86400) if week and week.get("resets_at") and not week.get("stale") else None
+    # The budget window's real start: the regular reset before the reading's, or a recorded early
+    # reset after it (programs.window).
+    win = programs.window(ledger) if week and week.get("resets_at") and not week.get("stale") else None
+    window_start = win["start"] if win else None
     spent = sum(v["cost_usd"] or 0 for v in runs if window_start and (v["started_at"] or 0) >= window_start)
 
     drafts = []
@@ -398,6 +401,7 @@ def collect(ledger: Ledger, do_sync: bool = False) -> dict:
             "usd_per_pct": rate,
             "org_spend_this_window_usd": spent if window_start else None,
             "org_pct_this_window": (spent / rate["value"]) if (window_start and rate["value"]) else None,
+            "window": win,
         },
         "runs": runs,
         "drafts": drafts,
@@ -443,6 +447,11 @@ def budget_line(b: dict) -> str:
         head += " · 1%% ≈ %s (%s)" % (fmt_usd(rate["value"]), src)
     else:
         head += " · dollars per 1% not known yet"
+    win = b.get("window") or {}
+    if win.get("early_reset"):
+        head += " · window began %s at an early reset" % fmt_clock(win.get("start"))
+    elif win.get("start"):
+        head += " · window began %s" % fmt_clock(win.get("start"))
     if b.get("org_spend_this_window_usd") is not None:
         head += " · engineers spent %s this window" % fmt_usd(b["org_spend_this_window_usd"])
         if b.get("org_pct_this_window") is not None:

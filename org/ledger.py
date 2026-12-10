@@ -111,6 +111,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "budget": {
         # API-equivalent dollars per 1% of the weekly limit. None: learned from finished runs.
         "usd_per_weekly_pct": None,
+        # A reading of the weekly limit lower than the one before it, inside one window, by more
+        # than this many points is an early reset: the budget window starts again there (org/programs.py).
+        "early_reset_min_points": 5,
     },
     "pricing": {},
     # How long `org status` waits for a machine before showing it as last seen.

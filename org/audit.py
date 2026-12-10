@@ -84,14 +84,23 @@ WEEK_S = 7 * DAY_S
 def closed_window(ledger: Ledger, now: float) -> Optional[dict]:
     """The budget window that closed last before `now`: {"start", "end", "date", "source"}, `date`
     the local day of its end (the reset). None when no reading of the weekly limit has given a
-    reset time ("rolling": then no window has a start or an end)."""
+    reset time ("rolling": then no window has a start or an end).
+
+    The window is as it was: from its own start (a regular reset or an early one) to the reset that
+    closed it, which may be an early reset (`programs.window_before`). So closed windows follow one
+    another without a gap or an overlap. One that an early reset closed has `ended_early` and the
+    local minute in its `date` ("2026-12-09-1840"), so that it and a window closed the same day by
+    a regular reset are audited apart, each once."""
     from . import programs
 
     cur = programs.window(ledger, now)
     if cur["source"] == "rolling":
         return None
+    prev = programs.window_before(ledger, cur["start"])
     end = cur["start"]
-    return {"start": end - WEEK_S, "end": end, "date": time.strftime("%Y-%m-%d", time.localtime(end)), "source": cur["source"]}
+    early = cur.get("early_reset") is not None
+    date = time.strftime("%Y-%m-%d-%H%M" if early else "%Y-%m-%d", time.localtime(end))
+    return {"start": prev["start"], "end": end, "date": date, "source": cur["source"], "ended_early": early}
 
 
 def cap_usd(ledger: Ledger) -> Optional[float]:
@@ -312,12 +321,22 @@ def _chains(ledger: Ledger, key: str, touched: set) -> List[List[dict]]:
 _KIND_WORDS = {"turn": "turns", "review": "reviews", "ask": "questions"}
 
 
+def _part_key(key) -> Tuple[str, str, str]:
+    """(group, program, kind) of a key of the row's `parts`, "group/program/kind" (a program's
+    name may hold a slash; the group and the kind do not)."""
+    if isinstance(key, (tuple, list)):
+        return tuple(str(x) for x in key)  # type: ignore[return-value]
+    group, _, rest = str(key).partition("/")
+    program, _, kind = rest.rpartition("/")
+    return group, program, kind
+
+
 def _unassigned_lines(row: dict, sessions: List[dict]) -> List[str]:
     """What the "(no program)" row of the table holds, in parts that add up to it: the owner's
     chats, each program the allocations do not name (retired or never there) by name, the turns
     and reviews that name no program, and spend audits that were recorded as such a turn."""
     order = {"chat": 0, "program": 1, "none": 2, "audit": 3}
-    parts = sorted((row.get("parts") or {}).items(), key=lambda kv: (order[kv[0][0]], kv[0][1], kv[0][2]))
+    parts = sorted(((_part_key(k), v) for k, v in (row.get("parts") or {}).items()), key=lambda kv: (order.get(kv[0][0], len(order)), kv[0][1], kv[0][2]))
     out = ["The `(no program)` row holds %s of manager sessions that no current program's share is charged: %d sessions, in these parts "
            "(which add up to the row; the chats are inside it):" % (fmt_usd(row.get("turns_usd") or 0.0), sum(v["n"] for _, v in parts)), ""]
     for (group, program, kind), v in parts:

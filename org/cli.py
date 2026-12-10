@@ -704,8 +704,48 @@ def cmd_program(args) -> int:
         print("No programs: %s has no table of shares%s." % (programs.path(ledger), "" if programs.load(ledger)["exists"] else " (the file is not there)"))
         for problem in used["problems"]:
             print("  ! allocations: %s" % problem)
+        print(programs.lines(used)[0])
         return 0
     print("\n".join(programs.lines(used)))
+    return 0
+
+
+def parse_when(text: str) -> float:
+    """A time given on the command line: seconds since the epoch ("1796870413.3"), or ISO 8601 with
+    an offset ("2026-12-09T18:40:13-08:00", "...Z"), or without one in this machine's local time
+    ("2026-12-09 18:40:13")."""
+    import datetime as dt
+
+    text = str(text).strip()
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    iso = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        d = dt.datetime.fromisoformat(iso)
+    except ValueError:
+        raise SystemExit("org: %r is not a time: give seconds since the epoch, or 2026-12-09T18:40:13-08:00, or 2026-12-09 18:40:13 (local)" % text)
+    return d.timestamp()  # a time without an offset is taken as local
+
+
+def cmd_budget(args) -> int:
+    """Record by hand an early reset of the weekly limit, or remove one; then show the window."""
+    from . import budget, programs
+
+    ledger = Ledger(args.home)
+    at = parse_when(args.time)
+    if args.action == "reset":
+        rec = budget.add_early_reset(ledger, at)
+        print("Early reset of the weekly limit recorded at %s (%s)." % (fmt_clock(rec["at"]), "by hand" if rec.get("by") == "hand" else "from the readings"))
+    else:
+        gone = budget.remove_early_reset(ledger, at, within_s=args.within)
+        if not gone:
+            print("No early reset is recorded within %.0fs of %s." % (args.within, fmt_clock(at)), file=sys.stderr)
+            print(programs.lines(programs.usage(ledger))[0])
+            return 1
+        print("Early reset at %s removed." % fmt_clock(gone["at"]))
+    print(programs.lines(programs.usage(ledger))[0])
     return 0
 
 
@@ -1346,6 +1386,16 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("program", help="each program's share of this budget window against what it has used")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_program)
+
+    s = sub.add_parser("budget", help="record or remove an early reset of the weekly limit, by hand")
+    ss = s.add_subparsers(dest="action", required=True)
+    a = ss.add_parser("reset", help="the weekly limit reset early at TIME: a budget window starts there")
+    a.add_argument("time", help="epoch seconds, or 2026-12-09T18:40:13-08:00, or 2026-12-09 18:40:13 (local time)")
+    a.set_defaults(fn=cmd_budget)
+    a = ss.add_parser("unreset", help="remove the early reset recorded at (or within --within seconds of) TIME")
+    a.add_argument("time")
+    a.add_argument("--within", type=float, default=120.0, help="seconds either side of TIME (default 120)")
+    a.set_defaults(fn=cmd_budget)
 
     s = sub.add_parser("config", help="read or change config.json")
     ss = s.add_subparsers(dest="action", required=True)
