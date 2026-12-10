@@ -131,7 +131,9 @@ class HostCap(HostCapCase):
         view = status.run_view(self.ledger, run_id, None)
         self.assertEqual((view["state"], view["terminal"]), ("failed", True))
         self.assertIn("the host's time cap", view["end_reason"])
-        self.assertLess(wall, 20, "the test itself")
+        # The 21 minutes are stepped on a virtual clock: a test that waited them out would take over a thousand
+        # seconds, so the bound is a tenth of that, which a node at load 100 keeps.
+        self.assertLess(wall, 120, "the test itself")
         print("\n  host time from cap to freed slot: %ds; test wall time %.1fs" % (took, wall), file=sys.stderr)
 
     def test_a_run_inside_its_cap_is_left_alone(self):

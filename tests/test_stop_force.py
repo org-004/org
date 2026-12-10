@@ -22,6 +22,7 @@ from org.transport import Incus, TransportError  # noqa: E402
 from test_hostcap import POLITE, STUCK, HostCapCase  # noqa: E402
 
 RUN = "186-stuck-r1"
+STOP_SHIPPED_S = dispatch.STOP_TIMEOUT_S  # 60, before setUp shortens it
 
 
 class StopForce(HostCapCase):
@@ -89,7 +90,15 @@ class StopForce(HostCapCase):
         self.assertFalse(self.holds_slot(RUN))
         self.assertEqual(status.run_view(self.ledger, RUN, None)["state"], "stopped")
 
+    def answering(self):
+        """The setUp's one-second wait for the runner's answer is how soon a stuck one is given up on. A runner that
+        does answer must not be given up on because the machine is busy: its signal gets the shipped time."""
+        patch = mock.patch.object(dispatch, "STOP_TIMEOUT_S", STOP_SHIPPED_S)
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def test_force_on_a_run_the_normal_stop_reaches_only_stops_it_normally(self):
+        self.answering()
         name, rdir, proc = self.live(RUN, used_s=60.0, runner=POLITE)
         out = dispatch.stop_force(self.ledger, RUN)
         self.assertIn("signalled %d" % proc.pid, out)
@@ -101,7 +110,18 @@ class StopForce(HostCapCase):
     def test_force_gives_a_starved_container_memory_and_stops_it_normally_when_it_answers(self):
         name, rdir = self.stuck(until_memory=True)
         said = []
-        out = dispatch.stop_force(self.ledger, RUN, log=said.append)
+        # The first signal goes unanswered (the container is starved) and is given up on after a second; once
+        # memory is raised, the runner answers, and that signal gets the shipped time.
+        signal = dispatch._signal_stop
+
+        def after_the_first(ledger, rec):
+            try:
+                return signal(ledger, rec)
+            finally:
+                self.answering()
+
+        with mock.patch.object(dispatch, "_signal_stop", after_the_first):
+            out = dispatch.stop_force(self.ledger, RUN, log=said.append)
         self.assertEqual(len(self.sets(name)), 1)
         self.assertEqual(self.sets(name)[0][-2:], ["limits.memory", "6144MiB"])  # 2 GiB more than 4096MiB
         self.assertIn("raised from 4096 MiB to 6144 MiB", out)

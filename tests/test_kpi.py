@@ -119,7 +119,7 @@ class KpiCase(IncusCase):
     def log(self, message):
         self.said.append(message)
 
-    def drive(self, seconds=30, t=None):
+    def drive(self, seconds=240, t=None):
         """Step the KPI step, a virtual 21 s apart from `t` (now by default), until nothing is running
         or waiting. The last virtual time stepped is kept in `self.last_t`."""
         t, end = (time.time() if t is None else t), time.time() + seconds
