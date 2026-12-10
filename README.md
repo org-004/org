@@ -551,8 +551,10 @@ sessions; one file a day): its command line (tokens and passwords replaced), how
 CPU of all its threads, how long they waited for a core, what else held them (disk, swap-in, memory
 reclaim, thrashing: the kernel's delay accounting, which the installer switches on), its exit code or
 signal. A process that lives ten minutes or more also gets an "alive" line every ten minutes, so a
-build server or a service is seen before it ends. Nothing is grouped or
-dropped; what to make of the records is the reader's. They are in
+build server or a service is seen before it ends. Nothing is grouped; what to make of the records is
+the reader's. One file takes at most 200,000 records in a clock hour (a host slice's day file
+1,000,000; the busiest real hours were 31,665 and 159,530): above that they are counted and dropped,
+and a `dropped` line says how many and when, so a runaway container cannot fill the node's disk. They are in
 `/var/lib/org-proctime/records/<container>.jsonl` on the node, compressed once the container is gone,
 and every five minutes copied into the node's `org-cache` container, which is where `org-main` reads a
 remote node's records from. Every five minutes it also copies out of each engineer's container the
@@ -564,7 +566,9 @@ incus/proctime/install-collect.sh`, as the `org` user, after an upgrade to a rel
 pulls what changed from every node into `~/.org/proctime/` (kept 30 days), writes a small summary into
 each finished run's ledger folder (`runs/<run>/proctime.json`, kept), and rewrites the desk's
 `proctime/ranking.md`: CPU-hours by program across the last seven days of engineers' runs, Bazel's
-action time by mnemonic, and `org`'s own processes on the nodes. The raw records hold command lines:
+action time by mnemonic, and `org`'s own processes on the nodes. It reads each file as a stream and
+keeps only sums, so its memory stays near 30 MB whatever the records' size (1.4 GB before, on 1.1 GB of
+records). The raw records hold command lines:
 they are never committed or sent anywhere; the summaries and the ranking name programs only. It never enters an engineer's container and
 never signals a process. Install or update it on a node, as root, from a checkout of this repository:
 

@@ -23,6 +23,9 @@ user timer), does three things:
    processes on the nodes (`host-*`). A process that lives across the window's start counts only what
    it used inside it (its "alive" lines).
 
+Memory: each file is read as a stream and only sums are kept (below, "reading records"): about 30 MB on
+1.1 GB of records, where holding them took 1.4 GB.
+
 Standard library only. `python3 collect.py --into DIR [--runs DIR] [--ranking FILE] [--local-name vm]`.
 """
 from __future__ import annotations
