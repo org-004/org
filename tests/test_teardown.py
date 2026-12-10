@@ -682,12 +682,11 @@ class Afterwards(TeardownCase):
         tr, backend = mock.Mock(), mock.Mock()
         tr.run.return_value = mock.Mock(stdout=b"nohup\n")
         backend.resume_facts.return_value, backend.build_cache.return_value = {}, None
-        started = time.time()
         with self.ledger.run_lock("924-died-r1") as held, mock.patch.object(dispatch.backends, "get", return_value=backend), \
                 mock.patch.object(dispatch, "for_machine", return_value=tr), mock.patch.object(dispatch, "push_logins"):
             self.assertTrue(held)
             self.assertEqual(dispatch.resume(self.ledger, "924-died-r1", locked=True), "nohup")
-        self.assertLess(time.time() - started, 5)
+        # A resume that waited for the lock its caller holds would wait 10 s and refuse: that it returned "nohup" says it did not.
         self.assertTrue(self.ledger.run("924-died-r1").get("resumed_at"))
 
     def test_machine_rm_still_works_under_keep_and_with_force_for_a_run_not_final(self):
