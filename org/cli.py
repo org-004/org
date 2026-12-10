@@ -715,6 +715,7 @@ def parse_when(text: str) -> float:
     an offset ("2026-12-09T18:40:13-08:00", "...Z"), or without one in this machine's local time
     ("2026-12-09 18:40:13")."""
     import datetime as dt
+    import re
 
     text = str(text).strip()
     try:
@@ -722,6 +723,8 @@ def parse_when(text: str) -> float:
     except ValueError:
         pass
     iso = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    # Python 3.9's fromisoformat takes a fraction of a second of 3 or 6 digits only ("13.3" fails)
+    iso = re.sub(r"(\d:\d\d)\.(\d{1,6})(?!\d)", lambda m: m.group(1) + "." + m.group(2).ljust(6, "0"), iso, count=1)
     try:
         d = dt.datetime.fromisoformat(iso)
     except ValueError:
