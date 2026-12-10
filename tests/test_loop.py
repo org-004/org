@@ -345,6 +345,13 @@ class WhenTheLoopWakes(LoopCase):
 
 
 class TheTwoNumbers(LoopCase):
+    def setUp(self):
+        super().setUp()
+        # These are about the brake and its message, not the probe (TheProbe): the reading's
+        # time is the real one and the loop's clock is ten in the morning, so from midnight to ten (a test
+        # container's UTC evening, in California) the loop found the reading hours old and probed.
+        self.set(loop={"probe_after_min": 0})
+
     def weekly(self, utilization, resets_in_h=50.0):
         resets = time.time() + resets_in_h * 3600
         write_json(self.ledger.budget_path, {"weekly": {"at": time.time(), "utilization": utilization, "resets_at": resets,
