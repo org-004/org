@@ -263,6 +263,38 @@ class WhatIsWritten(Case):
         self.assertEqual(r.take_grown(), ["org-cache.jsonl", NAME + ".jsonl"])
         self.assertEqual(r.take_grown(), [])
 
+    def test_a_file_takes_at_most_its_cap_in_an_hour_and_says_what_it_dropped_once_the_hour_is_over(self):
+        directory = self.base / "records"
+        directory.mkdir()
+        r = proctime.Records(directory, max_per_hour=3, host_max_per_hour=5)
+        self.addCleanup(r.close)
+        h = 1_796_000_000 // 3600 * 3600
+        host = "host-user-2000-20261209"
+        r.write([{"container": NAME, "record": {"v": 2, "pid": i}} for i in range(5)], now=h + 10)
+        r.write([{"container": host, "record": {"v": 2, "pid": i}} for i in range(6)], now=h + 20)
+        r.write([{"container": NAME, "record": {"v": 2, "pid": 9}}], now=h + 30)
+        r.settle(now=h + 3599)
+
+        def read(name):
+            return [json.loads(x) for x in (directory / (name + ".jsonl")).read_text().splitlines()]
+
+        self.assertEqual([x["pid"] for x in read(NAME)], [0, 1, 2], "nothing is said before the hour is over")
+        self.assertEqual(r.dropped, 4)
+        r.settle(now=h + 3600)
+        self.assertEqual(read(NAME)[3:], [{"v": 2, "kind": "dropped", "records": 3, "hour": h, "from": h + 10, "until": h + 30, "cap": 3}])
+        self.assertEqual(read(host)[5:], [{"v": 2, "kind": "dropped", "records": 1, "hour": h, "from": h + 20, "until": h + 20, "cap": 5}])
+        r.write([{"container": NAME, "record": {"v": 2, "pid": i}} for i in range(10, 15)], now=h + 3700)
+        for _ in range(70):  # many files open: their handles are closed, the hour's count is kept
+            r.write([{"container": "org-eng-%d" % _, "record": {"v": 2}}], now=h + 3700)
+        r.settle(now=h + 3700)
+        r.write([{"container": NAME, "record": {"v": 2, "pid": 16}}], now=h + 3710)
+        self.assertEqual([x.get("pid") for x in read(NAME)[4:]], [10, 11, 12], "a new hour, a new count")
+        r.close()
+        self.assertEqual(read(NAME)[7:], [{"v": 2, "kind": "dropped", "records": 3, "hour": h + 3600, "from": h + 3700,
+                                           "until": h + 3710, "cap": 3}], "said at the service's stop")
+        cfg = proctime.load_config(str(ROOT / "incus" / "proctime" / "org-proctime.json"))
+        self.assertEqual((cfg["max_per_hour"], cfg["host_max_per_hour"]), (200_000, 1_000_000))
+
     def test_the_dropbox_is_given_each_grown_file_and_a_failed_copy_is_tried_again_and_said_once(self):
         directory = self.base / "records"
         directory.mkdir()
@@ -286,7 +318,8 @@ class WhatIsWritten(Case):
     def test_settings_that_cannot_be_meant_are_refused(self):
         path = self.base / "c.json"
         for bad in ({"prefx": "org-"}, {"project": "a b"}, {"dropbox": "a/b"}, {"keep_days": 0}, {"push_every_s": True},
-                    {"host_slices": "user-2000.slice"}, {"host_slices": ["system.slice"]}, {"alive_every_s": 0}):
+                    {"host_slices": "user-2000.slice"}, {"host_slices": ["system.slice"]}, {"alive_every_s": 0},
+                    {"max_per_hour": 0}, {"host_max_per_hour": "many"}):
             path.write_text(json.dumps(bad))
             with self.assertRaises(ValueError):
                 proctime.load_config(str(path))

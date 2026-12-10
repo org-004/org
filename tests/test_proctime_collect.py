@@ -70,6 +70,28 @@ class Usage(unittest.TestCase):
         (e,) = collect.usage(recs, T0, T0 + 3600)
         self.assertEqual(e["cpu_ns"], 70 * S, "born inside: all of it")
 
+    def test_two_lines_of_one_process_are_one_process_and_a_dropped_line_is_no_process(self):
+        recs = [ex(30, T0 + 10, 4, argv=("git",)), ex(30, T0 + 10.01, 5, argv=("git",)), ex(31, T0 + 11, 1),
+                {"v": 2, "kind": "dropped", "records": 7, "hour": T0, "from": T0, "until": T0 + 5, "cap": 3}]
+        got = collect.usage(recs, T0, T0 + 3600)
+        self.assertEqual([(e["name"], e["cpu_ns"]) for e in got], [("git", 5 * S), ("cc1plus", 1 * S)])
+
+    def test_a_file_is_summed_as_it_is_read_not_held(self):
+        p = Path(tempfile.mkdtemp(prefix="org-collect-")) / "f.jsonl.gz"
+        self.addCleanup(shutil.rmtree, str(p.parent), ignore_errors=True)
+        recs = [al(1, T0 + 600, T0, 10, argv=("claude",))] + [ex(100 + i, T0 + i, 1) for i in range(2000)] + [ex(1, T0 + 4000, 50, 4000, ("claude",))]
+        with gzip.open(str(p), "wt") as f:
+            f.write("".join(json.dumps(r) + "\n" for r in recs))
+        read = []
+        gen = collect.file_usage(p, 0, float("inf"), lambda r: read.append(1))
+        first = next(gen)
+        self.assertEqual((first["name"], first["cpu_ns"]), ("claude", 50 * S), "a long-lived process is summed at its first line")
+        self.assertLess(len(read), collect.SETTLE_S + 10, "the first process is summed once the records have moved on")
+        rest = list(gen)
+        self.assertEqual((len(rest), len(read)), (2000, len(recs)))
+        s = collect.summarize([first] + rest)
+        self.assertEqual((s["processes"], s["cpu_s"], s["by_program"][0][:3]), (2001, 2050.0, ["cc1plus", 2000, 2000.0]))
+
     def test_names_group_interpreters_by_their_script(self):
         self.assertEqual(collect.name_of({"argv": ["python3", "-B", "site/site_cost.py", "--check"]}), "python3 site_cost.py")
         self.assertEqual(collect.name_of({"argv": ["python3", "-m", "org", "pump"]}), "python3 -m org")
