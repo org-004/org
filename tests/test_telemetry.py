@@ -392,16 +392,24 @@ class Due(Measuring):
         names = [self.a_run("00%d-many-r1" % i) for i in range(1, 5)]
         for _, name in names:
             self.container(name, running=True)
-        real = Incus.info
+        real = telemetry._measure_one
+        lock, now, most = threading.Lock(), [0], [0]
 
-        def slow(container, timeout=60):
-            time.sleep(0.5)
-            return real(container, timeout)
+        def slow(ledger, run_id, log):
+            with lock:
+                now[0] += 1
+                most[0] = max(most[0], now[0])
+            time.sleep(0.5)  # an Incus that takes its time over each measurement
+            try:
+                return real(ledger, run_id, log)
+            finally:
+                with lock:
+                    now[0] -= 1
 
-        with mock.patch.object(Incus, "info", side_effect=slow):
-            started = time.time()
+        with mock.patch.object(telemetry, "_measure_one", side_effect=slow):
             self.assertEqual(sorted(telemetry.measure_due(self.ledger)), sorted(r for r, _ in names))
-            self.assertLess(time.time() - started, 1.95, "four calls of half a second each, waited for side by side")
+        # Counted, not timed: on a loaded host four overlapping half seconds can still take more than two.
+        self.assertGreaterEqual(most[0], 2, "four calls of half a second each, waited for side by side")
 
 
 class NeverRaises(Measuring):

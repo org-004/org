@@ -360,14 +360,21 @@ class SeveralAtOnce(TeardownCase):
     def test_the_machines_of_several_finished_runs_are_measured_and_deleted_side_by_side(self):
         names = [self.finished("91%d-old-r1" % i) for i in range(4)]
 
+        lock, now, most = threading.Lock(), [0], [0]
+
         def slow(ledger, run_id, rec, last=False):
+            with lock:
+                now[0] += 1
+                most[0] = max(most[0], now[0])
             time.sleep(0.5)  # an Incus that takes its time over each measurement
+            with lock:
+                now[0] -= 1
             return None
 
-        started = time.time()
         with mock.patch.object(dispatch.telemetry, "take", slow):
             self.assertEqual(len(dispatch.teardown(self.ledger)), 4)
-        self.assertLess(time.time() - started, 1.9, "four measurements of half a second each, waited for side by side")
+        # Counted, not timed: on a loaded host four overlapping half seconds can still take more than two.
+        self.assertGreaterEqual(most[0], 2, "the measurements were waited for side by side, not one after another")
         self.assertTrue(not any(self.box(n).exists() for n in names))
 
     def test_a_failure_dated_in_the_future_does_not_hold_the_retry_back(self):

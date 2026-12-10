@@ -114,8 +114,10 @@ class HostCap(HostCapCase):
         self.assertEqual((rec["state"], rec["final"], rec["ended_by"]), ("failed", True, "host_cap"))
         self.assertIn("the host's time cap", rec["error"])
         mark = rec["host_cap"]
-        self.assertAlmostEqual(mark["asked_at"] - mark["over_at"], 60.0, delta=5)
-        self.assertAlmostEqual(mark["forced_at"] - mark["asked_at"], 300.0, delta=5)
+        # The marks are host time: the simulated minutes plus the real seconds the pumps took, which on a
+        # loaded host (the suite's workers side by side beside engineers) run to several.
+        self.assertAlmostEqual(mark["asked_at"] - mark["over_at"], 60.0, delta=30)
+        self.assertAlmostEqual(mark["forced_at"] - mark["asked_at"], 300.0, delta=30)
         self.assertEqual(mark["asked"], "signalled %d" % proc.pid, "it was asked first, as `org stop` asks")
         self.assertIsNone(proc.poll(), "the stand-in ignored the request, as the stalled runner did")
         self.assertEqual(self.stops(name), [["stop", "-q", "--force", name]], "halted once, from outside")

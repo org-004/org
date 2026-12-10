@@ -18,7 +18,7 @@ A review is the turn "review:<run id>" when the scenario has that key, else "rev
 the first words of its message (TURN_OPENING, which is org/loop.py's OPENING) and is the turn "turn:<n>" when the scenario
 has that key, else "turn"; n is the number its message gives as "(turn <n>)". A turn entry may hold: structured, files,
 commands (argument lists run in the session's working directory and environment before its result, their output on
-stderr), cost, sleep, die, prose, limit (seconds until reset), shells (background shell tasks),
+stderr), cost, sleep, hold (a path: the turn waits until it exists, at most 120 s), die, prose, limit (seconds until reset), shells (background shell tasks),
 budget, subagents, no_session, api_error, wakeups, trailing, util and resets_in (what the turn's reading of the limit says: 0..1 and seconds to reset). `trailing` is a list of lines printed after the turn's
 result, in order: an object is printed as an event, a string as it is (not JSON, or an empty line). `api_error` ends the turn as an API error that used
 no tokens: cumulative cost and usage unchanged and `model_usage_since_last_result: {}`, as Claude Code
@@ -236,6 +236,10 @@ def main():
     while slept < float(entry.get("sleep", 0)):
         time.sleep(0.1)
         slept += 0.1
+    if entry.get("hold"):  # a test that must see the turn in flight lets it end when it has
+        until = time.time() + 120
+        while not os.path.exists(str(entry["hold"])) and time.time() < until:
+            time.sleep(0.05)
 
     cost = float(entry.get("cost", 0.25))
     total, turns = prior["cost"] + cost, prior["turns"] + 1

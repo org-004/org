@@ -1356,10 +1356,12 @@ is one reason the manager chat may not edit that file.
 
 ## Tests
 
-CI (`.github/workflows/ci.yml`) runs the unit suite, `python -m unittest discover -s tests` with
-`ORG_ACTOR`, `ORG_HOME` and `CLAUDECODE` unset, on every push to `main`, on every pull request and
-by hand, on GitHub's `ubuntu-24.04-arm` runner under Python 3.9 (the oldest the code claims) and
-3.13 (the template's); each leg takes about 6 minutes. It does not run `tests/e2e.py`,
+CI (`.github/workflows/ci.yml`) runs the unit suite, `python tests/run.py` with `ORG_ACTOR`,
+`ORG_HOME` and `CLAUDECODE` unset, on every push to `main`, on every pull request and by hand, on
+GitHub's `ubuntu-24.04-arm` runner under Python 3.9 (the oldest the code claims) and 3.13 (the
+template's). `tests/run.py` runs the same tests as `python3 -m unittest discover -s tests`, each as
+that would, but in worker processes side by side, the slowest first: the suite mostly waits on its
+stand-ins, so one test after another took about 7 minutes. `org upgrade`'s test step runs it too. It does not run `tests/e2e.py`,
 `tests/live_*` or `tests/demo_*` (real containers or tokens), nor lint or type checks. A commit on
 `main` whose CI run is not green is not one to install.
 
@@ -1367,8 +1369,9 @@ In the VM (`org-vm shell`):
 
 ```sh
 cd ~/.local/share/org/current
-python3 -m unittest discover -s tests       # no tokens spent: a scripted stand-in for the claude
-                                            # CLI, and simulated incus and docker
+python3 tests/run.py                        # no tokens spent: a scripted stand-in for the claude
+                                            # CLI, and simulated incus and docker (side by side;
+                                            # `-k name` for some, `--durations 20` for the slowest)
 python3 tests/demo_ledger.py /tmp/demo && org --home /tmp/demo status      # made-up runs in every state
 python3 tests/demo_graph.py                 # three plans against the stand-ins; three lines ending in ok
 

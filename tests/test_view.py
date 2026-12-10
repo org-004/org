@@ -558,6 +558,7 @@ class WhatIsRelayed(ViewCase):
         self.addCleanup(setattr, view, "HEAD_TIMEOUT_S", old)
         view.HEAD_TIMEOUT_S = 0.5
         self.assertEqual(self.call("GET", "/", host=host, headers={"Cookie": cookie})[0], 504)
+        view.HEAD_TIMEOUT_S = old  # what follows must not hang on a loaded host's half second
         # Something that is not a web server at all.
         noise = self.raw_upstream(lambda conn: (conn.sendall(b"SSH-2.0-OpenSSH_9.6\r\n\r\n"), conn.close()))
         host, cookie = self.entered(port=noise)

@@ -198,7 +198,10 @@ def test_commit(sha: str, base: str, log=print, limit: Optional[str] = None) -> 
             raise AdminError("%s. The copy was asked for limits.memory=%s; if Incus will not take that key here, %s."
                              % (str(e).rstrip("."), limit, WITHOUT_A_LIMIT))
         tr.run("mkdir -p /root/t && tar -xf - -C /root/t", input=tar.stdout, timeout=120)
-        p = tr.run("cd /root/t && python3 -m unittest discover -s tests 2>&1 | tail -25", timeout=1800, check=False)
+        # tests/run.py runs the suite in workers side by side (the suite mostly waits); a commit without it,
+        # one test after another.
+        p = tr.run("cd /root/t && { if [ -f tests/run.py ]; then python3 tests/run.py; "
+                   "else python3 -m unittest discover -s tests; fi; } 2>&1 | tail -25", timeout=1800, check=False)
         out = p.stdout.decode("utf-8", "replace").strip()
         last = out.splitlines()[-1] if out else ""
         if not last.startswith("OK"):

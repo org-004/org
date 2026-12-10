@@ -17,7 +17,7 @@ permissions:
   contents: read
 
 jobs:
-  # The unit suite: `python3 -m unittest discover -s tests`, standard library
+  # The unit suite (tests/run.py: `python3 -m unittest discover -s tests`, side by side), standard library
   # only, no tokens (scripted stand-ins for claude, incus, docker and gh).
   # Not run here: tests/e2e.py, tests/live_* and tests/demo_*, which need
   # real containers or tokens, and are not picked up by discover's test_*.py.
@@ -48,5 +48,6 @@ jobs:
           git config --global user.email "ci@example.invalid"
           git config --global init.defaultBranch main
 
+      # tests/run.py: the same tests as `python -m unittest discover -s tests`, in workers side by side.
       - name: unit suite
-        run: env -u ORG_ACTOR -u ORG_HOME -u CLAUDECODE python -m unittest discover -s tests
+        run: env -u ORG_ACTOR -u ORG_HOME -u CLAUDECODE python tests/run.py

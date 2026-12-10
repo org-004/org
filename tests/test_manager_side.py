@@ -340,20 +340,23 @@ class ManagerSide(unittest.TestCase):
 
     def test_two_engineers_at_once_on_separate_machines(self):
         a, b = self.approved(), self.approved(GOOD.replace("CSV export", "JSON export"))
-        # The milestone is long enough that a loaded host (the upgrade's test step beside
-        # engineers' containers) cannot finish run a before run b is dispatched and seen.
-        slow = dict(TURNS, **{"milestone:M1": dict(TURNS["milestone:M1"], sleep=6)})
-        self.scenario(slow)
+        # The milestone holds until both runs have been seen in flight, however loaded the host (the
+        # upgrade's test step beside engineers' containers, or the suite's own workers side by side).
+        release = self.tmp / "release-milestone"
+        self.scenario(dict(TURNS, **{"milestone:M1": dict(TURNS["milestone:M1"], hold=str(release))}))
         run_a, _ = dispatch.dispatch(self.ledger, a, log=lambda m: None)
         run_b, _ = dispatch.dispatch(self.ledger, b, log=lambda m: None)
         self.assertNotEqual(self.machine_home(run_a), self.machine_home(run_b))
-        live, end = [], time.time() + 5
-        while time.time() < end:
-            sync.sync_all(self.ledger)
-            live = [v for v in status.collect(self.ledger)["runs"] if not v["terminal"]]
-            if len(live) == 2:
-                break
-            time.sleep(0.2)
+        live, end = [], time.time() + 60
+        try:
+            while time.time() < end:
+                sync.sync_all(self.ledger)
+                live = [v for v in status.collect(self.ledger)["runs"] if not v["terminal"]]
+                if len(live) == 2:
+                    break
+                time.sleep(0.2)
+        finally:
+            release.write_text("")
         self.assertEqual(len(live), 2, "both are in flight at the same time")
         self.wait_final(run_a)
         self.wait_final(run_b)
