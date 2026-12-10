@@ -274,17 +274,30 @@ class Ledger:
 
     # ------------------------------------------------------------ specs
     def draft_ids(self) -> List[str]:
-        if not self.drafts.is_dir():
-            return []
-        return sorted(p.stem for p in self.drafts.glob("*.md") if SPEC_ID_RE.match(p.stem))
+        return list(_derived(_listing(self.drafts, None), "sorted",
+                             lambda names: sorted(n[:-3] for n in names if n.endswith(".md") and SPEC_ID_RE.match(n[:-3]))))
 
     def approved_ids(self) -> List[str]:
-        if not self.specs.is_dir():
-            return []
-        return sorted(p.name for p in self.specs.iterdir() if (p / "meta.json").exists())
+        return list(_derived(_listing(self.specs, "meta.json"), "sorted", sorted))
+
+    def _spec_index(self) -> dict:
+        """The sorted ids of every draft and approved spec, as a list, a set and by number; made
+        again only when either listing is."""
+        drafts, approved = _listing(self.drafts, None), _listing(self.specs, "meta.json")
+        key = (str(self.root), "specs")
+        hit = _DERIVED.get(key)
+        if hit is not None and hit[0] is drafts and hit[1] is approved:
+            return hit[2]
+        ids = sorted(set(self.draft_ids()) | set(self.approved_ids()))
+        by_number: Dict[int, List[str]] = {}
+        for i in ids:
+            by_number.setdefault(int(SPEC_ID_RE.match(i).group(1)), []).append(i)
+        index = {"ids": ids, "set": frozenset(ids), "by_number": by_number}
+        _DERIVED[key] = (drafts, approved, index)
+        return index
 
     def spec_ids(self) -> List[str]:
-        return sorted(set(self.draft_ids()) | set(self.approved_ids()))
+        return list(self._spec_index()["ids"])
 
     def next_seq(self) -> int:
         seqs = [int(SPEC_ID_RE.match(i).group(1)) for i in self.spec_ids()]
@@ -292,13 +305,14 @@ class Ledger:
 
     def resolve_spec(self, ref: str) -> str:
         """Accept a full id, its number ("7", "007"), a unique prefix, or the path of its draft."""
-        ids = self.spec_ids()
+        index = self._spec_index()
+        ids = index["ids"]
         if "/" in ref or ref.endswith(".md"):
             ref = Path(ref).name[:-3] if ref.endswith(".md") else Path(ref).name
-        if ref in ids:
+        if ref in index["set"]:
             return ref
         if ref.isdigit():
-            hits = [i for i in ids if int(SPEC_ID_RE.match(i).group(1)) == int(ref)]
+            hits = list(index["by_number"].get(int(ref), []))
         else:
             hits = [i for i in ids if i.startswith(ref)]
         if len(hits) == 1:
@@ -309,18 +323,18 @@ class Ledger:
 
     # ------------------------------------------------------------ runs
     def run_ids(self) -> List[str]:
-        if not self.runs.is_dir():
-            return []
-        ids = [p.name for p in self.runs.iterdir() if (p / "run.json").exists()]
-
-        def key(rid):
-            m = RUN_ID_RE.match(rid)
-            return (m.group(1), int(m.group(2))) if m else (rid, 0)
-
-        return sorted(ids, key=key)
+        return list(_derived(_listing(self.runs, "run.json"), "sorted", lambda names: sorted(names, key=_run_key)))
 
     def runs_for(self, spec_id: str) -> List[str]:
-        return [r for r in self.run_ids() if RUN_ID_RE.match(r) and RUN_ID_RE.match(r).group(1) == spec_id]
+        def by_spec(names):
+            out: Dict[str, List[str]] = {}
+            for r in sorted(names, key=_run_key):
+                m = RUN_ID_RE.match(r)
+                if m:
+                    out.setdefault(m.group(1), []).append(r)
+            return out
+
+        return list(_derived(_listing(self.runs, "run.json"), "by_spec", by_spec).get(spec_id, []))
 
     def next_run_id(self, spec_id: str) -> str:
         nums = [int(RUN_ID_RE.match(r).group(2)) for r in self.runs_for(spec_id)]
@@ -378,3 +392,67 @@ class Ledger:
 
     def spec_meta(self, spec_id: str) -> Optional[dict]:
         return read_json(self.spec_dir(spec_id) / "meta.json")
+
+
+def _run_key(rid: str):
+    m = RUN_ID_RE.match(rid)
+    return (m.group(1), int(m.group(2))) if m else (rid, 0)
+
+
+# ---------------------------------------------------------------- listings, read again only when they change
+#
+# The pump asks for `run_ids`, `runs_for`, `approved_ids` and `spec_ids` hundreds of times a pass
+# (a spec's current run, each `after` resolved, the board, the store), and each used to list the
+# directory and stat a file in each of its ~500 entries: on org-main that was most of half a core
+# (run 456). A listing is now kept, per directory, with the directory's mtime, and used again while
+#   - the directory's mtime is the same (an entry made, removed or renamed in it changes it), and
+#     it was more than RACY_S older than the moment the listing began (a change within the clock's
+#     granularity of the listing itself would leave the mtime as it was: such a listing is not kept);
+#   - and none of the entries that lacked their marker file (a run directory that has no run.json
+#     yet, a spec directory without meta.json) has it now: those are looked at on every call,
+#     because a file made inside an entry changes the entry's mtime, not the directory's.
+# org never removes a run.json or a meta.json alone (only whole directories go), so a marker that
+# was there stays there. The listing is shared by every Ledger of the process (by directory).
+RACY_S = 2.0
+_LISTINGS: Dict[tuple, dict] = {}
+_DERIVED: Dict[tuple, tuple] = {}
+
+
+def _listing(directory: Path, marker: Optional[str]) -> dict:
+    """{"names": frozenset of the entries of `directory` (those holding `marker`, when one is
+    given), "derived": {}} - the same object for as long as the listing holds."""
+    key = (str(directory), marker)
+    try:
+        st = os.stat(directory)
+    except OSError:
+        _LISTINGS.pop(key, None)
+        return {"names": frozenset(), "derived": {}}
+    hit = _LISTINGS.get(key)
+    if (hit is not None and hit["mtime_ns"] == st.st_mtime_ns and hit["ino"] == st.st_ino
+            and not any(os.path.exists(os.path.join(key[0], n, marker)) for n in hit["pending"])):
+        return hit
+    began = time.time()
+    names, pending = [], []
+    try:
+        with os.scandir(directory) as entries:
+            for e in entries:
+                if marker is None or os.path.exists(os.path.join(e.path, marker)):
+                    names.append(e.name)
+                else:
+                    pending.append(e.name)
+    except OSError:
+        _LISTINGS.pop(key, None)
+        return {"names": frozenset(), "derived": {}}
+    entry = {"names": frozenset(names), "pending": tuple(pending), "mtime_ns": st.st_mtime_ns, "ino": st.st_ino, "derived": {}}
+    if st.st_mtime < began - RACY_S:
+        _LISTINGS[key] = entry
+    else:
+        _LISTINGS.pop(key, None)
+    return entry
+
+
+def _derived(entry: dict, name: str, make):
+    """`make(names)`, kept on the listing so that it is made once per listing."""
+    if name not in entry["derived"]:
+        entry["derived"][name] = make(entry["names"])
+    return entry["derived"][name]
