@@ -1,0 +1,118 @@
+"""Bringing the nodes' per-process records home and summing them up (incus/proctime/collect.py), on files of the test's own."""
+from __future__ import annotations
+
+import gzip
+import importlib.util
+import json
+import os
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+_spec = importlib.util.spec_from_file_location("collect", ROOT / "incus" / "proctime" / "collect.py")
+collect = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(collect)
+
+S = 1_000_000_000
+T0 = 1_796_000_000.0
+
+
+def ex(pid, end, cpu, elapsed=1.0, argv=("cc1plus",), **kw):
+    return dict({"v": 2, "kind": "exit", "end": end, "elapsed_ns": int(elapsed * S), "cpu_ns": int(cpu * S), "wait_ns": 0,
+                 "pid": pid, "argv": list(argv), "comm": argv[0]}, **kw)
+
+
+def al(pid, at, start, cpu, argv=("bazel(sba)",)):
+    return {"v": 2, "kind": "alive", "at": at, "start": start, "pid": pid, "argv": list(argv), "comm": "java",
+            "cpu_ns": int(cpu * S), "wait_ns": 0}
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(tempfile.mkdtemp(prefix="org-collect-"))
+        self.addCleanup(shutil.rmtree, str(self.base), ignore_errors=True)
+
+    def write(self, rel, recs, gz=False):
+        p = self.base / "into" / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        text = "".join(json.dumps(r) + "\n" for r in recs)
+        if gz:
+            with gzip.open(str(p), "wt") as f:
+                f.write(text)
+        else:
+            p.write_text(text)
+        return p
+
+
+class Listing(unittest.TestCase):
+    def test_only_paths_the_service_writes_are_taken(self):
+        text = ("org-eng-1-a.jsonl\t10\norg-eng-1-a.jsonl.gz\t5\nbazel/org-eng-1-a/command-80a955cd-f7bc-45b9-86c5-eb1476d7db18.profile.gz\t7\n"
+                "../etc/passwd\t1\nbazel/../../x\t1\n/abs\t1\nhost-user-2000-20261209.jsonl\tx\n")
+        self.assertEqual(collect.listing(text), {"org-eng-1-a.jsonl": 10, "org-eng-1-a.jsonl.gz": 5,
+                                                 "bazel/org-eng-1-a/command-80a955cd-f7bc-45b9-86c5-eb1476d7db18.profile.gz": 7})
+
+
+class Usage(unittest.TestCase):
+    def test_a_process_living_across_the_windows_start_counts_only_what_it_used_inside(self):
+        recs = [al(10, T0 - 600, T0 - 7200, 100), al(10, T0 + 600, T0 - 7200, 160), ex(10, T0 + 900, 175, elapsed=8100, argv=("bazel(sba)",)),
+                ex(11, T0 + 50, 3), ex(12, T0 - 50, 9)]
+        got = {e["name"]: e for e in collect.usage(recs, T0, T0 + 3600)}
+        self.assertEqual(got["bazel(sba)"]["cpu_ns"], 75 * S)
+        self.assertEqual(got["cc1plus"]["cpu_ns"], 3 * S, "a process that ended before the window is not counted")
+
+    def test_a_process_first_seen_alive_inside_the_window_counts_from_that_line_when_it_started_before(self):
+        recs = [al(20, T0 + 600, T0 - 7200, 500), al(20, T0 + 1200, T0 - 7200, 530)]
+        (e,) = collect.usage(recs, T0, T0 + 3600)
+        self.assertEqual(e["cpu_ns"], 30 * S)
+        recs = [al(21, T0 + 600, T0 + 100, 40), al(21, T0 + 1200, T0 + 100, 70)]
+        (e,) = collect.usage(recs, T0, T0 + 3600)
+        self.assertEqual(e["cpu_ns"], 70 * S, "born inside: all of it")
+
+    def test_names_group_interpreters_by_their_script(self):
+        self.assertEqual(collect.name_of({"argv": ["python3", "-B", "site/site_cost.py", "--check"]}), "python3 site_cost.py")
+        self.assertEqual(collect.name_of({"argv": ["python3", "-m", "org", "pump"]}), "python3 -m org")
+        self.assertEqual(collect.name_of({"argv": ["/bin/bash", "-c", "source x; eval 'ls'"]}), "bash -c")
+        self.assertEqual(collect.name_of({"argv": ["timeout", "300", "./plan_layout", "x"]}), "timeout plan_layout")
+        self.assertEqual(collect.name_of({"argv": None, "comm": "sleep"}), "[sleep]")
+
+
+class SummariesAndTheRanking(Case):
+    def test_a_finished_runs_summary_is_written_once_into_its_ledger_folder(self):
+        runs = self.base / "runs"
+        (runs / "409-x-r2").mkdir(parents=True)
+        self.write("vm/org-eng-409-x-r2.jsonl.gz", [
+            ex(1, T0, 2, delay={"blkio": 5 * S}), ex(2, T0 + 1, 3, argv=("score_layout",)),
+            {"v": 2, "kind": "bazel", "start": T0, "wall_ms": 9000, "critical_path_ms": 4000,
+             "actions": {"CppCompile": {"n": 3, "ms": 6000}}}], gz=True)
+        self.write("vm/org-eng-410-gone-r1.jsonl.gz", [ex(1, T0, 1)], gz=True)   # no ledger folder: skipped
+        self.write("vm/org-eng-411-live-r1.jsonl", [ex(1, T0, 1)])               # not finished: skipped
+        self.assertEqual(collect.run_summaries(self.base / "into", runs), 1)
+        s = json.loads((runs / "409-x-r2" / "proctime.json").read_text())
+        self.assertEqual((s["run"], s["node"], s["processes"], s["cpu_s"], s["delay_s"]), ("409-x-r2", "vm", 2, 5.0, {"blkio": 5.0}))
+        self.assertEqual(s["by_program"][0], ["score_layout", 1, 3.0, 0.0, 1.0])
+        self.assertEqual(s["bazel"], {"commands": 1, "wall_s": 9.0, "critical_path_s": 4.0, "actions": {"CppCompile": [3, 6.0]}})
+        self.assertEqual(collect.run_summaries(self.base / "into", runs), 0, "once")
+
+    def test_the_ranking_sums_engineers_runs_bazel_and_orgs_own_processes_apart(self):
+        now = T0 + 3600
+        p = self.write("w1/org-eng-1-a.jsonl", [ex(1, T0 + 10, 7200, argv=("count_faults",)), ex(2, T0 + 20, 3600)])
+        self.write("w2/org-eng-2-b.jsonl.gz", [ex(1, T0 + 10, 3600, argv=("count_faults",)),
+                                               {"v": 2, "kind": "bazel", "start": T0 + 5, "wall_ms": 60000, "critical_path_ms": 30000,
+                                                "actions": {"TestRunner": {"n": 2, "ms": 90000}}}], gz=True)
+        self.write("w2/org-eng-kpi-7.jsonl", [ex(1, T0 + 10, 99999, argv=("kpi",))])
+        self.write("vm/host-user-2000-20261209.jsonl", [al(5, T0 - 100, T0 - 9000, 1000, argv=("python3", "-m", "org", "pump")),
+                                                        al(5, T0 + 3000, T0 - 9000, 2800, argv=("python3", "-m", "org", "pump"))])
+        for f in (self.base / "into").rglob("*.jsonl*"):
+            os.utime(str(f), (now, now))
+        text = collect.ranking(self.base / "into", 1, now)
+        self.assertIn("2 engineers' runs, 4.0 CPU-hours", text)
+        self.assertIn("| `count_faults` | 3.0 | 75.0% | 2 | 2 |", text)
+        self.assertNotIn("kpi", text)
+        self.assertIn("| TestRunner | 2 | 0.03 |", text)
+        self.assertIn("| `python3 -m org` | 0.8 | 1 |", text, "born inside the day: all 2,800 CPU-s")
+
+
+if __name__ == "__main__":
+    unittest.main()

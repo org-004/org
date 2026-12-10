@@ -55,6 +55,18 @@ have exited since this service started (from the kernel's lines), so the differe
 records of one process is exactly what it used between them; `threads` counts the threads alive. A
 long-lived process (a build server, an agent's session, a service) is otherwise seen only when it ends.
 
+A "bazel" record is one Bazel command's profile, summed up: Bazel 9 writes a profile of every command
+into its output base (`command-<id>.profile.gz`, the last five kept), and every `push_every_s` each
+whole one not yet copied is copied out of the container into `records/bazel/<container>/` and summed
+up in its records: `build_id`, `start`, `bazel_version`, `wall_ms`, `phases_ms` (between Bazel's phase
+markers), `actions` ({mnemonic: {n, ms}}: every action Bazel processed, cached or run), `critical_path`
+(its ten longest parts, [name, ms]) and `critical_path_ms`, `cache_checks` ({n, ms}: remote cache
+lookups), `gc_ms`, `file` (the copy, relative to `records/`). The profile is read from the node through
+/proc/<pid>/root without following any link the container holds; one that does not unzip to its end
+(Bazel still writing it) is left for a later round, one over 64 MB is not copied, one that unzips past
+256 MB is copied without a summary (`unread`). The command line that started a Bazel command is in
+the records of its client process (`bazel`), at about the same time.
+
 Lines are in the order processes ended. A process still alive when its container is removed is killed
 by the removal and so has a record; one alive when this service stops has none.
 
@@ -67,11 +79,14 @@ Where the records go: the node's own disk, and, every `push_every_s`, a copy of 
 into the instance `dropbox` of the same Incus project (org's build cache container, which every node
 has) under `/var/lib/org-proctime/`, through the local Incus socket (`incus file push`). That is how
 `org-main`, which reaches a remote node's Incus for that project and nothing else of the node, reads
-a remote node's records: `incus file pull -r <remote>:<dropbox>/var/lib/org-proctime <dir>`. A file
-not written for `keep_days` is deleted in both places.
+a remote node's records (incus/proctime/collect.py). A file is compressed (`.jsonl.gz`, about 12x)
+once it is complete: its container is gone, or its host day is over, and it has not been written for
+ten minutes; the plain copy in the dropbox is then replaced. A file not written for `dropbox_keep_days`
+is deleted from the dropbox, and for `keep_days` from the node.
 
 What it does as root, and nothing more: runs bpftrace with `proctime.bt` (tracepoints; it reads kernel
-memory and changes nothing), reads `/proc/<pid>/` (cmdline, stat, cgroup, the threads' schedstat), writes under `<state_dir>`, and pushes and
+memory and changes nothing), reads `/proc/<pid>/` (cmdline, stat, cgroup, the threads' schedstat) and
+Bazel's profiles under a kept container's `/root/.cache/bazel` (through `/proc/<pid>/root`), writes under `<state_dir>`, and pushes and
 deletes files under `/var/lib/org-proctime/` of the one instance `dropbox`. It never enters an
 engineer's container and never signals a process.
 
@@ -93,6 +108,7 @@ Configuration: `/etc/org-proctime.json` (or `--config`), every key optional:
     push_every_s   300
     host_slices    ["user-2000.slice"]  the node's user slices whose processes are kept (org's user)
     alive_every_s  600
+    dropbox_keep_days  3
 
 `python3 proctime.py [--config FILE] [--check]`; `--check` attaches for a few seconds, writes nothing,
 and exits 0 when the kernel answered. One JSON line on stdout (the journal) every five minutes says
@@ -101,15 +117,19 @@ later; needs bpftrace 0.20 or later and a kernel with BTF. Install: `incus/proct
 """
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import re
 import selectors
+import shutil
 import signal
+import stat as stat_mod
 import subprocess
 import sys
 import threading
 import time
+import zlib
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -125,6 +145,7 @@ DEFAULTS = {
     "push_every_s": 300,
     "host_slices": ["user-2000.slice"],
     "alive_every_s": 600,
+    "dropbox_keep_days": 3,
     "bpftrace": ["bpftrace"],
     "incus": ["incus"],
 }
@@ -138,6 +159,13 @@ STATS_EVERY_S = 300
 INCUS_TIMEOUT_S = 120
 SLICE_RE = re.compile(r"user-[0-9]{1,10}\.slice")
 DELAYS = ("blkio", "swapin", "reclaim", "thrashing", "compact")  # the order of proctime.bt's R line
+PROFILE_RE = re.compile(r"command-[0-9a-f-]{36}\.profile\.gz")
+PROFILE_MAX_BYTES = 64 << 20     # a profile larger than this, gzipped, is left where it is
+SUMMARY_MAX_BYTES = 256 << 20    # and one larger than this, unzipped, is copied without a summary
+CRITICAL_KEEP = 10
+UNZIP_MAX_BYTES = 1 << 30        # a profile that unzips to more than this is not read
+FINISHED_QUIET_S = 600           # a finished file is compressed once it has not been written for this long
+SKIPPED: Dict[str, int] = {}     # container/profile -> its size when it was found unfinished or unreadable
 
 # What is replaced in an argument: (pattern, replacement). Order matters: the specific shapes first.
 SECRETS: List[Tuple["re.Pattern[str]", str]] = [
@@ -407,50 +435,299 @@ def boot_time(proc: Path) -> float:
     raise ValueError("no btime in %s/stat" % proc)
 
 
+# ---------------------------------------------------------------- Bazel's profiles
+
+def open_inside(root_fd: int, parts: List[str], directory: bool) -> int:
+    """A descriptor for <root>/<parts...>, following no symbolic link on the way: the tree is a container's,
+    and a link planted there must not lead out of it (an absolute link under /proc/<pid>/root resolves on
+    the node)."""
+    fd = os.dup(root_fd)
+    try:
+        for i, part in enumerate(parts):
+            if part in ("", ".", "..") or "/" in part:
+                raise OSError("bad path component %r" % part)
+            last = i == len(parts) - 1
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | (os.O_DIRECTORY if directory or not last else 0)
+            nfd = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+        return fd
+    except OSError:
+        os.close(fd)
+        raise
+
+
+def profiles_in(root_fd: int) -> List[Tuple[List[str], int]]:
+    """Bazel's per-command profiles under the container's /root/.cache/bazel: (path parts, size)."""
+    out = []
+    try:
+        base = open_inside(root_fd, ["root", ".cache", "bazel"], True)
+    except OSError:
+        return out
+    try:
+        for user in os.listdir(base):
+            if not user.startswith("_bazel_"):
+                continue
+            try:
+                ufd = open_inside(base, [user], True)
+            except OSError:
+                continue
+            try:
+                for ob in os.listdir(ufd):
+                    if not re.fullmatch(r"[0-9a-f]{32}", ob):
+                        continue
+                    try:
+                        obfd = open_inside(ufd, [ob], True)
+                    except OSError:
+                        continue
+                    try:
+                        for name in os.listdir(obfd):
+                            if PROFILE_RE.fullmatch(name):
+                                st = os.stat(name, dir_fd=obfd, follow_symlinks=False)
+                                if stat_mod.S_ISREG(st.st_mode):
+                                    out.append((["root", ".cache", "bazel", user, ob, name], st.st_size))
+                    finally:
+                        os.close(obfd)
+            finally:
+                os.close(ufd)
+    finally:
+        os.close(base)
+    return out
+
+
+def read_profile(root_fd: int, parts: List[str]) -> Optional[bytes]:
+    """The profile's gzip bytes when the file is whole (Bazel writes it while the command runs); None while
+    it is not, or when it is larger than PROFILE_MAX_BYTES."""
+    try:
+        fd = open_inside(root_fd, parts, False)
+    except OSError:
+        return None
+    try:
+        if not stat_mod.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(os.dup(fd), "rb") as f:
+            raw = f.read(PROFILE_MAX_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > PROFILE_MAX_BYTES:
+        return None
+    return raw if gzip_whole(raw) else None
+
+
+def gzip_whole(raw: bytes) -> bool:
+    """True when the gzip stream reaches its trailer (a file still being written has none) within
+    UNZIP_MAX_BYTES of output; the output is thrown away a megabyte at a time."""
+    d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    buf, out = raw, 0
+    try:
+        while buf and not d.eof:
+            out += len(d.decompress(buf, 1 << 20))
+            buf = d.unconsumed_tail
+            if out > UNZIP_MAX_BYTES:
+                return False
+    except zlib.error:
+        return False
+    return d.eof
+
+
+def summarize_profile(gz: bytes) -> Optional[dict]:
+    """What the profile says about the command, small: its wall, its phases, the critical path, actions by
+    mnemonic, cache checks, garbage collection. None when it does not parse within SUMMARY_MAX_BYTES."""
+    try:
+        text = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(gz, SUMMARY_MAX_BYTES + 1)
+        if len(text) > SUMMARY_MAX_BYTES:
+            return None
+        doc = json.loads(text)
+    except (zlib.error, ValueError):
+        return None
+    if not isinstance(doc, dict) or not isinstance(doc.get("traceEvents"), list):
+        return None
+    other = doc.get("otherData") if isinstance(doc.get("otherData"), dict) else {}
+    ev = [e for e in doc["traceEvents"] if isinstance(e, dict)]
+    ts = [e["ts"] + (e.get("dur") or 0) for e in ev if isinstance(e.get("ts"), (int, float))]
+    marks = sorted((e["ts"], str(e.get("name"))) for e in ev if e.get("cat") == "build phase marker" and isinstance(e.get("ts"), (int, float)))
+    end = max(ts) if ts else 0
+    phases = {}
+    for i, (t, name) in enumerate(marks):
+        nxt = marks[i + 1][0] if i + 1 < len(marks) else end
+        phases[name] = round(max(0, nxt - t) / 1000)
+    actions: Dict[str, List[int]] = {}
+    for e in ev:
+        if e.get("cat") == "action processing":
+            m = str((e.get("args") or {}).get("mnemonic") or "?")
+            a = actions.setdefault(m, [0, 0])
+            a[0] += 1; a[1] += int(e.get("dur") or 0)
+    crit = sorted(((str(e.get("name")), int(e.get("dur") or 0)) for e in ev if e.get("cat") == "critical path component"),
+                  key=lambda x: -x[1])
+    checks = [int(e.get("dur") or 0) for e in ev if e.get("cat") == "remote action cache check"]
+    gc = sum(int(e.get("dur") or 0) for e in ev if e.get("cat") == "gc notification")
+    start_ms = other.get("profile_start_ts")
+    return {"v": 2, "kind": "bazel", "build_id": str(other.get("build_id", ""))[:64],
+            "start": round(start_ms / 1000, 3) if isinstance(start_ms, (int, float)) else None,
+            "bazel_version": str(other.get("bazel_version", ""))[:40], "wall_ms": round(end / 1000),
+            "phases_ms": phases,
+            "actions": {m: {"n": a[0], "ms": round(a[1] / 1000)} for m, a in sorted(actions.items(), key=lambda kv: -kv[1][1])},
+            "critical_path": [[n[:200], round(d / 1000)] for n, d in crit[:CRITICAL_KEEP]],
+            "critical_path_ms": round(sum(d for _, d in crit) / 1000),
+            "cache_checks": {"n": len(checks), "ms": round(sum(checks) / 1000)}, "gc_ms": round(gc / 1000)}
+
+
+def container_pid(cgroot: Path, project: str, name: str) -> Optional[int]:
+    """A process of the container, any: /proc/<it>/root is the container's root."""
+    for d, _dirs, files in os.walk(str(cgroot / ("lxc.payload.%s_%s" % (project, name)))):
+        if "cgroup.procs" in files:
+            try:
+                with open(os.path.join(d, "cgroup.procs")) as f:
+                    pids = f.read().split()
+            except OSError:
+                continue
+            if pids:
+                return int(pids[0])
+    return None
+
+
+def collect_profiles(cfg: dict, records: "Records", cgroot: Path = Path("/sys/fs/cgroup"), proc: Path = Path("/proc")) -> int:
+    """Copies each whole profile not yet copied out of every kept container (records/bazel/<container>/),
+    and writes its summary into the container's records. Returns how many it copied."""
+    copied = 0
+    try:
+        tops = os.listdir(str(cgroot))
+    except OSError:
+        return 0
+    for top in tops:
+        name = container_of(top, cfg["project"], cfg["prefix"])
+        if name is None:
+            continue
+        pid = container_pid(cgroot, cfg["project"], name)
+        if pid is None:
+            continue
+        try:
+            root_fd = os.open(str(proc / str(pid) / "root"), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        except OSError:
+            continue
+        try:
+            dest = records.dir / "bazel" / name
+            for parts, size in profiles_in(root_fd):
+                target = dest / parts[-1]
+                key = "%s/%s" % (name, parts[-1])
+                if target.exists() or size > PROFILE_MAX_BYTES or SKIPPED.get(key) == size:
+                    continue
+                gz = read_profile(root_fd, parts)
+                if gz is None:
+                    SKIPPED[key] = size  # tried again only once it has grown (Bazel still writing it)
+                    continue
+                dest.mkdir(parents=True, exist_ok=True)
+                tmp = target.with_name(target.name + ".tmp")
+                tmp.write_bytes(gz)
+                tmp.rename(target)
+                rec = summarize_profile(gz) or {"v": 2, "kind": "bazel", "unread": True}
+                rec["file"] = "bazel/%s/%s" % (name, parts[-1])
+                records.write([{"container": name, "record": rec}])
+                records.mark("bazel/%s/%s" % (name, parts[-1]))
+                copied += 1
+        finally:
+            os.close(root_fd)
+    records.settle()
+    return copied
+
+
 # ---------------------------------------------------------------- files and the dropbox
 
 class Records:
-    """One file a container, appended; which of them grew since they were last copied."""
+    """The records directory: one file a container (or a host slice's day), appended; which paths grew
+    since they were last copied; and the finished files' compression. The main thread writes, the
+    dropbox's thread copies and compresses: `lock` keeps them apart."""
 
     def __init__(self, directory: Path):
         self.dir = directory
         self.files: Dict[str, object] = {}
-        self.grew: set = set()
-        self.lock = threading.Lock()
+        self.grew: set = set()  # paths relative to `dir`
+        self.lock = threading.RLock()
 
     def write(self, items: List[dict]) -> None:
-        for it in items:
-            f = self.files.get(it["container"])
-            if f is None:
-                f = self.files[it["container"]] = open(str(self.dir / (it["container"] + ".jsonl")), "a", encoding="utf-8")
-            f.write(json.dumps(it["record"], ensure_ascii=False, separators=(",", ":")) + "\n")
-            with self.lock:
-                self.grew.add(it["container"])
+        with self.lock:
+            for it in items:
+                f = self.files.get(it["container"])
+                if f is None:
+                    f = self.files[it["container"]] = open(str(self.dir / (it["container"] + ".jsonl")), "a", encoding="utf-8")
+                f.write(json.dumps(it["record"], ensure_ascii=False, separators=(",", ":")) + "\n")
+                self.grew.add(it["container"] + ".jsonl")
+
+    def mark(self, rel: str) -> None:
+        with self.lock:
+            self.grew.add(rel)
 
     def settle(self) -> None:
-        for f in self.files.values():
-            f.flush()
-        if len(self.files) > 64:  # containers long gone: their files are reopened if they ever write again
-            self.close()
+        with self.lock:
+            for f in self.files.values():
+                f.flush()
+            if len(self.files) > 64:  # containers long gone: their files are reopened if they ever write again
+                self.close()
 
     def close(self) -> None:
-        for f in self.files.values():
-            f.close()
-        self.files = {}
+        with self.lock:
+            for f in self.files.values():
+                f.close()
+            self.files = {}
 
     def take_grown(self) -> List[str]:
         with self.lock:
             names, self.grew = sorted(self.grew), set()
         return names
 
+    def compress(self, name: str) -> Optional[str]:
+        """<name>.jsonl to <name>.jsonl.gz, once nothing will be added to it. Returns the new relative path."""
+        with self.lock:
+            f = self.files.pop(name, None)
+            if f is not None:
+                f.close()
+            src = self.dir / (name + ".jsonl")
+            dst = self.dir / (name + ".jsonl.gz")
+            tmp = self.dir / (name + ".jsonl.gz.tmp")
+            try:
+                with open(str(src), "rb") as i, gzip.open(str(tmp), "wb", compresslevel=6) as o:
+                    shutil.copyfileobj(i, o)
+                tmp.rename(dst)
+                src.unlink()
+            except OSError:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+                return None
+            self.grew.discard(name + ".jsonl")
+            self.grew.add(name + ".jsonl.gz")
+            return name + ".jsonl.gz"
+
+    def finished(self, now: float, cgroot: Path, project: str) -> List[str]:
+        """Names whose file is complete: a container that no longer exists, a host day that is over; quiet
+        for FINISHED_QUIET_S either way."""
+        out = []
+        today = time.strftime("%Y%m%d", time.localtime(now))
+        for path in self.dir.glob("*.jsonl"):
+            name = path.name[:-len(".jsonl")]
+            try:
+                if now - path.stat().st_mtime < FINISHED_QUIET_S:
+                    continue
+            except OSError:
+                continue
+            m = re.fullmatch(r"host-.*-([0-9]{8})", name)
+            if m:
+                if m.group(1) < today:
+                    out.append(name)
+            elif not (cgroot / ("lxc.payload.%s_%s" % (project, name))).exists():
+                out.append(name)
+        return out
+
 
 class Dropbox:
-    """Copies grown files into the dropbox instance and deletes old ones, in a thread of its own so
-    that a slow Incus never keeps the kernel's lines waiting."""
+    """Copies what grew into the dropbox instance, compresses finished files, deletes old ones: in a thread
+    of its own, so that a slow Incus or a slow container never keeps the kernel's lines waiting."""
 
-    def __init__(self, cfg: dict, records: Records, say: Callable[[dict], None]):
-        self.cfg, self.records, self.say = cfg, records, say
+    def __init__(self, cfg: dict, records: Records, say: Callable[[dict], None], cgroot: Path = Path("/sys/fs/cgroup")):
+        self.cfg, self.records, self.say, self.cgroot = cfg, records, say, cgroot
         self.failed: Optional[str] = None
+        self.removed: set = set()  # paths already deleted from the dropbox for their age
 
     def incus(self, args: List[str]) -> Optional[str]:
         try:
@@ -460,45 +737,68 @@ class Dropbox:
             return str(e)[:200]
         return None if p.returncode == 0 else p.stderr.decode("utf-8", "replace").strip()[-200:]
 
+    def boxed(self, rel: str) -> str:
+        return "%s%s/%s" % (self.cfg["dropbox"], BOX_DIR, rel)
+
     def push(self) -> None:
         box = self.cfg["dropbox"]
         again = []
-        for name in self.records.take_grown():
-            path = self.records.dir / (name + ".jsonl")
-            err = self.incus(["file", "push", "-p", "--mode", "0644", str(path), "%s%s/%s.jsonl" % (box, BOX_DIR, name)]) if box else None
+        for rel in self.records.take_grown():
+            path = self.records.dir / rel
+            if not path.exists():
+                continue
+            err = self.incus(["file", "push", "-p", "--mode", "0644", str(path), self.boxed(rel)]) if box else None
             if err is not None:
-                again.append(name)
+                again.append(rel)
                 if err != self.failed:  # said once a cause, not once a file a round
                     self.failed = err
                     self.say({"event": "push-failed", "dropbox": box, "error": err})
+            elif rel.endswith(".jsonl.gz"):
+                self.incus(["file", "delete", self.boxed(rel[:-3])])  # its plain twin, if it was copied before
         with self.records.lock:
             self.records.grew.update(again)
         if not again:
             self.failed = None
 
+    def compress(self, now: float) -> None:
+        for name in self.records.finished(now, self.cgroot, self.cfg["project"]):
+            self.records.compress(name)
+
     def sweep(self, now: float) -> None:
-        limit = now - 86400.0 * float(self.cfg["keep_days"])
+        keep = now - 86400.0 * float(self.cfg["keep_days"])
+        box_keep = now - 86400.0 * float(self.cfg["dropbox_keep_days"])
         try:
-            paths = list(self.records.dir.glob("*.jsonl"))
+            paths = [p for p in self.records.dir.rglob("*") if p.is_file() and not p.name.endswith(".tmp")]
         except OSError:
             return
         for path in paths:
+            rel = str(path.relative_to(self.records.dir))
             try:
-                if path.stat().st_mtime >= limit:
-                    continue
-                path.unlink()
+                mtime = path.stat().st_mtime
             except OSError:
                 continue
-            if self.cfg["dropbox"]:
-                self.incus(["file", "delete", "%s%s/%s" % (self.cfg["dropbox"], BOX_DIR, path.name)])
+            if mtime < keep:
+                try:
+                    path.unlink()
+                except OSError:
+                    continue
+            if mtime < box_keep and self.cfg["dropbox"] and rel not in self.removed:
+                self.incus(["file", "delete", self.boxed(rel)])
+                self.removed.add(rel)  # once: a copy already gone answers with an error, and that is fine
 
     def loop(self, stop: threading.Event) -> None:
         last_sweep = 0.0
         while not stop.wait(float(self.cfg["push_every_s"])):
+            now = time.time()
+            try:
+                collect_profiles(self.cfg, self.records, self.cgroot)
+            except Exception as e:  # noqa: BLE001  a container's odd tree must not stop the copying
+                self.say({"event": "profiles-failed", "error": str(e)[:200]})
+            self.compress(now)
             self.push()
-            if time.time() - last_sweep >= 3600:
-                last_sweep = time.time()
-                self.sweep(last_sweep)
+            if now - last_sweep >= 3600:
+                last_sweep = now
+                self.sweep(now)
         self.push()
 
 
@@ -521,7 +821,7 @@ def load_config(path: Optional[str]) -> dict:
         raise ValueError("dropbox %r is not an Incus instance name" % (cfg["dropbox"],))
     if not isinstance(cfg["host_slices"], list) or not all(isinstance(x, str) and SLICE_RE.fullmatch(x) for x in cfg["host_slices"]):
         raise ValueError("host_slices must be a list of names like \"user-2000.slice\"")
-    for key in ("keep_days", "max_args", "max_arg_chars", "free_wait_s", "push_every_s", "alive_every_s"):
+    for key in ("keep_days", "max_args", "max_arg_chars", "free_wait_s", "push_every_s", "alive_every_s", "dropbox_keep_days"):
         if not isinstance(cfg[key], (int, float)) or isinstance(cfg[key], bool) or cfg[key] <= 0:
             raise ValueError("%s must be a positive number" % key)
     cfg["max_args"], cfg["max_arg_chars"] = int(cfg["max_args"]), int(cfg["max_arg_chars"])

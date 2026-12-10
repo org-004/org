@@ -1,8 +1,10 @@
 """The node's per-process records (incus/proctime/proctime.py): the kernel's lines, as recorded on a node, folded into records."""
 from __future__ import annotations
 
+import gzip
 import importlib.util
 import json
+import os
 import shutil
 import tempfile
 import unittest
@@ -258,7 +260,7 @@ class WhatIsWritten(Case):
         r.settle()
         lines = (directory / (NAME + ".jsonl")).read_text(encoding="utf-8").splitlines()
         self.assertEqual([json.loads(x) for x in lines], [{"v": 1, "argv": ["é"]}, {"v": 1, "pid": 2}])
-        self.assertEqual(r.take_grown(), ["org-cache", NAME])
+        self.assertEqual(r.take_grown(), ["org-cache.jsonl", NAME + ".jsonl"])
         self.assertEqual(r.take_grown(), [])
 
     def test_the_dropbox_is_given_each_grown_file_and_a_failed_copy_is_tried_again_and_said_once(self):
@@ -299,6 +301,149 @@ class WhatIsWritten(Case):
             self.assertIn('printf("%s\\t' % kind, program)
         self.assertEqual(program.count("printf("), 6)
         self.assertEqual(program.count("$d->"), len(proctime.DELAYS), "the R line carries every delay the reader names")
+
+
+UUID = "80a955cd-f7bc-45b9-86c5-eb1476d7db18"
+BASE = "15ece9c5d3fcc22a7f4afa6407b31687"
+
+
+def profile(events, other=None):
+    return gzip.compress(json.dumps({"otherData": other or {"build_id": "b1", "profile_start_ts": 1796857132763,
+                                                             "bazel_version": "release 9.3.0"},
+                                     "traceEvents": events}).encode())
+
+
+EVENTS = [
+    {"cat": "build phase marker", "name": "Initialize command", "ph": "i", "ts": 0},
+    {"cat": "build phase marker", "name": "Load, analyze dependencies and build artifacts", "ph": "i", "ts": 400_000},
+    {"cat": "build phase marker", "name": "Complete build", "ph": "i", "ts": 9_400_000},
+    {"cat": "action processing", "name": "Compiling a.cc", "ph": "X", "ts": 500_000, "dur": 3_000_000, "args": {"mnemonic": "CppCompile"}},
+    {"cat": "action processing", "name": "Compiling b.cc", "ph": "X", "ts": 500_000, "dur": 2_000_000, "args": {"mnemonic": "CppCompile"}},
+    {"cat": "action processing", "name": "Testing //x:y", "ph": "X", "ts": 4_000_000, "dur": 5_000_000, "args": {"mnemonic": "TestRunner"}},
+    {"cat": "critical path component", "name": "action 'Compiling a.cc'", "ph": "X", "ts": 500_000, "dur": 3_000_000},
+    {"cat": "critical path component", "name": "action 'Testing //x:y'", "ph": "X", "ts": 4_000_000, "dur": 5_000_000},
+    {"cat": "remote action cache check", "name": "check cache hit", "ph": "X", "ts": 450_000, "dur": 20_000},
+    {"cat": "gc notification", "name": "minor GC", "ph": "X", "ts": 600_000, "dur": 7_000},
+    {"name": "thread_name", "ph": "M", "pid": 1, "tid": 0, "args": {"name": "Critical Path"}},
+]
+
+
+class BazelsProfiles(Case):
+    def tree(self):
+        """A container's root with one whole profile, one Bazel is still writing, and links that lead out."""
+        root = self.base / "rootfs"
+        ob = root / "root" / ".cache" / "bazel" / "_bazel_root" / BASE
+        ob.mkdir(parents=True)
+        (ob / ("command-%s.profile.gz" % UUID)).write_bytes(profile(EVENTS))
+        (ob / "command-00000000-0000-0000-0000-000000000001.profile.gz").write_bytes(profile(EVENTS)[:-30])
+        outside = self.base / "outside"
+        outside.mkdir()
+        (outside / "secret").write_text("not the container's")
+        os.symlink(str(outside / "secret"), str(ob / "command-00000000-0000-0000-0000-000000000002.profile.gz"))
+        os.symlink(str(outside), str(root / "root" / ".cache" / "bazel" / "_bazel_evil"))
+        os.symlink("command-%s.profile.gz" % UUID, str(ob / "command.profile.gz"))
+        return root
+
+    def test_only_regular_files_reached_without_a_link_are_listed(self):
+        root = self.tree()
+        fd = os.open(str(root), os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        names = sorted(p[-1] for p, _ in proctime.profiles_in(fd))
+        self.assertEqual(names, ["command-00000000-0000-0000-0000-000000000001.profile.gz", "command-%s.profile.gz" % UUID])
+        with self.assertRaises(OSError):
+            proctime.open_inside(fd, ["root", ".cache", "bazel", "_bazel_evil", "secret"], False)
+
+    def test_a_profile_still_being_written_is_not_read(self):
+        self.assertTrue(proctime.gzip_whole(profile(EVENTS)))
+        self.assertFalse(proctime.gzip_whole(profile(EVENTS)[:-30]))
+        self.assertFalse(proctime.gzip_whole(b"not gzip"))
+
+    def test_the_summary_holds_phases_actions_the_critical_path_and_cache_checks(self):
+        got = proctime.summarize_profile(profile(EVENTS))
+        self.assertEqual(got["build_id"], "b1")
+        self.assertEqual(got["start"], 1796857132.763)
+        self.assertEqual(got["wall_ms"], 9400)
+        self.assertEqual(got["phases_ms"], {"Initialize command": 400, "Load, analyze dependencies and build artifacts": 9000,
+                                            "Complete build": 0})
+        self.assertEqual(got["actions"], {"TestRunner": {"n": 1, "ms": 5000}, "CppCompile": {"n": 2, "ms": 5000}})
+        self.assertEqual(got["critical_path"], [["action 'Testing //x:y'", 5000], ["action 'Compiling a.cc'", 3000]])
+        self.assertEqual((got["critical_path_ms"], got["cache_checks"], got["gc_ms"]), (8000, {"n": 1, "ms": 20}, 7))
+        self.assertIsNone(proctime.summarize_profile(gzip.compress(b"[1, 2")))
+
+    def test_each_whole_profile_is_copied_once_and_summed_up_in_the_containers_records(self):
+        root = self.tree()
+        cg = self.base / "cgroup"
+        (cg / ("lxc.payload.user-2000_%s" % NAME) / ".lxc").mkdir(parents=True)
+        (cg / ("lxc.payload.user-2000_%s" % NAME) / ".lxc" / "cgroup.procs").write_text("4242\n")
+        (self.proc / "4242").mkdir()
+        os.symlink(str(root), str(self.proc / "4242" / "root"))
+        rec_dir = self.base / "records"
+        rec_dir.mkdir()
+        r = proctime.Records(rec_dir)
+        self.addCleanup(r.close)
+        proctime.SKIPPED.clear()
+        self.assertEqual(proctime.collect_profiles(self.cfg, r, cg, self.proc), 1)
+        self.assertEqual(proctime.collect_profiles(self.cfg, r, cg, self.proc), 0, "copied once; the unfinished one waits")
+        copy = rec_dir / "bazel" / NAME / ("command-%s.profile.gz" % UUID)
+        self.assertEqual(copy.read_bytes(), profile(EVENTS))
+        (line,) = (rec_dir / (NAME + ".jsonl")).read_text().splitlines()
+        rec = json.loads(line)
+        self.assertEqual((rec["kind"], rec["file"], rec["wall_ms"]), ("bazel", "bazel/%s/command-%s.profile.gz" % (NAME, UUID), 9400))
+        self.assertEqual(r.take_grown(), ["bazel/%s/command-%s.profile.gz" % (NAME, UUID), NAME + ".jsonl"])
+
+
+class FinishedFilesAndTheDropbox(Case):
+    def setUp(self):
+        super().setUp()
+        self.dir = self.base / "records"
+        self.dir.mkdir()
+        self.cg = self.base / "cgroup"
+        (self.cg / ("lxc.payload.user-2000_%s" % NAME)).mkdir(parents=True)
+        self.r = proctime.Records(self.dir)
+        self.addCleanup(self.r.close)
+
+    def age(self, name, seconds):
+        t = 1_796_000_000 - seconds
+        os.utime(str(self.dir / name), (t, t))
+
+    def test_a_gone_containers_file_and_a_past_host_day_are_compressed_once_quiet(self):
+        self.r.write([{"container": NAME, "record": {"v": 2}}, {"container": "org-eng-1-gone", "record": {"v": 2}},
+                      {"container": "host-user-2000-20200101", "record": {"v": 2}},
+                      {"container": "org-eng-2-gone", "record": {"v": 2}}])
+        self.r.settle()
+        for n in (NAME, "org-eng-1-gone", "host-user-2000-20200101"):
+            self.age(n + ".jsonl", 3600)
+        self.age("org-eng-2-gone.jsonl", 60)
+        done = sorted(self.r.finished(1_796_000_000, self.cg, "user-2000"))
+        self.assertEqual(done, ["host-user-2000-20200101", "org-eng-1-gone"], "a live container and a file just written wait")
+        self.r.take_grown()
+        for n in done:
+            self.assertEqual(self.r.compress(n), n + ".jsonl.gz")
+        self.assertFalse((self.dir / "org-eng-1-gone.jsonl").exists())
+        with gzip.open(str(self.dir / "org-eng-1-gone.jsonl.gz"), "rt") as f:
+            self.assertEqual(f.read(), '{"v":2}\n')
+        self.assertEqual(self.r.take_grown(), ["host-user-2000-20200101.jsonl.gz", "org-eng-1-gone.jsonl.gz"])
+
+    def test_a_compressed_file_replaces_its_plain_copy_in_the_dropbox_and_old_files_leave_it_once(self):
+        calls = []
+        box = proctime.Dropbox(dict(self.cfg, dropbox="org-cache"), self.r, lambda e: None, self.cg)
+        box.incus = lambda args: calls.append(args)
+        (self.dir / "a.jsonl.gz").write_bytes(b"x")
+        self.r.mark("a.jsonl.gz")
+        box.push()
+        self.assertEqual([c[:2] + [c[-1]] for c in calls], [["file", "push", "org-cache/var/lib/org-proctime/a.jsonl.gz"],
+                                                            ["file", "delete", "org-cache/var/lib/org-proctime/a.jsonl"]])
+        calls.clear()
+        (self.dir / "old.jsonl.gz").write_bytes(b"x")
+        (self.dir / "older.jsonl.gz").write_bytes(b"x")
+        self.age("old.jsonl.gz", 4 * 86400)
+        self.age("older.jsonl.gz", 15 * 86400)
+        box.sweep(1_796_000_000)
+        box.sweep(1_796_000_000)
+        self.assertEqual(sorted(c[-1] for c in calls), ["org-cache/var/lib/org-proctime/old.jsonl.gz",
+                                                       "org-cache/var/lib/org-proctime/older.jsonl.gz"])
+        self.assertTrue((self.dir / "old.jsonl.gz").exists(), "kept on the node for keep_days")
+        self.assertFalse((self.dir / "older.jsonl.gz").exists())
 
 
 if __name__ == "__main__":

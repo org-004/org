@@ -540,10 +540,19 @@ reclaim, thrashing: the kernel's delay accounting, which the installer switches 
 signal. A process that lives ten minutes or more also gets an "alive" line every ten minutes, so a
 build server or a service is seen before it ends. Nothing is grouped or
 dropped; what to make of the records is the reader's. They are in
-`/var/lib/org-proctime/records/<container>.jsonl` on the node and, every five minutes, copied into
-the node's `org-cache` container under `/var/lib/org-proctime/`, which is where `org-main` reads a
-remote node's records from (`incus file pull -r <remote>:org-cache/var/lib/org-proctime <dir>`); a
-file not written for 14 days is deleted in both places. It never enters an engineer's container and
+`/var/lib/org-proctime/records/<container>.jsonl` on the node, compressed once the container is gone,
+and every five minutes copied into the node's `org-cache` container, which is where `org-main` reads a
+remote node's records from. Every five minutes it also copies out of each engineer's container the
+profile Bazel writes of every command, and sums it up in the records (actions by mnemonic, the
+critical path, cache checks). Files are kept 14 days on the node and 3 in `org-cache`.
+
+On `org-main` a user timer runs `incus/proctime/collect.py` every hour (`sh
+incus/proctime/install-collect.sh`, as the `org` user, after an upgrade to a release that has it): it
+pulls what changed from every node into `~/.org/proctime/` (kept 30 days), writes a small summary into
+each finished run's ledger folder (`runs/<run>/proctime.json`, kept), and rewrites the desk's
+`proctime/ranking.md`: CPU-hours by program across the last seven days of engineers' runs, Bazel's
+action time by mnemonic, and `org`'s own processes on the nodes. The raw records hold command lines:
+they are never committed or sent anywhere; the summaries and the ranking name programs only. It never enters an engineer's container and
 never signals a process. Install or update it on a node, as root, from a checkout of this repository:
 
 ```sh
