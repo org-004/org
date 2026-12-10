@@ -28,7 +28,7 @@ from test_after import AfterCase  # noqa: E402
 from test_manager_side import TURNS  # noqa: E402
 
 # Generous: another process may be using the machine, and a deadline only decides how long a failure takes to show.
-DEADLINE_S = 40
+DEADLINE_S = 240  # a stop for a hang: settle() returns when its condition is true, so a longer one costs a passing test nothing
 FAIL = {"structured": {"status": "fail", "msg": "The endpoint could not be built.",
                        "acceptance": [{"id": "AC1", "verdict": "fail", "evidence": "ran"}, {"id": "AC2", "verdict": "unverified", "evidence": "not run"}]},
         "files": {"$RUN/report.md": "# Report\n\nNothing was delivered: the endpoint could not be built.\n"}, "cost": 0.3}

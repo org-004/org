@@ -608,9 +608,12 @@ class OnceOnly(GraphCase):
             import fcntl
 
             fcntl.flock(lock, fcntl.LOCK_EX)
-            began = time.time()
-            self.tick()
-            self.assertLess(time.time() - began, 1.0)
+            # A tick that waited for the lock would wait for as long as this test holds it: it must return
+            # with the lock still held. The join's bound is only a stop for a hang, not the check.
+            ticking = threading.Thread(target=self.tick, daemon=True)
+            ticking.start()
+            ticking.join(120)
+            self.assertFalse(ticking.is_alive(), "the tick waited for the lock")
             self.assertEqual(self.fake.started, [])
         self.tick()
         self.assertEqual(self.fake.started, [(run_id, 1)])

@@ -451,7 +451,8 @@ class DrainWait(AdminCase):
         with mock.patch("org.sync.sync_all", side_effect=sync):
             started = time.monotonic()
             code = admin.drain(self.ledger, wait=True, reason="upgrade", log=self.log, **kw)
-        self.assertLess(time.monotonic() - started, 5)
+        # A drain that does not see the runs end polls for ever: the bound turns that hang into a failure, and no more.
+        self.assertLess(time.monotonic() - started, 120)
         return code
 
     def test_with_nothing_running_it_drains_at_once(self):

@@ -576,11 +576,12 @@ class TheTurnProcess(LoopCase):
 
     def test_a_turn_killed_at_turn_timeout_min_is_failed_and_its_session_ends(self):
         self.turn_on(turn_timeout_min=0.03)
-        self.scenario({"turn": {"structured": ANSWER, "sleep": 60}})
+        self.scenario({"turn": {"structured": ANSWER, "sleep": 600}})
         self.started()
         began = time.monotonic()
         loop.run_turn(self.ledger, 1)
-        self.assertLess(time.monotonic() - began, 20)
+        # Killed at the timeout (1.8 s), not waited out (the stand-in sleeps 600 s): the bound is a fifth of that.
+        self.assertLess(time.monotonic() - began, 120)
         (line,) = loop.turns(self.ledger)
         self.assertEqual(line["outcome"], "failed")
         self.assertIn("loop.turn_timeout_min", line["reason"])

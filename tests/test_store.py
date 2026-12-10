@@ -404,14 +404,15 @@ KEY = "sb_secret_Zq9-tEsT-kEy_0123456789"
 
 class Bucket(BaseHTTPRequestHandler):
     """A stand-in for the storage API: buckets and objects in memory, every request written down.
-    `server.answer(method, path)` may return (status, body) to answer instead; `server.delay` slows every answer."""
+    `server.answer(method, path)` may return (status, body) to answer instead; `server.delay` slows every answer
+    (up to `server.gate`: setting it, as every test's cleanup does, lets the held answers go)."""
 
     def _serve(self):
         n = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(n) if n else b""
         srv = self.server
         srv.requests.append({"method": self.command, "path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()}, "body": body})
-        time.sleep(srv.delay)
+        srv.gate.wait(srv.delay)
         got = srv.answer(self.command, self.path)
         if got is None:
             if self.command == "GET" and self.path.startswith("/storage/v1/bucket/"):
@@ -449,6 +450,8 @@ class Transcripts(StoreCase):
         self.srv.daemon_threads = True
         self.srv.requests, self.srv.buckets, self.srv.objects, self.srv.delay = [], {}, {}, 0.0
         self.srv.answer = lambda method, path: None
+        self.srv.gate = threading.Event()
+        self.addCleanup(self.srv.gate.set)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.addCleanup(self.srv.server_close)
         self.addCleanup(self.srv.shutdown)
@@ -533,19 +536,21 @@ class Transcripts(StoreCase):
         self.assertEqual(len(self.srv.objects), 6)
         # A server that answers slowly: the pass ends at its bound, and what it did not upload waits.
         self.ended()
-        self.srv.delay = 2.0
-        began = time.monotonic()
+        # The server holds its answer until the test lets it go, so a pass that returns at all has ended at its
+        # bound and not at the answer, however late the machine runs it (no wall time is asserted).
+        self.srv.delay = 600.0
         with self.assertRaises(store.StoreError) as caught:
             store.upload_due(self.ledger, self.t, seconds=0.4)
-        self.assertLess(time.monotonic() - began, 1.5)
+        self.srv.gate.set()
+        self.srv.gate.clear()
         self.assertIn("timed out", str(caught.exception))
         self.assertEqual(store.status(self.ledger)["transcripts"]["waiting"], 1)
         # A request that ends within the bound is let finish; the next is given what is left of it,
         # and once that is spent the pass ends quietly, with the rest waiting for the next one.
-        self.srv.delay = 0.6
-        began = time.monotonic()
-        self.assertEqual(store.upload_due(self.ledger, self.t, seconds=1.0), {"uploaded": 1, "waiting": 1})
-        self.assertLess(time.monotonic() - began, 1.6)
+        # The first request (1.8 s) must fit in the pass (3 s) with seconds to spare on a loaded machine; the second
+        # has 1.2 s left of its 1.8, so that it is cut short and not waited for shows in the counts (no wall time).
+        self.srv.delay = 1.8
+        self.assertEqual(store.upload_due(self.ledger, self.t, seconds=3.0), {"uploaded": 1, "waiting": 1})
         self.srv.delay = 0.0
         self.assertEqual(store.upload_due(self.ledger, self.t), {"uploaded": 1, "waiting": 0})
 

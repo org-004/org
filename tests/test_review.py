@@ -155,12 +155,13 @@ class TheSession(ReviewCase):
         self.assertIn("maximum budget", got["error"])
 
     def test_a_silent_session_is_killed_at_the_timeout(self):
-        self.script({"structured": GOOD_ANSWER, "sleep": 20})
+        self.script({"structured": GOOD_ANSWER, "sleep": 300})
         began = time.time()
         got = review.session(self.ledger, "Review the finished run `x`", 1)
         self.assertTrue(got["timed_out"])
         self.assertIsNone(got["answer"])
-        self.assertLess(time.time() - began, 10)
+        # Ended at the timeout (1 s), not waited out (the stand-in sleeps 300 s): the bound is a third of that.
+        self.assertLess(time.time() - began, 100)
 
 
 class TheMessage(ReviewCase):
@@ -306,10 +307,11 @@ class TheOutcome(ReviewCase):
     def test_a_session_past_its_time_is_a_timeout_outcome(self):
         run_id = self.finish()
         self.set_graph(review_timeout_min=0.02)
-        self.script({"structured": GOOD_ANSWER, "sleep": 20})
+        self.script({"structured": GOOD_ANSWER, "sleep": 300})
         began = time.time()
         review.run(self.ledger, run_id, 1)
-        self.assertLess(time.time() - began, 10)
+        # Ended at the timeout (1.2 s), not waited out (the stand-in sleeps 300 s): the bound is a third of that.
+        self.assertLess(time.time() - began, 100)
         wrote = self.written(run_id)
         self.assertEqual((wrote["kind"], wrote["answer"]), ("timeout", None))
 

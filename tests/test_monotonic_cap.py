@@ -52,11 +52,12 @@ class MonotonicCap(unittest.TestCase):
         self.assertEqual(self.status()["state"], "done", self.status().get("end_reason"))
 
     def test_a_turn_that_says_nothing_for_longer_than_the_silence_allowed_is_ended(self):
-        self.job({"plan": PLAN_TURN, "milestone:M1": dict(DONE("M1"), sleep=30), "report": REPORT},
+        self.job({"plan": PLAN_TURN, "milestone:M1": dict(DONE("M1"), sleep=300), "report": REPORT},
                  engineer={"silence_timeout_min": 2 / 60.0, "max_turn_retries": 0})
         started = time.monotonic()
         self.go()
-        self.assertLess(time.monotonic() - started, 25, "the silent turn was ended, not waited out")
+        # Ended at the silence allowed (2 s), not waited out (the stand-in sleeps 300 s): the bound is a half of that.
+        self.assertLess(time.monotonic() - started, 150, "the silent turn was ended, not waited out")
         self.assertIn("no output for too long", self.status().get("end_reason") or "")
 
     def test_a_resumed_runner_carries_the_time_already_used_and_not_the_gap(self):

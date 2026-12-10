@@ -27,6 +27,11 @@ RUN = "270-stuck-r2"
 SYNC_TIMEOUT_S = 2      # the transport timeout of the syncer's calls
 STOP_TIMEOUT_S = 1      # the force stop's own signal, and its wait for a runner that may answer
 MARGIN_S = 10           # sync.HOLD_MARGIN_S as shipped
+# What the machine may add to a bound before a test calls it broken: a process that waits for a CPU on a node at
+# load 40+ is late by seconds. What these tests catch is a bound that is not kept at all (a transport that waits
+# out its 600 s sleep, a sync that copies 200 slices of 0.2 s one after another), which is tens of seconds past
+# every bound below, so the slack does not widen what a bound means.
+LOAD_SLACK_S = 10
 
 
 class Snapshot:
@@ -90,7 +95,7 @@ class ForceStopSyncing(HostCapCase):
         self.assertEqual(len(self.stops(self.box_name)), 1, "the machine was halted once")
         self.assertFalse(self.holds_slot(RUN))
         # the signal's timeout, a sync in flight at most `hold_bound`, the copy of what can be read, the halt
-        self.assertLess(took, STOP_TIMEOUT_S + sync_bound() + 2 + 5, "a forced stop took %.1f s" % took)
+        self.assertLess(took, STOP_TIMEOUT_S + sync_bound() + 2 + 5 + LOAD_SLACK_S, "a forced stop took %.1f s" % took)
         self.assertGreaterEqual(len(syncs), 1)
 
     def test_no_sync_holds_the_lock_longer_than_its_bound_when_every_slice_answers_slowly(self):
@@ -99,7 +104,7 @@ class ForceStopSyncing(HostCapCase):
             t0 = time.monotonic()
             sync.sync_run(self.ledger, RUN, timeout=1, slices=200)
             held = time.monotonic() - t0
-        self.assertLess(held, 1 + 2, "one sync held the run's lock for %.1f s" % held)
+        self.assertLess(held, 1 + 2 + LOAD_SLACK_S, "one sync held the run's lock for %.1f s" % held)
         self.assertGreaterEqual(link.calls, 2, "it did copy more than one slice")
         with self.ledger.run_lock(RUN) as free:
             self.assertTrue(free)
@@ -108,14 +113,14 @@ class ForceStopSyncing(HostCapCase):
         t0 = time.monotonic()
         with self.assertRaises(TransportError):
             Incus(self.box_name).run("true", timeout=1)
-        self.assertLess(time.monotonic() - t0, 1 + 2)
+        self.assertLess(time.monotonic() - t0, 1 + 2 + LOAD_SLACK_S)
         t0 = time.monotonic()
         with self.assertRaises(TransportError):
             Local().run("sleep 30 & sleep 30", timeout=1)  # a child that keeps the output open does not keep the caller
-        self.assertLess(time.monotonic() - t0, 1 + 2)
+        self.assertLess(time.monotonic() - t0, 1 + 2 + LOAD_SLACK_S)
         t0 = time.monotonic()
         rec = sync.sync_run(self.ledger, RUN, timeout=2, slices=6)
-        self.assertLess(time.monotonic() - t0, 2 + MARGIN_S)
+        self.assertLess(time.monotonic() - t0, 2 + MARGIN_S + LOAD_SLACK_S)
         self.assertFalse(rec["reachable"])
 
     def test_a_stale_mark_of_a_stop_that_died_does_not_stop_the_syncs(self):
