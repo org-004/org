@@ -528,8 +528,10 @@ class ManagerSide(unittest.TestCase):
 
     def test_cli_round_trip(self):
         def org(*args, ok=True):
+            # a person's command: run from a manager's turn, ORG_ACTOR=manager would hold the approve
+            env = {k: v for k, v in os.environ.items() if k != "ORG_ACTOR"}
             p = subprocess.run([sys.executable, "-m", "org", "--home", str(self.ledger.root)] + list(args),
-                               capture_output=True, text=True, cwd=str(ROOT), timeout=60)
+                               capture_output=True, text=True, cwd=str(ROOT), timeout=60, env=env)
             if ok:
                 self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
             return p
