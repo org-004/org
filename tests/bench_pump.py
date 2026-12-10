@@ -9,8 +9,9 @@
 The shape (org-main, 12-09): 452 approved specs (131 with `after`), 349 drafts, 502 runs of which
 ~476 are final, 25 queued runs whose `after` is not satisfied, 6 executing runs on running containers
 of the simulated Incus (tests/fake_incus.py), a plan (graph.json), four programs. The slots are full,
-so nothing starts; the board and the store (psql stubbed out) are made due every sixth pass, as the
-service's 10 s interval makes them due every minute. CPU is this process's own (`time.process_time`,
+so nothing starts; the store is on with psql stubbed out. Passes run on a virtual clock 10.3 s apart, so
+what is due by time (the board and the store each minute, measurements) is due on the same passes before
+and after, however long a pass takes. CPU is this process's own (`time.process_time`,
 all its threads; not the `incus exec` children), as `ps` measured the live pump.
 
 What a pass did, for the comparison: the runs `dispatch.start` was asked to start and what it
@@ -32,6 +33,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+PERIOD_S = 10.3  # virtual seconds from one pass to the next (the service: 10 s between passes, plus the pass)
 N_SPECS, N_AFTER, N_DRAFTS, N_QUEUED, N_LIVE = 452, 131, 349, 25, 6
 PROGRAMS = ["rover-cell", "field-placement", "platform", "site"]
 ALLOC = """# Allocations
@@ -139,6 +141,7 @@ def build(d: Path) -> None:
             write_text(rdir / "events.jsonl", "".join('{"type":"x","n":%d}\n' % k for k in range(200)))
             write_text(rdir / "runner.log", "started\n")
         write_json(ledger.run_dir(run_id) / "run.json", rec)
+    write_json(d / "clock.json", {"t": time.time()})  # where the passes' virtual clock starts
     for lock in (".graph.lock", ".dispatch.lock"):  # as org-main's runs/ holds them
         (ledger.runs / lock).touch()
     # Everything was written just now: date it in the past, as a ledger at rest is.
@@ -147,7 +150,18 @@ def build(d: Path) -> None:
         os.utime(p, (old, old), follow_symlinks=False)
 
 
-VOLATILE = re.compile(r'"(\w*_at|at|now|since|heartbeat_age_s|clock_skew_s|last_attempt_at|pid|elapsed\w*|age\w*|t)": -?[0-9.e+-]+')
+VOLATILE = re.compile(r'"(\w*_at|at|now|since|heartbeat_age_s|clock_skew_s|last_attempt_at|pid|elapsed\w*|age\w*|t)":\s*-?[0-9.e+-]+')
+EPOCH = re.compile(r'\b1[0-9]{9}(\.[0-9]+)?\b')  # a time anywhere else (a value keyed by run, a line of a log)
+
+
+DECIMAL = re.compile(r'-?[0-9]+\.[0-9]+')
+
+
+def _sql(script: str) -> str:
+    """A script sent to the store, with times taken out and fractions rounded (hours and dollars
+    worked out to the millisecond of a pass's clock)."""
+    script = EPOCH.sub("T", VOLATILE.sub(lambda m: '"%s": T' % m.group(1), script))
+    return DECIMAL.sub(lambda m: "%.2f" % float(m.group(0)), script)
 
 
 def _norm(path: Path) -> str:
@@ -155,7 +169,13 @@ def _norm(path: Path) -> str:
         text = path.read_text(errors="replace")
     except OSError:
         return "<unreadable>"
-    return hashlib.sha256(VOLATILE.sub(lambda m: '"%s": T' % m.group(1), text).encode()).hexdigest()
+    if path.name == "store.json":  # the rows sent, by key; their digests carry times (compared as `sql`)
+        try:
+            text = json.dumps(sorted(EPOCH.sub("T", k) for k in (json.loads(text).get("rows") or {})))
+        except (ValueError, AttributeError):
+            pass
+    text = VOLATILE.sub(lambda m: '"%s": T' % m.group(1), text)
+    return hashlib.sha256(EPOCH.sub("T", text).encode()).hexdigest()
 
 
 def snapshot_tree(root: Path) -> dict:
@@ -169,7 +189,7 @@ def snapshot_tree(root: Path) -> dict:
 def run(d: Path, passes: int, out: Path) -> dict:
     d = Path(d).resolve()
     env(d)
-    from org import board, dispatch, pumpd, store
+    from org import dispatch, pumpd, store
     from org.ledger import Ledger
 
     ledger = Ledger(d / "ledger")
@@ -183,28 +203,42 @@ def run(d: Path, passes: int, out: Path) -> dict:
 
     dispatch.start = start
     store.on = lambda ledger_: True
-    store.psql = lambda ledger_, script: None
+    sent = []
+    store.psql = lambda ledger_, script: sent.append(_sql(script.replace(str(ledger.root), "LEDGER")))
     calls = d / "incus" / "calls.jsonl"
     logs, rows = [], []
     before = {k: _norm(p) for k, (m, p) in snapshot_tree(ledger.root).items()}
+    # A virtual clock, so that what is due by time (the board, the store, measurements, retries) is
+    # due on the same passes however long a pass takes: PERIOD_S a pass, and within a pass a
+    # thousandth of the real time, so that waits still end. PERIOD_S is not a divisor of the
+    # intervals the code uses (60, 120, 300 s), so no pass falls on a boundary.
+    real_time, real_mono = time.time, time.monotonic
+    # The same start for every run of one built ledger, so that before and after see the same times.
+    base_t = float((json.loads((d / "clock.json").read_text()) if (d / "clock.json").exists() else {}).get("t") or real_time()) + 600
+    base_m, clock = real_mono(), {"n": 0, "at": real_mono()}
+
+    def virtual(base):
+        return lambda: base + PERIOD_S * clock["n"] + (real_mono() - clock["at"]) * 1e-3
+
+    time.time, time.monotonic = virtual(base_t), virtual(base_m)
     for n in range(passes):
-        if n % 6 == 0:  # a minute of 10 s passes: the board and the store are due
-            board._last["at"] = 0.0
-            store._state["at"] = 0.0
+        clock["n"], clock["at"] = n, real_mono()
         started.clear()
+        sent.clear()
         ncalls = len(calls.read_text().splitlines()) if calls.exists() else 0
-        c0, w0 = time.process_time(), time.perf_counter()
+        c0, w0 = time.process_time(), real_mono()
         error = pumpd.one_pass(ledger, logs.append)
-        cpu, wall = time.process_time() - c0, time.perf_counter() - w0
+        cpu, wall = time.process_time() - c0, real_mono() - w0
         new_calls = calls.read_text().splitlines()[ncalls:] if calls.exists() else []
         synced = sorted(set(re.findall(r"org-runs/([^\"/\\]+)", "\n".join(c for c in new_calls if "snapshot" in c))))
         after = {k: _norm(p) for k, (m, p) in snapshot_tree(ledger.root).items()}
         changed = sorted(k for k in set(after) | set(before) if after.get(k) != before.get(k))
         before = after
         rows.append({"pass": n, "cpu_s": cpu, "wall_s": wall, "error": error, "started": list(started), "synced": synced,
-                     "changed": changed})
+                     "changed": changed, "sql": [hashlib.sha256(x.encode()).hexdigest() for x in sent]})
+    time.time, time.monotonic = real_time, real_mono
     cpus = [r["cpu_s"] for r in rows]
-    result = {"passes": rows, "mean_cpu_s": sum(cpus) / len(cpus), "log": logs}
+    result = {"passes": rows, "mean_cpu_s": sum(cpus) / len(cpus), "log": logs, "final": before}
     Path(out).write_text(json.dumps(result, indent=1))
     return result
 
@@ -215,9 +249,13 @@ def compare(a: Path, b: Path) -> list:
     if len(pa) != len(pb):
         diffs.append("passes: %d against %d" % (len(pa), len(pb)))
     for x, y in zip(pa, pb):
-        for key in ("error", "started", "synced", "changed"):
+        for key in ("error", "started", "synced", "changed", "sql"):
             if x[key] != y[key]:
                 diffs.append("pass %d %s: %s against %s" % (x["pass"], key, x[key], y[key]))
+    fa, fb = json.loads(Path(a).read_text())["final"], json.loads(Path(b).read_text())["final"]
+    diffs += ["at the end, %s differs" % k for k in sorted(set(fa) | set(fb)) if fa.get(k) != fb.get(k)]
+    if json.loads(Path(a).read_text())["log"] != json.loads(Path(b).read_text())["log"]:
+        diffs.append("what the passes logged differs")
     return diffs
 
 
@@ -235,5 +273,5 @@ if __name__ == "__main__":
             len(cpus), res["mean_cpu_s"], cpus[len(cpus) // 2], cpus[-1], sum(1 for r in res["passes"] if r["error"])))
     elif cmd == "compare":
         found = compare(Path(sys.argv[2]), Path(sys.argv[3]))
-        print("\n".join(found[:40]) or "same: started, synced and files changed agree on every pass")
+        print("\n".join(found[:40]) or "same: started, synced, files changed and rows sent on every pass, every file at the end, the log")
         sys.exit(1 if found else 0)
