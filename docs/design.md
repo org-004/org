@@ -917,6 +917,23 @@ would drift from the first.
 - **The window** is the weekly limit's, from `budget.json`'s newest reading. When that reading's
   window has ended and nothing has been read since, the reset is taken to come every seven days at
   the same hour, and `org program` says "assumed". The dollars to share stop at the brake.
+- **Window bounds** (spec 458, added 2026-12-10). A window starts at the newest boundary at or before
+  now and ends at the first after it. The boundaries are the regular resets (`resets_at` ± k·7 days)
+  and the early resets in `budget.json`'s `early_resets`. `budget.record_sample` records one when a
+  reading of a weekly window falls more than `budget.early_reset_min_points` (5) points below the
+  newest earlier reading of that window whose `resets_at` has not passed (so a regular reset is
+  never one); a fall of a point or two is noise and records nothing. Each record keeps both
+  readings (time, utilization, reset time) and `by` (`reading`, or `hand` for `org budget reset`;
+  `org budget unreset` removes one within `--within` seconds, 120 by default). Before an early reset
+  the grid of regular resets is the one its earlier reading carried, so a window that ended early
+  keeps its own start even when the next reading moves `resets_at`. Every reader takes the window
+  from `programs.window` (and the one an early reset closed from `programs.window_before`):
+  `programs.usage`, the loop's holds and turns, `audit.closed_window` (an early-closed window is
+  audited once under a date with the minute, `2026-12-09-1840`), `org chats`, the store's
+  `org_programs` rows (rows for the closed window are written again with its real end) and
+  `org status`'s `window_start`. Slot-hours are the slots times the window's real length. A run
+  whose dispatch-to-end spans an early reset gives no bound to `usd_per_pct`: the meter fell under
+  it. With no early reset recorded, nothing differs from before.
 - **Charging.** A run is charged whole to the window it was dispatched in (its cost is one figure,
   not a series), and to the program its record carries, written at dispatch from the task's
   header. Its slot-hours are the part of dispatch-to-end that falls inside the window. Manager

@@ -901,7 +901,14 @@ The owner divides a budget window between programs in one table of the desk,
 ```
 
 A program's key is its name without the number (`rover-cell`). The window is the weekly limit's:
-from one reset to the next. Once the table exists:
+from one reset to the next. The plan sometimes resets the limit early, with the same reset time
+and the use back near zero; a reading whose use fell more than `budget.early_reset_min_points` (5)
+points below the one before it is recorded as an early reset in `budget.json`'s `early_resets`, and
+the window then starts there: the window it closed ends at it (and is audited as it was, once), the
+new one runs to the next regular reset, and its slot-hours are the slots times its real length.
+`org program` and `org status` show the window's real start and say when it began at an early
+reset. One the readings missed is recorded by hand with `org budget reset <time>` and a wrong one
+removed with `org budget unreset <time>`; both print the window. Once the table exists:
 
 - A task must name one of the programs (`program:`) and carry `expect_usd`; `org task check` and
   `org approve` refuse it otherwise. `org task new "<title>" --program <key>` writes it in.
@@ -1089,6 +1096,8 @@ org loop status|pause [reason]|resume                    the manager's loop
 org audit --dry-run             the spend audit's message for the last closed budget window
 org machine ls | rm <run>       org pool                   org pump
 org program [--json]            each program's share of the budget window against what it used
+org budget reset|unreset TIME  record (or remove) an early reset of the weekly limit at TIME
+                                (epoch seconds, or ISO such as 2026-12-09T18:40:13-08:00)
 org board                       write each program's graph.md and scoreboard.md into the desk now
 org chats [--days N] [--json]   the chats held in the desk on this machine and what each cost
 org store [--sync] [--json]     the database the ledger is copied to; --sync copies what changed now
@@ -1123,7 +1132,7 @@ Everything is optional; these are the values `org up` sets and the defaults arou
   "manager": {"model": "fable", "effort": "high", "ask_model": "sonnet", "sandbox": true, "own_claude": true,
               "review_model": null, "review_effort": null, "turn_model": null, "turn_effort": null,
               "network_allow": ["github.com", "*.github.com", "*.githubusercontent.com"]},
-  "budget": {"usd_per_weekly_pct": null},
+  "budget": {"usd_per_weekly_pct": null, "early_reset_min_points": 5},
   "status": {"sync_timeout_s": 8},
   "dash": {"port": 8787, "sync_interval_s": 10},
   "graph": {"max_retries": 1, "max_resumes": 2, "dead_after_min": 5, "review_timeout_min": 15,

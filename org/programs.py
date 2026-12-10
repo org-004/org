@@ -121,20 +121,67 @@ def opening(text: str, limit: int = 6000) -> str:
 
 
 def window(ledger: Ledger, t: Optional[float] = None) -> dict:
-    """{"start", "end", "source"}: the budget window `t` falls in.
+    """{"start", "end", "source", "early_reset", "ended_early"}: the budget window `t` falls in.
+
+    Its start is the newest boundary at or before `t`, its end the first one after. The boundaries
+    are the regular resets of the weekly limit (the newest reading's `resets_at`, give or take whole
+    weeks) and the early resets recorded in the book (`budget.early_resets`), each from the first
+    reading that showed it. `early_reset` is the record the window began at, if it began at one;
+    `ended_early` the one it ends at, if any.
 
     "reading": the newest reading of the weekly limit says when it resets. "assumed": that reading's
     window has ended and nothing has been read since, so the reset is taken to come every seven
-    days at the same hour. "rolling": no reading at all, so the last seven days."""
+    days at the same hour. "rolling": no reading at all, so the last seven days (from an early
+    reset, if one is recorded in them)."""
     t = now() if t is None else t
-    week = budget.weekly(ledger) or {}
-    end = week.get("resets_at")
-    if not isinstance(end, (int, float)):
-        return {"start": t - WEEK_S, "end": t, "source": "rolling"}
-    source = "reading"
-    while end <= t:
-        end, source = end + WEEK_S, "assumed"
-    return {"start": end - WEEK_S, "end": end, "source": source}
+    return _window(ledger, t, False)
+
+
+def window_before(ledger: Ledger, t: float) -> dict:
+    """The window that ends at `t`, a boundary (`window`'s start): the one before it."""
+    return _window(ledger, t, True)
+
+
+def _grid(early: List[dict], t: float, reading: Optional[float], before: bool = False) -> Optional[float]:
+    """The regular reset time whose grid holds at `t`: before an early reset that moved the regular
+    reset, the one read before it; after the last, the newest reading's."""
+    for rec in early:
+        if rec["at"] > t or (before and rec["at"] >= t):
+            held = (rec.get("before") or {}).get("resets_at")
+            if isinstance(held, (int, float)):
+                return held
+            break
+    return reading
+
+
+def _window(ledger: Ledger, t: float, before: bool) -> dict:
+    # `before`: the window that ends at `t` (boundaries < t start it, ones >= t end it)
+    early = budget.early_resets(ledger)
+    reading = (budget.weekly(ledger) or {}).get("resets_at")
+    reading = reading if isinstance(reading, (int, float)) else None
+    starts = [r for r in early if (r["at"] < t if before else r["at"] <= t)]
+    ends = [r for r in early if (r["at"] >= t if before else r["at"] > t)]
+    first_end = ends[0] if ends else None
+    last_start = starts[-1] if starts else None
+    grid = _grid(early, t, reading, before)
+    if grid is None:
+        start, end, source = t - WEEK_S, t, "rolling"
+    else:
+        # The reading's own window is kept as it is, as it always was; one that has ended is carried
+        # forward by weeks. `before`: the first reset at or after `t` ends the window.
+        if grid > t or (before and grid >= t):
+            end = grid - ((grid - t) // WEEK_S) * WEEK_S if before else grid
+        else:
+            end = grid + (-((grid - t) // WEEK_S) if before else (t - grid) // WEEK_S + 1) * WEEK_S
+        start = end - WEEK_S
+        source = "reading" if end <= grid + 1e-6 else "assumed"
+    began = None
+    if last_start and last_start["at"] > start:
+        start, began = last_start["at"], last_start
+    ended = None
+    if first_end and first_end["at"] < end and source != "rolling":
+        end, ended = first_end["at"], first_end
+    return {"start": start, "end": end, "source": source, "early_reset": began, "ended_early": ended}
 
 
 def window_usd(ledger: Ledger) -> Optional[float]:
@@ -147,10 +194,14 @@ def window_usd(ledger: Ledger) -> Optional[float]:
     return float(rate) * min(100.0, max(0.0, brake))
 
 
-def window_slot_hours(ledger: Ledger) -> float:
+def window_slot_hours(ledger: Ledger, win: Optional[dict] = None) -> float:
+    """Every slot of the pool for the window's length: seven days, or less for one an early reset
+    began or ended."""
     from . import dispatch  # here: dispatch imports this module
 
-    return sum(p["slots"] for p in dispatch.pool(ledger)) * WEEK_S / 3600.0
+    win = win or window(ledger)
+    length = win["end"] - win["start"]
+    return sum(p["slots"] for p in dispatch.pool(ledger)) * max(0.0, length) / 3600.0
 
 
 # ---------------------------------------------------------------- what each program has used
@@ -215,7 +266,7 @@ def usage(ledger: Ledger, t: Optional[float] = None, win: Optional[dict] = None)
     t = (now() if win is None else win["end"]) if t is None else t
     table = load(ledger)
     win = window(ledger, t) if win is None else win
-    total_usd, total_hours = window_usd(ledger), window_slot_hours(ledger)
+    total_usd, total_hours = window_usd(ledger), window_slot_hours(ledger, win)
 
     def blank(key: str, name: str, usd_share: Optional[float], slot_share: Optional[float]) -> dict:
         return {"key": key, "name": name, "usd_share": usd_share, "slot_share": slot_share,
@@ -228,7 +279,7 @@ def usage(ledger: Ledger, t: Optional[float] = None, win: Optional[dict] = None)
     rows: Dict[str, dict] = {p["key"]: blank(p["key"], p["name"], p["usd_share"], p["slot_share"]) for p in table["programs"]}
     unassigned = blank(NONE, "(no program)", None, None)
     unassigned["chats_usd"] = 0.0  # of its sessions, the chats: the owner's conversations with the manager
-    unassigned["parts"] = {}  # what the row holds, by `row_part`: {(group, program, kind): {"n": sessions, "usd": cost}}
+    unassigned["parts"] = {}  # what the row holds, by `row_part`: {"group/program/kind": {"n": sessions, "usd": cost}}
 
     def row_of(key: str) -> dict:
         return rows.get(key, unassigned)
@@ -265,7 +316,7 @@ def usage(ledger: Ledger, t: Optional[float] = None, win: Optional[dict] = None)
             if row is unassigned:
                 if entry.get("kind") == "chat":
                     unassigned["chats_usd"] += float(cost)
-                part = unassigned["parts"].setdefault(row_part(entry), {"n": 0, "usd": 0.0})
+                part = unassigned["parts"].setdefault("/".join(row_part(entry)), {"n": 0, "usd": 0.0})
                 part["n"] += 1
                 part["usd"] += float(cost)
     for row in list(rows.values()) + [unassigned]:
@@ -385,10 +436,21 @@ def _when(t: float) -> str:
     return time.strftime("%a %b %-d %H:%M", time.localtime(t))
 
 
+def _pct(u) -> str:
+    return "%.0f%%" % (u * 100) if isinstance(u, (int, float)) else "?"
+
+
 def lines(used: dict) -> List[str]:
     """`org program`: the window, then a row per program with its shares against what it used."""
     win = used["window"]
     note = {"reading": "", "assumed": " (assumed: no reading since the last reset)", "rolling": " (no reading of the limit yet: the last seven days)"}[win["source"]]
+    early = win.get("early_reset")
+    if early:
+        b, a = early.get("before") or {}, early.get("after") or {}
+        seen = (" (%s used → %s)" % (_pct(b.get("utilization")), _pct(a.get("utilization")))) if b and a else ""
+        note += " (began at an early reset%s, %s)" % (seen, "recorded by hand" if early.get("by") == "hand" else "from the readings")
+    if win.get("ended_early"):
+        note += " (ended at an early reset)"
     left = max(0.0, win["end"] - now())
     out = ["Window: %s to %s%s, %dd%dh left · %s · %.0f slot-hours" % (
         _when(win["start"]), _when(win["end"]), note, int(left // 86400), int(left % 86400 // 3600),

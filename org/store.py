@@ -301,13 +301,19 @@ def rows(ledger: Ledger, t: Optional[float] = None) -> Dict[str, List[dict]]:
                                     "what": entry.get("what")})
     if table["programs"]:
         used = programs.usage(ledger, t)
-        for p in used["programs"]:
-            out["org_programs"].append({
-                "window_start": used["window"]["start"], "window_end": used["window"]["end"], "program": p["key"], "name": p["name"],
-                "usd_share": p["usd_share"], "slot_share": p["slot_share"], "share_usd": _round(p["share_usd"], 2),
-                "share_slot_hours": _round(p["share_slot_hours"], 2), "spent_usd": round(p["spent_usd"], 4), "committed_usd": round(p["committed_usd"], 4),
-                "runs_usd": round(p["runs_usd"], 4), "turns_usd": round(p["turns_usd"], 4), "slot_hours": round(p["slot_hours"], 2),
-                "running": p["running"], "queued": p["queued"], "held": p["held"], "measure": board.measure(ledger, p["key"]) or None})
+        boards = [used]
+        if used["window"].get("early_reset"):
+            # The window an early reset closed keeps its real end: its rows, written while it was
+            # open with the regular reset as their end, are written again as it was.
+            boards.insert(0, programs.usage(ledger, win=programs.window_before(ledger, used["window"]["start"])))
+        for used in boards:
+            for p in used["programs"]:
+                out["org_programs"].append({
+                    "window_start": used["window"]["start"], "window_end": used["window"]["end"], "program": p["key"], "name": p["name"],
+                    "usd_share": p["usd_share"], "slot_share": p["slot_share"], "share_usd": _round(p["share_usd"], 2),
+                    "share_slot_hours": _round(p["share_slot_hours"], 2), "spent_usd": round(p["spent_usd"], 4), "committed_usd": round(p["committed_usd"], 4),
+                    "runs_usd": round(p["runs_usd"], 4), "turns_usd": round(p["turns_usd"], 4), "slot_hours": round(p["slot_hours"], 2),
+                    "running": p["running"], "queued": p["queued"], "held": p["held"], "measure": board.measure(ledger, p["key"]) or None})
     out["org_kpis"], out["org_kpi_points"] = kpi.store_rows(ledger, _release())
     return out
 
