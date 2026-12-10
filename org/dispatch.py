@@ -294,6 +294,51 @@ def push_logins(tr: Transport, machine: dict, blank: bool, log) -> None:
         log("warning: no git identity on this side (`git config --global user.name` and user.email); commits will fail until one is set")
 
 
+# The engineer's way onto the nodes as root: `ssh node` (the node its container runs on, through the bridge),
+# `ssh <node>` for every node in `manager.root_nodes` (its internal address, through the first). Written
+# with the key, which goes in over stdin like the tokens.
+_NODE_SSH = r"""umask 077; mkdir -p /root/.ssh
+gw=$(ip -4 route show default | awk '{print $3; exit}')
+[ -n "$gw" ] || { echo "no default route: no way to the node" >&2; exit 1; }
+{ echo "# Written by org's dispatch: root on the nodes for this program (manager.root_programs)."
+  echo "Host node"
+  echo "  HostName $gw"
+%s  echo "Host node %s"
+  echo "  User admin"
+  echo "  IdentityFile ${ORG_SECRETS_DIR:-/run/org}/node-root-key"
+  echo "  IdentitiesOnly yes"
+  echo "  StrictHostKeyChecking accept-new"
+} > /root/.ssh/org-nodes.conf
+grep -qx 'Include /root/.ssh/org-nodes.conf' /root/.ssh/config 2>/dev/null || { printf 'Include /root/.ssh/org-nodes.conf\n' | cat - /root/.ssh/config 2>/dev/null > /root/.ssh/config.new; mv /root/.ssh/config.new /root/.ssh/config; }
+"""
+
+
+def push_node_root(ledger: Ledger, tr: Transport, machine: dict, program: Optional[str], log) -> bool:
+    """For an engineer of a program the owner gave root (`manager.program_rooted`) in a container:
+    the node key into the machine's secrets and an SSH configuration naming the nodes. Returns
+    whether it did. A key missing on this side is said and nothing else happens."""
+    from . import manager
+
+    if machine.get("kind") != "incus" or not manager.program_rooted(ledger, program):
+        return False
+    key = secrets.node_root_key()
+    if not key.strip():
+        log("warning: %s has root on the nodes, but this side has no %s: the engineer gets none" % (program, secrets.NODE_ROOT))
+        return False
+    nodes = (ledger.config().get("manager") or {}).get("root_nodes") or {}
+    names = [n for n in sorted(nodes) if isinstance(nodes[n], str) and _plain(n) and _plain(nodes[n])]
+    hosts = "".join('  echo "Host %s"\n  echo "  HostName %s"\n  echo "  ProxyJump node"\n' % (n, nodes[n]) for n in names)
+    tr.run(_PUT % secrets.NODE_ROOT, input=(key if key.endswith("\n") else key + "\n").encode(), timeout=60)
+    tr.run(_NODE_SSH % (hosts, " ".join(names)), timeout=60)
+    log("root on the nodes: key copied in; ssh node%s" % ("".join(", ssh " + n for n in names)))
+    return True
+
+
+def _plain(value: str) -> bool:
+    """A node name or an address that is safe to write into the shell script above as it is."""
+    return bool(value) and all(c.isalnum() or c in ".-_:" for c in value) and len(value) <= 64
+
+
 # ---------------------------------------------------------------- dispatch, the queue
 
 
@@ -414,6 +459,7 @@ def start(ledger: Ledger, run_id: str, log=print) -> dict:
         if offered:
             record["build_cache"] = offered
         push_logins(tr, machine, backend.blank, log)
+        push_node_root(ledger, tr, machine, record.get("program"), log)
         job = build_job(ledger, meta, run_id, machine, record["facts"])
         data = build_bundle(ledger, meta, job)
         # A shared host may already hold a run with this id, from another ledger or an earlier
@@ -995,6 +1041,7 @@ def _resume_locked(ledger: Ledger, run_id: str, rec: dict, log) -> str:
     # The tokens were put in the machine's memory, and a machine that has been stopped since
     # has none: without them the runner would start an engineer that cannot make a request.
     push_logins(tr, machine, backend.blank, log)
+    push_node_root(ledger, tr, machine, rec.get("program"), log)
     tr.run('rm -f "%s/STOP"' % rec["remote_dir"], timeout=30)
     how = tr.run(start_script(run_id, (cfg.get("machines") or {}).get("detach", "auto")), timeout=60).stdout.decode().strip()
     rec.update(final=False, resumed_at=now())

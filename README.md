@@ -502,6 +502,19 @@ on this machine. For a container on a remote it uses Incus's description of it a
 node's memory watcher writes there (below), which carries the peak, the limit and the kills for
 memory.
 
+### Root on the nodes for a program the owner names
+
+`manager.root` gives a direct chat `sudo` on a machine that is the organization's alone. With it, the
+owner may list programs in `manager.root_programs` (a turn may not set `manager`): a loop turn of a
+listed program has `sudo` too (its settings keep every other rule of a turn), and an engineer of a
+listed program's run, in an Incus container, is handed at dispatch and at every resume the node key
+(`node-root-key` beside the two tokens in `/run/org`) and `~/.ssh/org-nodes.conf`: `ssh node` reaches
+the node the container runs on through its bridge as `admin`, which has `sudo`, and `ssh <name>` each
+node of `manager.root_nodes` (`{"vm": "10.128.0.3", ...}`, internal addresses) through it. The nodes
+admit SSH from their bridge (`host-provision`'s firewall) and the key for `admin`. An engineer who
+holds it can read every container on a node and the tokens kept there: the owner gave it knowingly
+(12-09), for the program that looks after the nodes.
+
 ### The memory watcher on every node
 
 A container at its memory limit whose memory is nearly all anonymous can thrash instead of being

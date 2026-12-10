@@ -27,7 +27,7 @@ import sys
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, List, Optional
 
 from . import pricing, secrets, status
 from .ledger import Ledger
@@ -141,6 +141,19 @@ def rooted(ledger: Ledger) -> bool:
     where it shares a computer with the owner, root is what keeps the two apart. A chat only:
     a turn, a question and a review keep the rules whatever this says."""
     return direct(ledger) and (ledger.config().get("manager") or {}).get("root") is True
+
+
+def root_programs(ledger: Ledger) -> List[str]:
+    """`manager.root_programs`: the programs whose loop turns and engineers have root on the nodes as a
+    rooted chat does. The owner's to set (a turn may not set `manager`); nothing without `rooted`."""
+    value = (ledger.config().get("manager") or {}).get("root_programs")
+    return [p for p in value if isinstance(p, str) and p] if isinstance(value, list) else []
+
+
+def program_rooted(ledger: Ledger, program: Optional[str]) -> bool:
+    """Whether a turn of this program, or an engineer of its runs, has root on the nodes: the owner has
+    rooted the chat (`manager.root`, so the machines are the organization's alone) and listed it."""
+    return bool(program) and rooted(ledger) and program in root_programs(ledger)
 
 
 def sandboxed(ledger: Ledger) -> bool:
@@ -293,18 +306,20 @@ def turn_problems(ledger: Ledger) -> list:
     return out
 
 
-def turn_settings(ledger: Ledger) -> dict:
+def turn_settings(ledger: Ledger, program: Optional[str] = None) -> dict:
     """The settings of a turn: exactly `settings(ledger, "talk")` plus the deny rules of
     `loop.TURN_DENY_SHELL`, `loop.TURN_DENY_ORG` and `loop.TURN_DENY_CONFIG`, each in every form a session
-    could type it, and no edit of the loop's own files by the file tools.
+    could type it, and no edit of the loop's own files by the file tools. `sudo` and `su` are denied too,
+    unless the turn's `program` is one the owner gave root (`program_rooted`).
     Only used when `turn_problems` is empty, which is the loop's check, so `settings` is not asked
     to pretend that the ledger is direct. A chat never has these rules."""
     from . import loop
 
     out = settings(ledger, "talk")
     extra = []
-    # Root is a chat's at most (`manager.root`): the owner is there to see what it is used for.
-    for c in list(loop.TURN_DENY_SHELL) + ROOT_COMMANDS:
+    # Root is a chat's (`manager.root`), and a turn's only for a program the owner listed in
+    # `manager.root_programs` (12-09: platform, to read and look after the live nodes).
+    for c in list(loop.TURN_DENY_SHELL) + ([] if program_rooted(ledger, program) else ROOT_COMMANDS):
         extra += ["Bash(%s)" % c, "Bash(%s *)" % c]
     heads = ["org", "python3 -m org", "python -m org", str(BIN / "org"), "~/.local/bin/org",
              str(Path.home() / ".local" / "bin" / "org")]
@@ -612,6 +627,12 @@ DIRECT_ROOT = ("\n- `sudo` is yours on this machine (the owner has set `manager.
                "reading what only root reads. Say what a root command is for before you run it and what it changed after, and never use it to change "
                "what the rules above keep from you.")
 
+# Added for a turn of a program in `manager.root_programs`.
+TURN_ROOT = ("\n- Root on the nodes is yours in this program's turns (the owner listed it in `manager.root_programs`): `sudo` on this machine, "
+             "and `ssh admin@<address>` then `sudo` on the workers (the library's `node-services` says how), for reading the live nodes and "
+             "looking after the services org keeps there. Say in the journal what each root command was for and what it changed, and never use it "
+             "to change what the rules above keep from you.")
+
 # Said to a chat that is not direct: the owner approves, and the session changes nothing outside its desk.
 CONFINED_NOTE = """
 
@@ -624,12 +645,13 @@ CONFINED_NOTE = """
 - `org release`, `org stop` and `org exec` ask the owner in the same way. A paused plan is not got moving by a release you suggest: say what the reason was and what you would change."""
 
 
-def direct_note(ledger: Ledger) -> str:
-    """What the persona gains in a direct chat; the empty string otherwise."""
+def direct_note(ledger: Ledger, root: Optional[str] = None) -> str:
+    """What the persona gains in a direct chat; the empty string otherwise. `root` replaces the note on
+    root: a turn passes TURN_ROOT for a rooted program and "" otherwise (its settings deny `sudo`)."""
     if not direct(ledger):
         return ""
-    return DIRECT_NOTE % {"desk": ledger.desk, "asks": (DIRECT_FREE if unasked(ledger) else DIRECT_ASKS)
-                          + (DIRECT_ROOT if rooted(ledger) else "")}
+    note = (DIRECT_ROOT if rooted(ledger) else "") if root is None else root
+    return DIRECT_NOTE % {"desk": ledger.desk, "asks": (DIRECT_FREE if unasked(ledger) else DIRECT_ASKS) + note}
 
 
 def mode_note(ledger: Ledger) -> str:

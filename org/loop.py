@@ -1290,7 +1290,7 @@ def message(ledger: Ledger, running: dict, now: float) -> str:
     return "\n\n".join(parts) + "\n"
 
 
-def command(ledger: Ledger, message_text: str) -> List[str]:
+def command(ledger: Ledger, message_text: str, program: Optional[str] = None) -> List[str]:
     """The argument list of a turn's session: `claude -p --output-format stream-json --verbose
     --append-system-prompt <persona with the direct, asks-nothing note, then org/prompts/turn.md>
     --settings <manager.turn_settings> --permission-mode bypassPermissions --json-schema
@@ -1304,9 +1304,10 @@ def command(ledger: Ledger, message_text: str) -> List[str]:
         raise RuntimeError("the claude CLI is not on PATH")
     mgr = ledger.config().get("manager") or {}
     model, effort = mgr.get("turn_model") or mgr.get("model"), mgr.get("turn_effort") or mgr.get("effort")
-    persona = manager.persona(ledger, live_state=False, extra=manager.direct_note(ledger) + "\n\n" + (read_text(PROMPTS / "turn.md") or ""))
+    root = manager.TURN_ROOT if manager.program_rooted(ledger, program) else ""
+    persona = manager.persona(ledger, live_state=False, extra=manager.direct_note(ledger, root=root) + "\n\n" + (read_text(PROMPTS / "turn.md") or ""))
     cmd = [claude, "-p", "--output-format", "stream-json", "--verbose", "--append-system-prompt", persona,
-           "--settings", json.dumps(manager.turn_settings(ledger)), "--permission-mode", "bypassPermissions",
+           "--settings", json.dumps(manager.turn_settings(ledger, program)), "--permission-mode", "bypassPermissions",
            "--json-schema", json.dumps(schemas.TURN)]
     if model:
         cmd += ["--model", str(model)]
@@ -1426,7 +1427,7 @@ def run_turn(ledger: Ledger, turn: int, clock_offset: float = 0.0) -> int:
             cap_usd, cap_name = float(setting(ledger, "turn_max_usd")), "loop.turn_max_usd"
             text = message(ledger, running, wall())
             write_text(message_path(ledger, turn), text)
-            cmd, session_env = command(ledger, text), manager.turn_env(ledger)
+            cmd, session_env = command(ledger, text, running.get("program") or None), manager.turn_env(ledger)
         limit_s = float(setting(ledger, "turn_timeout_min")) * 60
         log_path(ledger, turn).parent.mkdir(parents=True, exist_ok=True)
         with open(log_path(ledger, turn), "ab") as log:

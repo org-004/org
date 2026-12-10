@@ -278,3 +278,33 @@ class TheTwoNumbers(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RootForAProgram(Base):
+    """`manager.root_programs` (the owner, 12-09): the turns of a listed program have root, as a rooted chat
+    does; every other turn keeps `sudo` and `su` denied, and so does every turn without `manager.root`."""
+
+    def test_only_a_listed_programs_turns_lose_the_rules_against_root_and_only_with_manager_root(self):
+        self.set_manager(direct=True, permission_mode="bypassPermissions", root=True, root_programs=["platform", 7])
+        self.assertEqual(manager.root_programs(self.ledger), ["platform"])
+        rooted = manager.turn_settings(self.ledger, "platform")["permissions"]["deny"]
+        self.assertFalse(listed(rooted, "sudo nft list ruleset"))
+        self.assertFalse(listed(rooted, "su -"))
+        self.assertTrue(listed(rooted, "org login"), "everything else a turn may not do stays denied")
+        for program in ("rover-cell", None, ""):
+            deny = manager.turn_settings(self.ledger, program)["permissions"]["deny"]
+            self.assertTrue(listed(deny, "sudo nft list ruleset"), program)
+        self.set_manager(direct=True, permission_mode="bypassPermissions", root_programs=["platform"])
+        self.assertTrue(listed(manager.turn_settings(self.ledger, "platform")["permissions"]["deny"], "sudo ls"),
+                        "without manager.root nobody has root, listed or not")
+
+    def test_a_turn_is_told_of_root_only_when_it_has_it(self):
+        self.set_manager(direct=True, permission_mode="bypassPermissions", root=True, root_programs=["platform"])
+        self.assertIn("Root on the nodes is yours", manager.direct_note(self.ledger, root=manager.TURN_ROOT))
+        self.assertNotIn("sudo", manager.direct_note(self.ledger, root=""), "a turn of another program is not told it has sudo")
+        self.assertIn(manager.DIRECT_ROOT.strip(), manager.direct_note(self.ledger), "a chat still is")
+
+    def test_a_turn_may_not_list_a_program_itself(self):
+        deny = manager.turn_settings(self.ledger, "platform")["permissions"]["deny"]
+        for command in ("org config set manager.root_programs platform", "org config set manager root_programs=x"):
+            self.assertTrue(listed(deny, command), command)

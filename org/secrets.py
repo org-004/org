@@ -19,6 +19,9 @@ from typing import List, Optional
 
 CLAUDE = "claude-token"
 GITHUB = "github-token"
+# An SSH key that logs in as `admin` (with sudo) on every node: handed only to engineers of a program the
+# owner gave root (`manager.root_programs`), and only where `manager.root` is set (dispatch.push_node_root).
+NODE_ROOT = "node-root-key"
 
 
 def directory() -> Path:
@@ -58,6 +61,15 @@ def claude_token() -> str:
 
 def github_token() -> str:
     return read(GITHUB)
+
+
+def node_root_key() -> str:
+    """The private key, whole (an SSH key file must end with its newline)."""
+    p = path(NODE_ROOT)
+    try:
+        return p.read_text() if p else ""
+    except OSError:
+        return ""
 
 
 def _places():
