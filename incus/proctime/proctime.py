@@ -109,6 +109,15 @@ Configuration: `/etc/org-proctime.json` (or `--config`), every key optional:
     host_slices    ["user-2000.slice"]  the node's user slices whose processes are kept (org's user)
     alive_every_s  600
     dropbox_keep_days  3
+    max_per_hour   200000       records one container's file takes in a clock hour; the rest are counted and
+                                dropped (below). Real files' busiest hour (12-09): 31,665 (a suite run's container)
+    host_max_per_hour  1000000  the same for a host slice's file; busiest hour 159,530 (org's own processes)
+
+A file that reaches its hour's cap takes no more records that hour; once the hour is over (or the file
+is compressed, or the service stops) one line says what was left out: `{"v": 2, "kind": "dropped",
+"records": N, "hour": <its start, epoch s>, "from": <first dropped>, "until": <last dropped>, "cap": C}`
+(times when the records were written, not their `end`). The `stats` line counts them as `dropped`. It
+keeps one container's runaway (a fork loop) from filling the node's disk and the collector.
 
 `python3 proctime.py [--config FILE] [--check]`; `--check` attaches for a few seconds, writes nothing,
 and exits 0 when the kernel answered. One JSON line on stdout (the journal) every five minutes says
@@ -146,6 +155,8 @@ DEFAULTS = {
     "host_slices": ["user-2000.slice"],
     "alive_every_s": 600,
     "dropbox_keep_days": 3,
+    "max_per_hour": 200_000,
+    "host_max_per_hour": 1_000_000,
     "bpftrace": ["bpftrace"],
     "incus": ["incus"],
 }
@@ -638,33 +649,74 @@ class Records:
     since they were last copied; and the finished files' compression. The main thread writes, the
     dropbox's thread copies and compresses: `lock` keeps them apart."""
 
-    def __init__(self, directory: Path):
+    def __init__(self, directory: Path, max_per_hour: float = DEFAULTS["max_per_hour"],
+                 host_max_per_hour: float = DEFAULTS["host_max_per_hour"]):
         self.dir = directory
         self.files: Dict[str, object] = {}
+        self.caps = (max_per_hour, host_max_per_hour)
+        self.hourly: Dict[str, List[float]] = {}  # name -> [hour, written, dropped, first dropped, last dropped]
+        self.dropped = 0
         self.grew: set = set()  # paths relative to `dir`
         self.lock = threading.RLock()
 
-    def write(self, items: List[dict]) -> None:
+    def write(self, items: List[dict], now: Optional[float] = None) -> None:
+        now = time.time() if now is None else now
+        hour = int(now // 3600)
         with self.lock:
             for it in items:
-                f = self.files.get(it["container"])
-                if f is None:
-                    f = self.files[it["container"]] = open(str(self.dir / (it["container"] + ".jsonl")), "a", encoding="utf-8")
-                f.write(json.dumps(it["record"], ensure_ascii=False, separators=(",", ":")) + "\n")
-                self.grew.add(it["container"] + ".jsonl")
+                name = it["container"]
+                h = self.hourly.get(name)
+                if h is None or h[0] != hour:
+                    if h is not None:
+                        self._said_dropped(name)
+                    h = self.hourly[name] = [hour, 0, 0, 0.0, 0.0]
+                if h[1] >= self.caps[1 if name.startswith("host-") else 0]:
+                    if not h[2]:
+                        h[3] = now
+                    h[2] += 1
+                    h[4] = now
+                    self.dropped += 1
+                    continue
+                h[1] += 1
+                self._line(name, it["record"])
+
+    def _line(self, name: str, record: dict) -> None:
+        f = self.files.get(name)
+        if f is None:
+            f = self.files[name] = open(str(self.dir / (name + ".jsonl")), "a", encoding="utf-8")
+        f.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+        self.grew.add(name + ".jsonl")
+
+    def _said_dropped(self, name: str) -> None:
+        """The line saying what a file's hour left out, if it left anything out; the hour is then forgotten."""
+        h = self.hourly.pop(name, None)
+        if h and h[2]:
+            self._line(name, {"v": 2, "kind": "dropped", "records": int(h[2]), "hour": int(h[0]) * 3600,
+                              "from": round(h[3], 3), "until": round(h[4], 3),
+                              "cap": self.caps[1 if name.startswith("host-") else 0]})
 
     def mark(self, rel: str) -> None:
         with self.lock:
             self.grew.add(rel)
 
-    def settle(self) -> None:
+    def settle(self, now: Optional[float] = None) -> None:
+        hour = int((time.time() if now is None else now) // 3600)
         with self.lock:
+            for name in [n for n, h in self.hourly.items() if h[0] != hour]:
+                self._said_dropped(name)
             for f in self.files.values():
                 f.flush()
             if len(self.files) > 64:  # containers long gone: their files are reopened if they ever write again
-                self.close()
+                self._close_files()
 
     def close(self) -> None:
+        """At the service's stop: what this hour dropped is said, then every file is closed."""
+        with self.lock:
+            for name in [n for n, h in self.hourly.items() if h[2]]:
+                self._said_dropped(name)
+            self._close_files()
+
+    def _close_files(self) -> None:
         with self.lock:
             for f in self.files.values():
                 f.close()
@@ -678,6 +730,7 @@ class Records:
     def compress(self, name: str) -> Optional[str]:
         """<name>.jsonl to <name>.jsonl.gz, once nothing will be added to it. Returns the new relative path."""
         with self.lock:
+            self._said_dropped(name)
             f = self.files.pop(name, None)
             if f is not None:
                 f.close()
@@ -821,7 +874,8 @@ def load_config(path: Optional[str]) -> dict:
         raise ValueError("dropbox %r is not an Incus instance name" % (cfg["dropbox"],))
     if not isinstance(cfg["host_slices"], list) or not all(isinstance(x, str) and SLICE_RE.fullmatch(x) for x in cfg["host_slices"]):
         raise ValueError("host_slices must be a list of names like \"user-2000.slice\"")
-    for key in ("keep_days", "max_args", "max_arg_chars", "free_wait_s", "push_every_s", "alive_every_s", "dropbox_keep_days"):
+    for key in ("keep_days", "max_args", "max_arg_chars", "free_wait_s", "push_every_s", "alive_every_s", "dropbox_keep_days",
+                "max_per_hour", "host_max_per_hour"):
         if not isinstance(cfg[key], (int, float)) or isinstance(cfg[key], bool) or cfg[key] <= 0:
             raise ValueError("%s must be a positive number" % key)
     cfg["max_args"], cfg["max_arg_chars"] = int(cfg["max_args"]), int(cfg["max_arg_chars"])
@@ -870,7 +924,7 @@ def main(argv: List[str]) -> int:
         directory = Path(cfg["state_dir"]) / "records"
         directory.mkdir(parents=True, exist_ok=True)
         os.chmod(str(Path(cfg["state_dir"])), 0o700)
-        records = Records(directory)
+        records = Records(directory, cfg["max_per_hour"], cfg["host_max_per_hour"])
         box = Dropbox(cfg, records, say)
         box_thread = threading.Thread(target=box.loop, args=(stopping,), daemon=True)
         box_thread.start()
@@ -911,7 +965,8 @@ def main(argv: List[str]) -> int:
             stopping.set()
         if now - last_stats >= STATS_EVERY_S:
             last_stats = now
-            say({"event": "stats", "lost": lost, "tracked": len(tracker.cmd), "dying": len(tracker.dying), **tracker.counts})
+            say({"event": "stats", "lost": lost, "tracked": len(tracker.cmd), "dying": len(tracker.dying),
+                 "dropped": records.dropped if records is not None else 0, **tracker.counts})
     err = bt.stderr.read().decode("utf-8", "replace").strip()
     code = bt.wait()
     if records is not None:

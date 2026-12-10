@@ -23,6 +23,9 @@ user timer), does three things:
    processes on the nodes (`host-*`). A process that lives across the window's start counts only what
    it used inside it (its "alive" lines).
 
+Memory: each file is read as a stream and only sums are kept (below, "reading records"): about 30 MB on
+1.1 GB of records, where holding them took 1.4 GB.
+
 Standard library only. `python3 collect.py --into DIR [--runs DIR] [--ranking FILE] [--local-name vm]`.
 """
 from __future__ import annotations
@@ -37,7 +40,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Dict, Iterable, Iterator, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
 BOX = "org-cache"
 BOX_DIR = "/var/lib/org-proctime"
@@ -128,12 +131,28 @@ def expire(into: Path, keep_days: float, now: float) -> int:
 
 
 # ---------------------------------------------------------------- reading records
+#
+# A week of records is gigabytes, and org-main shares its memory with engineers' slots: nothing here holds a
+# file's records. A file is read as a stream, three times (`Process`): the first two passes keep only the
+# processes that wrote "alive" lines (they live 10 minutes or more, so there are few), the third sums every
+# other process as it goes. The sums are made in the order the records first name each process, exactly as
+# when the whole file was in a list, so the summaries and the ranking are the same to the byte.
 
-def lines(path: Path) -> Iterator[dict]:
+PID_RE = re.compile(r'"pid":\s*(-?\d+)')
+SETTLE_S = 120  # an exit-only process is summed once the records have moved this far past its last line (lines come
+#                 at most ~11 s late, free_wait_s; two lines of one process were seen 0.02 s apart at most)
+KEEP = ("kind", "cpu_ns", "wait_ns", "elapsed_ns", "delay", "pre")  # and its name, not its command line
+
+
+def lines(path: Path, want: Optional[Callable[[str], bool]] = None) -> Iterator[dict]:
+    """The records of a file, gzip or plain, one line at a time; with `want`, only the lines it takes (a cheap
+    test of the text before the JSON is parsed)."""
     opener = gzip.open if path.name.endswith(".gz") else open
     try:
         with opener(str(path), "rt", encoding="utf-8", errors="replace") as f:
             for line in f:
+                if want is not None and not want(line):
+                    continue
                 try:
                     r = json.loads(line)
                 except ValueError:
@@ -160,76 +179,184 @@ def name_of(r: dict) -> str:
     return b[:60]
 
 
+def point(r: dict) -> Optional[Tuple[Tuple[object, int], dict]]:
+    """A process line as (its process's key, the fields the sums read), or None for a line that is not one."""
+    kind = r.get("kind", "exit")
+    if kind == "bazel":
+        return None
+    if kind == "alive":
+        t, start = r.get("at"), r.get("start")
+    else:
+        t = r.get("end")
+        start = t - r.get("elapsed_ns", 0) / 1e9 if isinstance(t, (int, float)) else None
+    if not isinstance(t, (int, float)) or not isinstance(start, (int, float)):
+        return None
+    p = {k: r[k] for k in KEEP if k in r}
+    p["_t"], p["_start"], p["_name"] = t, start, name_of(r)
+    return (r.get("pid", 0), int(start // 2)), p
+
+
+def entry_of(points: List[dict], lo: float, hi: float) -> Optional[dict]:
+    """What one process used inside [lo, hi], from its lines in the order they were read."""
+    points.sort(key=lambda p: p["_t"])
+    inside = [p for p in points if lo <= p["_t"] <= hi]
+    if not inside:
+        return None
+    before = [p for p in points if p["_t"] < lo]
+    last = inside[-1]
+    if before:
+        base = before[-1]
+    elif points[0]["_start"] < lo and inside[0].get("kind") == "alive":
+        base = inside[0]
+    else:
+        base = None
+    cpu = last.get("cpu_ns", 0) - (base.get("cpu_ns", 0) if base else 0)
+    wait = last.get("wait_ns", 0) - (base.get("wait_ns", 0) if base else 0)
+    ended = last.get("kind", "exit") == "exit"
+    return {"name": last["_name"], "cpu_ns": max(0, cpu), "wait_ns": max(0, wait), "ended": ended,
+            "elapsed_ns": last.get("elapsed_ns", 0) if ended and base is None else 0,
+            "delay": last.get("delay") or {} if ended and base is None else {}, "pre": bool(last.get("pre"))}
+
+
+def stream_usage(read: Callable[[Optional[Callable[[str], bool]]], Iterable[dict]], lo: float, hi: float,
+                 seen: Optional[Callable[[dict], None]] = None) -> Iterator[dict]:
+    """One entry a process (what it used inside [lo, hi], from its exit line and alive lines; a process whose
+    first line inside the window is an alive line, started before the window, counts from that line), and one
+    {"bazel": record} a Bazel command that started inside it, in the order of the process's (or command's)
+    first line. `read(want)` reads the records anew each time it is called. `seen` is shown every record of
+    the last pass.
+
+    Memory: the lines of processes that wrote alive lines, and the exit-only processes of the last SETTLE_S
+    seconds of records (a process's lines are written within seconds of each other: two exit lines of one
+    process, seen on real records, are next to each other)."""
+    long_keys = set()
+    for r in read(lambda line: "alive" in line):
+        if r.get("kind") == "alive":
+            pt = point(r)
+            if pt:
+                long_keys.add(pt[0])
+    long: Dict[Tuple[object, int], List[dict]] = {}
+    if long_keys:
+        pids = {k[0] for k in long_keys}
+        exact = all(isinstance(p, int) and not isinstance(p, bool) and p > 0 for p in pids)
+        texts = {str(p) for p in pids}
+
+        def want(line: str) -> bool:
+            if "alive" in line or not exact:
+                return True
+            m = PID_RE.search(line)
+            return m is None or m.group(1) in texts
+
+        for r in read(want):
+            pt = point(r)
+            if pt and pt[0] in long_keys:
+                long.setdefault(pt[0], []).append(pt[1])
+    queue: "collections.deque[list]" = collections.deque()  # [key or None, points or entry, last t, done]
+    open_: Dict[Tuple[object, int], list] = {}
+    newest = float("-inf")
+
+    def ready(item: list) -> bool:
+        return item[3] or item[2] < newest - SETTLE_S
+
+    def out(item: list) -> Optional[dict]:
+        if item[3]:
+            return item[1]
+        del open_[item[0]]
+        return entry_of(item[1], lo, hi)
+
+    for r in read(None):
+        if seen is not None:
+            seen(r)
+        if r.get("kind", "exit") == "bazel":
+            if lo <= (r.get("start") or 0) <= hi:
+                queue.append([None, {"bazel": r}, 0, True])
+        else:
+            pt = point(r)
+            if pt is None:
+                continue
+            key, p = pt
+            if p["_t"] > newest:
+                newest = p["_t"]
+            if key in long:
+                points = long.pop(key)
+                queue.append([None, entry_of(points, lo, hi), 0, True])
+            elif key in long_keys:
+                continue  # summed at its first line
+            elif key in open_:
+                item = open_[key]
+                item[1].append(p)
+                item[2] = max(item[2], p["_t"])
+            else:
+                item = open_[key] = [key, [p], p["_t"], False]
+                queue.append(item)
+        while queue and ready(queue[0]):
+            e = out(queue.popleft())
+            if e is not None:
+                yield e
+    while queue:
+        e = out(queue.popleft())
+        if e is not None:
+            yield e
+
+
 def usage(records: Iterable[dict], lo: float, hi: float) -> List[dict]:
-    """One entry a process: what it used inside [lo, hi], from its exit line and alive lines. A process whose
-    first line inside the window is an alive line, started before the window, counts from that line."""
-    series: Dict[Tuple[int, int], List[dict]] = collections.defaultdict(list)
-    bazel = []
-    for r in records:
-        kind = r.get("kind", "exit")
-        if kind == "bazel":
-            bazel.append(r)
-            continue
-        if kind == "alive":
-            t, start = r.get("at"), r.get("start")
-        else:
-            t = r.get("end")
-            start = t - r.get("elapsed_ns", 0) / 1e9 if isinstance(t, (int, float)) else None
-        if not isinstance(t, (int, float)) or not isinstance(start, (int, float)):
-            continue
-        series[(r.get("pid", 0), int(start // 2))].append(dict(r, _t=t, _start=start))
-    out = []
-    for points in series.values():
-        points.sort(key=lambda p: p["_t"])
-        inside = [p for p in points if lo <= p["_t"] <= hi]
-        if not inside:
-            continue
-        before = [p for p in points if p["_t"] < lo]
-        last = inside[-1]
-        if before:
-            base = before[-1]
-        elif points[0]["_start"] < lo and inside[0].get("kind") == "alive":
-            base = inside[0]
-        else:
-            base = None
-        cpu = last.get("cpu_ns", 0) - (base.get("cpu_ns", 0) if base else 0)
-        wait = last.get("wait_ns", 0) - (base.get("wait_ns", 0) if base else 0)
-        ended = last.get("kind", "exit") == "exit"
-        out.append({"name": name_of(last), "cpu_ns": max(0, cpu), "wait_ns": max(0, wait), "ended": ended,
-                    "elapsed_ns": last.get("elapsed_ns", 0) if ended and base is None else 0,
-                    "delay": last.get("delay") or {} if ended and base is None else {}, "pre": bool(last.get("pre"))})
-    return out + [{"bazel": b} for b in bazel if lo <= (b.get("start") or 0) <= hi]
+    """`stream_usage` over records in a list: the processes first, then the Bazel commands."""
+    recs = list(records)
+    got = list(stream_usage(lambda want: recs, lo, hi))
+    return [e for e in got if "bazel" not in e] + [e for e in got if "bazel" in e]
 
 
-def summarize(entries: List[dict], top: int = 30) -> dict:
-    by: Dict[str, List[float]] = collections.defaultdict(lambda: [0, 0.0, 0.0, 0.0])
-    delay: Dict[str, float] = collections.Counter()
-    bz = {"commands": 0, "wall_s": 0.0, "critical_path_s": 0.0, "actions": collections.defaultdict(lambda: [0, 0.0])}
-    for e in entries:
+def file_usage(path: Path, lo: float, hi: float, seen: Optional[Callable[[dict], None]] = None) -> Iterator[dict]:
+    return stream_usage(lambda want: lines(path, want), lo, hi, seen)
+
+
+class Sums:
+    """`summarize` one entry at a time: what it keeps grows with the programs' names, not the processes."""
+
+    def __init__(self) -> None:
+        self.by: Dict[str, List[float]] = collections.defaultdict(lambda: [0, 0.0, 0.0, 0.0])
+        self.delay: Dict[str, float] = collections.Counter()
+        self.bz = {"commands": 0, "wall_s": 0.0, "critical_path_s": 0.0, "actions": collections.defaultdict(lambda: [0, 0.0])}
+        self.processes, self.cpu_ns, self.wait_ns, self.pre = 0, 0, 0, 0
+
+    def add(self, e: dict) -> None:
         if "bazel" in e:
-            b = e["bazel"]
+            b, bz = e["bazel"], self.bz
             bz["commands"] += 1
             bz["wall_s"] += (b.get("wall_ms") or 0) / 1000
             bz["critical_path_s"] += (b.get("critical_path_ms") or 0) / 1000
             for m, a in (b.get("actions") or {}).items():
                 x = bz["actions"][m]
                 x[0] += a.get("n", 0); x[1] += a.get("ms", 0) / 1000
-            continue
-        g = by[e["name"]]
+            return
+        g = self.by[e["name"]]
         g[0] += 1; g[1] += e["cpu_ns"] / 1e9; g[2] += e["wait_ns"] / 1e9; g[3] += e["elapsed_ns"] / 1e9
         for k, v in e["delay"].items():
-            delay[k] += v / 1e9
-    procs = [e for e in entries if "bazel" not in e]
-    return {
-        "processes": len(procs), "cpu_s": round(sum(e["cpu_ns"] for e in procs) / 1e9, 1),
-        "wait_s": round(sum(e["wait_ns"] for e in procs) / 1e9, 1),
-        "delay_s": {k: round(v, 1) for k, v in sorted(delay.items())},
-        "pre": sum(1 for e in procs if e["pre"]),
-        "by_program": [[k, int(n), round(c, 1), round(w, 1), round(el, 1)]
-                       for k, (n, c, w, el) in sorted(by.items(), key=lambda kv: -kv[1][1])[:top]],
-        "bazel": {"commands": bz["commands"], "wall_s": round(bz["wall_s"], 1), "critical_path_s": round(bz["critical_path_s"], 1),
-                  "actions": {m: [n, round(s, 1)] for m, (n, s) in sorted(bz["actions"].items(), key=lambda kv: -kv[1][1])[:top]}},
-    }
+            self.delay[k] += v / 1e9
+        self.processes += 1
+        self.cpu_ns += e["cpu_ns"]
+        self.wait_ns += e["wait_ns"]
+        self.pre += 1 if e["pre"] else 0
+
+    def result(self, top: int = 30) -> dict:
+        bz = self.bz
+        return {
+            "processes": self.processes, "cpu_s": round(self.cpu_ns / 1e9, 1),
+            "wait_s": round(self.wait_ns / 1e9, 1),
+            "delay_s": {k: round(v, 1) for k, v in sorted(self.delay.items())},
+            "pre": self.pre,
+            "by_program": [[k, int(n), round(c, 1), round(w, 1), round(el, 1)]
+                           for k, (n, c, w, el) in sorted(self.by.items(), key=lambda kv: -kv[1][1])[:top]],
+            "bazel": {"commands": bz["commands"], "wall_s": round(bz["wall_s"], 1), "critical_path_s": round(bz["critical_path_s"], 1),
+                      "actions": {m: [n, round(s, 1)] for m, (n, s) in sorted(bz["actions"].items(), key=lambda kv: -kv[1][1])[:top]}},
+        }
+
+
+def summarize(entries: Iterable[dict], top: int = 30) -> dict:
+    s = Sums()
+    for e in entries:
+        s.add(e)
+    return s.result(top)
 
 
 # ---------------------------------------------------------------- run summaries and the ranking
@@ -243,13 +370,22 @@ def run_summaries(into: Path, runs: Path) -> int:
         out = rdir / "proctime.json"
         if not rdir.is_dir() or (out.exists() and out.stat().st_mtime >= path.stat().st_mtime):
             continue
-        recs = list(lines(path))
-        times = [r.get("end") or r.get("at") or r.get("start") for r in recs]
-        times = [t for t in times if isinstance(t, (int, float))]
-        if not times:
+        span: List[float] = []
+
+        def seen(r: dict) -> None:
+            t = r.get("end") or r.get("at") or r.get("start")
+            if isinstance(t, (int, float)):
+                if not span:
+                    span[:] = [t, t]
+                elif t < span[0]:
+                    span[0] = t
+                elif t > span[1]:
+                    span[1] = t
+
+        s = summarize(file_usage(path, 0, float("inf"), seen))
+        if not span:
             continue
-        s = summarize(usage(recs, 0, float("inf")))
-        s.update({"v": 1, "run": run_id, "node": path.parent.name, "from": round(min(times)), "to": round(max(times))})
+        s.update({"v": 1, "run": run_id, "node": path.parent.name, "from": round(span[0]), "to": round(span[1])})
         tmp = out.with_name(out.name + ".tmp")
         tmp.write_text(json.dumps(s, indent=1) + "\n")
         tmp.rename(out)
@@ -263,8 +399,7 @@ def hours(s: float) -> str:
 
 def ranking(into: Path, days: float, now: float) -> str:
     lo = now - days * 86400
-    eng: List[dict] = []
-    host: List[dict] = []
+    eng, host = Sums(), Sums()
     runs_by: Dict[str, set] = collections.defaultdict(set)
     nruns = set()
     for path in sorted(into.glob("*/*.jsonl*")):
@@ -276,16 +411,18 @@ def ranking(into: Path, days: float, now: float) -> str:
         except OSError:
             continue
         name = path.name.split(".jsonl")[0]
-        entries = usage(lines(path), lo, now)
         if name.startswith("host-"):
-            host += entries
+            for e in file_usage(path, lo, now):
+                host.add(e)
         elif name.startswith("org-eng-") and not name.startswith("org-eng-kpi"):
             nruns.add(name)
-            for e in entries:
+            for e in file_usage(path, lo, now):
                 if "name" in e:
                     runs_by[e["name"]].add(name)
-            eng += entries
-    se, sh = summarize(eng, 25), summarize(host, 10)
+                eng.add(e)
+        else:
+            continue  # neither summed nor counted: not read
+    se, sh = eng.result(25), host.result(10)
     total = se["cpu_s"] or 1
     out = ["# Where the slots' CPU goes", "",
            "Written by `incus/proctime/collect.py` of `org-004/org` at %s, from the per-process records of every node:"
