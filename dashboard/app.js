@@ -72,7 +72,7 @@ async function read() {
     const answer = await fetch(address, { headers: { apikey: CONFIG.key }, cache: "no-store" });
     if (!answer.ok) {
       if (OPTIONAL.has(table)) { out[table] = []; return; }
-      throw new Error(view + ": HTTP " + answer.status);
+      throw new Error("the table of " + table.slice(4) + " answered " + answer.status); // in plain words: a visitor reads it
     }
     out[table] = await answer.json();
   }));

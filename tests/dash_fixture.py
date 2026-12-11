@@ -7,6 +7,7 @@ is made up.
 
 writes it for `index.html?fixture=out.json` (dashboard/README.md, "Trying a change"); with
 `--no-ventures`, as a store from before ventures has it (no `venture` and `repos` on its rows)."""
+import hashlib
 import json
 import sys
 import time
@@ -103,7 +104,7 @@ def make(now: float = None) -> dict:
         back = 7.8 if prog == "rover-cell" else 1.8
         for i, v in enumerate(values):
             out["org_kpi_points"].append({"program": prog, "kpi": kpi, "series": "", "at": iso(now - (back - 0.5 * i) * DAY), "value": v,
-                                          "run": None, "commit": "%040x" % (0xabc123 + i), "note": None})
+                                          "run": None, "commit": hashlib.sha1(("%s %s %d" % (prog, kpi, i)).encode()).hexdigest(), "note": None})
     # The store reads newest first.
     out["org_programs"].sort(key=lambda p: p["window_start"], reverse=True)
     out["org_runs"].sort(key=lambda r: r["created_at"], reverse=True)
