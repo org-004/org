@@ -2,14 +2,19 @@
 
 The owner writes the shares in one table of the desk, `directives/allocations.md`:
 
-    | Program | Share of inference dollars | Share of slot-hours |
-    |---|---|---|
-    | 1 rover-cell | 45% | 45% |
+    | Program | Share of inference dollars | Share of slot-hours | Venture |
+    |---|---|---|---|
+    | 1 rover-cell | 45% | 45% | solar-bay-assembly |
 
 A program's key is its name without the number, as a slug (`rover-cell`). A spec names its program
 in its header (`program: rover-cell`), and its runs carry it. A ledger whose desk has no such table
 has no programs, and everything here answers as it did before programs existed: the queue is first
 come, first served, and nothing is held.
+
+A venture is a group of programs, the owner's division of the work above programs: the column
+headed "Venture" (the fourth), as a slug. A table without that column, or a row with it empty,
+puts the program under no named venture, and everything works as it did before ventures. A
+program whose dollar share is 0% is paused; a venture all of whose programs are is paused.
 
 The window is the weekly limit's, the only cycle there is. Of it, a program's share is:
 
@@ -49,12 +54,15 @@ def path(ledger: Ledger) -> Path:
 
 
 def parse(text: str) -> dict:
-    """{"programs": [{"key", "name", "usd_share", "slot_share"}], "problems": [sentence]} from the
-    first table whose header row's first cell is "Program". Shares are fractions of one. A row that
-    cannot be read is a problem and no program; shares that sum to more than the whole are a problem."""
+    """{"programs": [{"key", "name", "usd_share", "slot_share", "venture"}], "problems": [sentence]} from the
+    first table whose header row's first cell is "Program". Shares are fractions of one; `venture`
+    is the slug of the cell under the header "Venture", "" when there is no such column or the cell
+    is empty. A row that cannot be read is a problem and no program; shares that sum to more than
+    the whole are a problem."""
     programs: List[dict] = []
     problems: List[str] = []
     in_table = False
+    venture_col: Optional[int] = None
     for line in (text or "").replace("\r\n", "\n").split("\n"):
         m = _ROW_RE.match(line)
         if not m:
@@ -64,6 +72,7 @@ def parse(text: str) -> dict:
         cells = [c.strip() for c in m.group(1).split("|")]
         if not in_table:
             in_table = cells[0].lower() == "program"
+            venture_col = next((i for i, c in enumerate(cells) if i >= 3 and c.strip("*` ").lower() == "venture"), None)
             continue
         if all(re.match(r"^:?-+:?$", c) for c in cells if c):
             continue
@@ -77,8 +86,10 @@ def parse(text: str) -> dict:
         if any(p["key"] == key for p in programs):
             problems.append("program %s is listed twice" % key)
             continue
+        cell = cells[venture_col].strip("*` ") if venture_col is not None and venture_col < len(cells) else ""
         programs.append({"key": key, "name": name, "usd_share": float(shares[0].group(1)) / 100.0,
-                         "slot_share": float(shares[1].group(1)) / 100.0})
+                         "slot_share": float(shares[1].group(1)) / 100.0,
+                         "venture": slugify(cell, 40) if re.search(r"[A-Za-z0-9]", cell) else ""})
     for field, label in (("usd_share", "dollars"), ("slot_share", "slot-hours")):
         total = sum(p[field] for p in programs)
         if total > 1.0 + 1e-9:
@@ -254,7 +265,7 @@ def usage(ledger: Ledger, t: Optional[float] = None, win: Optional[dict] = None)
     window that has closed: org/audit.py reads the last one with `t` at its end):
 
     {"window": {...}, "window_usd": $ | None, "window_slot_hours": h, "problems": [...],
-     "programs": [{"key", "name", "usd_share", "slot_share", "share_usd": $ | None, "share_slot_hours": h,
+     "programs": [{"key", "name", "venture", "usd_share", "slot_share", "share_usd": $ | None, "share_slot_hours": h,
                    "runs_usd", "turns_usd", "spent_usd", "committed_usd", "slot_hours",
                    "tiers": {"P0" | "P1" | "P2" | "": {"spent_usd", "forecast_usd" held for runs in flight}},
                    "running", "queued", "held", "standing": used fraction of its share | None}],
@@ -268,15 +279,15 @@ def usage(ledger: Ledger, t: Optional[float] = None, win: Optional[dict] = None)
     win = window(ledger, t) if win is None else win
     total_usd, total_hours = window_usd(ledger), window_slot_hours(ledger, win)
 
-    def blank(key: str, name: str, usd_share: Optional[float], slot_share: Optional[float]) -> dict:
-        return {"key": key, "name": name, "usd_share": usd_share, "slot_share": slot_share,
+    def blank(key: str, name: str, usd_share: Optional[float], slot_share: Optional[float], venture: str = "") -> dict:
+        return {"key": key, "name": name, "venture": venture, "usd_share": usd_share, "slot_share": slot_share,
                 "share_usd": (usd_share * total_usd) if (usd_share is not None and total_usd is not None) else None,
                 "share_slot_hours": (slot_share * total_hours) if slot_share is not None else None,
                 "tiers": {tier: {"spent_usd": 0.0, "forecast_usd": 0.0} for tier in spec.TIERS + ("",)},
                 "runs_usd": 0.0, "turns_usd": 0.0, "spent_usd": 0.0, "committed_usd": 0.0, "slot_hours": 0.0,
                 "running": 0, "queued": 0, "held": 0, "standing": None}
 
-    rows: Dict[str, dict] = {p["key"]: blank(p["key"], p["name"], p["usd_share"], p["slot_share"]) for p in table["programs"]}
+    rows: Dict[str, dict] = {p["key"]: blank(p["key"], p["name"], p["usd_share"], p["slot_share"], p["venture"]) for p in table["programs"]}
     unassigned = blank(NONE, "(no program)", None, None)
     unassigned["chats_usd"] = 0.0  # of its sessions, the chats: the owner's conversations with the manager
     unassigned["parts"] = {}  # what the row holds, by `row_part`: {"group/program/kind": {"n": sessions, "usd": cost}}
@@ -458,13 +469,19 @@ def lines(used: dict) -> List[str]:
     for problem in used["problems"]:
         out.append("  ! allocations: %s" % problem)
     rows = [["PROGRAM", "SHARE", "DOLLARS", "OF WHICH TURNS", "IN FLIGHT", "SLOT-HOURS", "RUNNING", "QUEUED", "HELD"]]
+    ventures = any(p.get("venture") for p in used["programs"])  # the column only when the table has ventures
+    if ventures:
+        rows[0].insert(1, "VENTURE")
     for p in used["programs"] + ([used["unassigned"]] if _any(used["unassigned"]) else []):
+        venture = (p.get("venture") or "—") + (" (paused)" if p["usd_share"] == 0 else "") if p["usd_share"] is not None else ""
         shares = "—" if p["usd_share"] is None else "%.0f%% · %.0f%%" % (p["usd_share"] * 100, (p["slot_share"] or 0) * 100)
         rows.append([p["key"] or p["name"], shares,
                      "%s of %s" % (_usd(p["spent_usd"]), _usd(p["share_usd"])) if p["usd_share"] is not None else _usd(p["spent_usd"]),
                      _usd(p["turns_usd"]), _usd(max(0.0, p["committed_usd"] - p["spent_usd"])),
                      ("%.1f of %.0f" % (p["slot_hours"], p["share_slot_hours"])) if p["share_slot_hours"] is not None else "%.1f" % p["slot_hours"],
                      str(p["running"]), str(p["queued"]), str(p["held"])])
+        if ventures:
+            rows[-1].insert(1, venture)
     widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
     out += ["  ".join(c.ljust(widths[i]) for i, c in enumerate(r)).rstrip() for r in rows]
     return out

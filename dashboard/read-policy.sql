@@ -31,6 +31,10 @@ end $d$;
 -- org/store.py on its first pass after `org upgrade`; added here too, so that this file can be applied
 -- first. It is the view's last column: create or replace view may only add columns at the end.
 alter table public.org_heartbeat add column if not exists programs jsonb;
+-- The same for each program's venture and the repositories its tasks name (the page's top-level tabs
+-- and its footer's links), made by org/store.py from schema 5.
+alter table public.org_programs add column if not exists venture text;
+alter table public.org_programs add column if not exists repos jsonb;
 
 create or replace function public.dash_text(x text) returns text
   language sql immutable set search_path = ''
@@ -55,7 +59,7 @@ create or replace view public.dash_sessions as
 create or replace view public.dash_programs as
   select program, name, window_start, window_end, share_usd, usd_share, share_slot_hours, slot_share,
          spent_usd, runs_usd, turns_usd, committed_usd, slot_hours, running, queued, held,
-         public.dash_text(measure) as measure, updated_at
+         public.dash_text(measure) as measure, updated_at, venture, repos
   from public.org_programs;
 create or replace view public.dash_heartbeat as
   select at, machine, release, public.dash_text(loop) as loop, programs

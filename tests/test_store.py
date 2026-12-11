@@ -254,6 +254,42 @@ class Sync(StoreCase):
         self.assertEqual(store.sync(self.ledger, self.t + 120), {"sent": {}, "heartbeat": False})
         self.assertEqual(len(self.calls()), 2)
 
+    def program_rows(self):
+        return {r["program"]: r for r in store.rows(self.ledger, self.t)["org_programs"]}
+
+    def test_each_program_s_row_carries_its_venture_and_the_repositories_its_tasks_name(self):
+        from org import programs
+
+        self.world()
+        write_text(programs.path(self.ledger), programs.path(self.ledger).read_text()
+                   .replace("| Share of slot-hours |", "| Share of slot-hours | Venture |").replace("|---|---|---|\n| 1", "|---|---|---|---|\n| 1")
+                   .replace("| 45% | 45% |", "| 45% | 45% | solar-bay-assembly |").replace("| 15% | 15% |", "| 15% | 15% | Solar-Bay-Cell |"))
+        got = self.program_rows()
+        self.assertEqual({k: r["venture"] for k, r in got.items()},
+                         {"rover-cell": "solar-bay-assembly", "layout-gen": None, "field-placement": None, "platform": "solar-bay-cell"})
+        self.assertEqual((got["platform"]["repos"], got["layout-gen"]["repos"]), (["acme/api", "acme/web"], None))
+        store.sync(self.ledger, self.t)
+        sql = self.calls()[0]["sql"]
+        self.assertIn("alter table public.org_programs add column if not exists venture text;", sql)
+        self.assertIn("alter table public.org_programs add column if not exists repos jsonb;", sql)
+        self.assertIn("'4 platform', 0.15, 0.15,", sql)
+        self.assertIn("'minutes to verified checks, now 20', 'solar-bay-cell', '[\"acme/api\", \"acme/web\"]'::jsonb, now()", sql)
+
+    def test_a_table_without_ventures_sends_rows_with_none_as_before(self):
+        self.world()
+        got = self.program_rows()
+        self.assertEqual(sorted(got), ["field-placement", "layout-gen", "platform", "rover-cell"])
+        self.assertEqual({r["venture"] for r in got.values()}, {None})
+        store.sync(self.ledger, self.t)
+        self.assertIn("'4 platform'", self.calls()[0]["sql"])
+
+    def test_a_database_made_by_an_earlier_schema_gets_the_new_columns(self):
+        self.world()
+        write_json(store.book_path(self.ledger), {"schema": 4})
+        store.sync(self.ledger, self.t)
+        self.assertIn("add column if not exists venture text", self.calls()[0]["sql"])
+        self.assertEqual(read_json(store.book_path(self.ledger))["schema"], store.SCHEMA_VERSION)
+
     def test_the_schema_adds_the_programs_column_to_a_heartbeat_table_made_before_it(self):
         self.assertIn("alter table public.org_heartbeat add column if not exists programs jsonb;", store.schema_sql())
 
