@@ -389,7 +389,7 @@ def scene_4(receiver):
         expect("turns", w.state().get("turns"), None)
         sent = w.messages()
         expect("messages sent", len(sent), 1)
-        if "weekly limit" not in sent[0] or "no turn of the manager starts" not in sent[0]:
+        if "weekly limit" not in sent[0] or "no turn of the manager" not in sent[0]:
             raise Failed("the message was %r" % sent[0])
         spec_id = w.draft("Exporter", "expect_usd: 12\nexpect_hours: 2\n")
         code, out = w.cli("approve", spec_id, actor="manager")

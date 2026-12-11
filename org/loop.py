@@ -481,15 +481,19 @@ def _brake_resets(ledger: Ledger) -> Optional[float]:
     return week.get("resets_at")
 
 
-BRAKE_TITLE = "org: the manager's loop waits for the weekly limit"
+BRAKE_TITLE = "org: the weekly limit is reached; reset it to go on"
 
 
 def _brake_message(ledger: Ledger, reason: str, resets: Optional[float], now: float) -> None:
     from . import notify
 
     when = time.strftime("%a %Y-%m-%d %H:%M", time.localtime(resets)) if isinstance(resets, (int, float)) else "at a time not known"
-    tail = "; it resets %s. org talk" % when
-    body = "org: no turn of the manager starts: " + notify.clean(reason, max(notify.BODY_MAX - 40 - len(tail), 1)) + tail
+    # C6: the brake is where the org asks for more. The owner may reset the usage; the loop reads the meter
+    # itself while the brake holds (`loop.probe_after_min`), takes a fall as an early reset and goes on.
+    tail = (". Runs in flight go on. To go on now, reset the usage in the Anthropic console: org reads the meter"
+            " every half hour while held and starts again by itself. Otherwise it resets %s. org talk" % when)
+    body = "org: no turn of the manager and no new run starts: " + \
+        notify.clean(reason, max(notify.BODY_MAX - 60 - len(tail), 1)) + tail
     _alert(ledger, "loop", "loop_brake", body, now)
     if (ledger.config().get("notify") or {}).get("url"):
         # The time is made here from a number, and only the reason goes through `clean`.
