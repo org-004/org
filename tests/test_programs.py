@@ -54,6 +54,23 @@ class Table(unittest.TestCase):
         self.assertIn("a is listed twice", got["problems"][1])
         self.assertIn("dollars sum to 110%", got["problems"][2])
 
+    def test_the_venture_column_names_each_program_s_venture(self):
+        got = programs.parse("| Program | Share of inference dollars | Share of slot-hours | Venture |\n|---|---|---|---|\n"
+                             "| 6 bay-cell | 39% | 39% | solar-bay-cell |\n| 7 platform-health | 10% | 10% | **Solar Bay Cell** |\n"
+                             "| 1 rover-cell | 0% | 0% | solar-bay-assembly |\n| 9 loose | 0% | 0% |  |\n| 10 short | 0% | 0% |\n")
+        self.assertEqual(got["problems"], [])
+        self.assertEqual([(p["key"], p["venture"]) for p in got["programs"]],
+                         [("bay-cell", "solar-bay-cell"), ("platform-health", "solar-bay-cell"), ("rover-cell", "solar-bay-assembly"),
+                          ("loose", ""), ("short", "")])
+
+    def test_a_table_without_the_venture_column_has_no_venture_and_no_problem(self):
+        got = programs.parse(TABLE)
+        self.assertEqual(got["problems"], [])
+        self.assertEqual({p["venture"] for p in got["programs"]}, {""})
+        # A fourth column with another header is not a venture.
+        got = programs.parse("| Program | $ | h | Notes |\n|---|---|---|---|\n| 1 a | 10% | 10% | first one |\n")
+        self.assertEqual((got["problems"], got["programs"][0]["venture"]), ([], ""))
+
     def test_no_table_is_no_program(self):
         self.assertEqual(programs.parse("# Nothing here\n")["programs"], [])
         self.assertEqual(programs.parse("")["problems"], [])
@@ -406,6 +423,20 @@ class Shown(Case):
         with redirect_stdout(out):
             self.assertEqual(cli.main(["--home", str(self.ledger.root), "program", "--json"]), 0)
         self.assertIn('"key": "rover-cell"', out.getvalue())
+
+    def test_org_program_prints_each_program_s_venture_when_the_table_has_them(self):
+        write_text(programs.path(self.ledger), TABLE.replace("| Share of slot-hours |", "| Share of slot-hours | Venture |")
+                   .replace("|---|---|---|\n| 1", "|---|---|---|---|\n| 1").replace("| 45% | 45% |", "| 45% | 45% | solar-bay-assembly |")
+                   .replace("| 15% | 15% |", "| 0% | 0% | solar-bay-cell |"))
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(cli.main(["--home", str(self.ledger.root), "program"]), 0)
+        text = out.getvalue()
+        self.assertRegex(text, r"PROGRAM\s+VENTURE\s+SHARE")
+        self.assertRegex(text, r"rover-cell\s+solar-bay-assembly\s+45% · 45%")
+        self.assertRegex(text, r"layout-gen\s+—\s+20% · 20%")
+        self.assertRegex(text, r"platform\s+solar-bay-cell \(paused\)\s+0% · 0%")
+        self.assertEqual(programs.usage(self.ledger)["programs"][0]["venture"], "solar-bay-assembly")
 
     def test_org_program_says_when_there_are_none(self):
         programs.path(self.ledger).unlink()

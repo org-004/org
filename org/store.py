@@ -20,7 +20,8 @@ module copies rows there; it never reads from it, and nothing in org depends on 
               org_tasks      one row a task (a spec that names a program): status, needs, cost
               org_turns      one row a turn of the manager's loop
               org_sessions   one row a line of manager.jsonl: turns, reviews, questions, chats
-              org_programs   one row a program and budget window: share against use, measure
+              org_programs   one row a program and budget window: share against use, measure, its
+                             venture (allocations.md, "" for none) and the repositories its tasks name
               org_samples    one row a measurement of a run's machine (about one a minute)
               org_calls      one row a model request of a run: its model and what it read
                              (input and cache tokens; output is known for a run, not a request)
@@ -78,8 +79,9 @@ ENV_NAME = "supabase.env"
 EVERY_S = 60.0
 HEARTBEAT_S = 600.0
 PSQL_TIMEOUT_S = 90
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 APPEND_LINES = 6000   # lines of machine.jsonl and events.jsonl read in one sync; what is left waits for the next
+REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")  # owner/name, as kpi.REPO_RE
 MANY = 400            # rows in one insert statement
 
 # (table, key columns, other columns with their SQL types). Times are seconds since 1970 in the
@@ -104,7 +106,7 @@ TABLES: Dict[str, Tuple[List[str], Dict[str, str]]] = {
                                                    "spent_usd": "double precision", "committed_usd": "double precision",
                                                    "runs_usd": "double precision", "turns_usd": "double precision",
                                                    "slot_hours": "double precision", "running": "integer", "queued": "integer",
-                                                   "held": "integer", "measure": "text"}),
+                                                   "held": "integer", "measure": "text", "venture": "text", "repos": "jsonb"}),
     "org_samples": (["run_id", "at"], {"run_id": "text", "at": "timestamptz", "cpu_s": "double precision", "memory_bytes": "bigint",
                                        "memory_peak_bytes": "bigint", "memory_limit_bytes": "bigint", "disk_bytes": "bigint",
                                        "processes": "integer", "oom_kill": "integer"}),
@@ -283,11 +285,19 @@ def rows(ledger: Ledger, t: Optional[float] = None) -> Dict[str, List[dict]]:
             "result": (v.get("result") or {}).get("msg") if isinstance(v.get("result"), dict) else None, "detail": v.get("detail"),
             "transcript_path": up.get("path"), "transcript_at": up.get("at")})
     table = programs.load(ledger)
+    repos: Dict[str, List[str]] = {}
     for p in table["programs"]:
+        named: Dict[str, int] = {}
         for task in board.tasks(ledger, p["key"]):
+            for repo in task["repos"]:
+                repo = re.sub(r"^https://github\.com/|\.git$|/$", "", repo.strip())
+                if REPO_RE.fullmatch(repo):
+                    named[repo] = named.get(repo, 0) + 1
             out["org_tasks"].append({"spec_id": task["id"], "program": p["key"], "title": task["title"], "status": task["status"],
                                      "needs": task["after"], "expect_usd": task["expect_usd"], "expect_hours": task["expect_hours"],
                                      "spent_usd": task["spent_usd"], "hours": task["hours"], "runs": task["runs"], "result": task["result"]})
+        # The repositories the program's tasks work in, the most named first: the page links them by venture.
+        repos[p["key"]] = sorted(named, key=lambda r: (-named[r], r))
     for line in loop.turns(ledger):
         answer = line.get("answer") if isinstance(line.get("answer"), dict) else {}
         out["org_turns"].append({"turn": line["turn"], "program": line.get("program"), "started_at": line.get("started_at"),
@@ -313,7 +323,8 @@ def rows(ledger: Ledger, t: Optional[float] = None) -> Dict[str, List[dict]]:
                     "usd_share": p["usd_share"], "slot_share": p["slot_share"], "share_usd": _round(p["share_usd"], 2),
                     "share_slot_hours": _round(p["share_slot_hours"], 2), "spent_usd": round(p["spent_usd"], 4), "committed_usd": round(p["committed_usd"], 4),
                     "runs_usd": round(p["runs_usd"], 4), "turns_usd": round(p["turns_usd"], 4), "slot_hours": round(p["slot_hours"], 2),
-                    "running": p["running"], "queued": p["queued"], "held": p["held"], "measure": board.measure(ledger, p["key"]) or None})
+                    "running": p["running"], "queued": p["queued"], "held": p["held"], "measure": board.measure(ledger, p["key"]) or None,
+                    "venture": p.get("venture") or None, "repos": repos.get(p["key"]) or None})
     out["org_kpis"], out["org_kpi_points"] = kpi.store_rows(ledger, _release())
     return out
 

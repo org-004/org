@@ -68,7 +68,8 @@ def tasks(ledger: Ledger, key: str) -> List[dict]:
     """The tasks of program `key`, in the order of their ids:
 
     {"id", "title", "status", "tier": "P0" | "P1" | "P2" | "", "after": [spec ids], "expect_usd", "expect_hours", "spent_usd",
-     "hours", "runs": [run ids], "result": a sentence or "", "draft": whether the desk holds its text}
+     "hours", "runs": [run ids], "result": a sentence or "", "draft": whether the desk holds its text,
+     "repos": the repositories its header names}
 
     `status` is `planned` (a draft that is not approved), `approved` (approved, no run yet),
     `queued`, `held` (queued and held: by the plan, a person, or the program's share), `running`,
@@ -91,7 +92,8 @@ def tasks(ledger: Ledger, key: str) -> List[dict]:
                 continue
         task = {"id": spec_id, "title": str(header.get("title") or (meta or {}).get("title") or spec_id), "status": "planned",
                 "tier": programs.tier_of(header), "after": after, "expect_usd": header.get("expect_usd"), "expect_hours": header.get("expect_hours"),
-                "spent_usd": None, "hours": None, "runs": [], "result": "", "draft": ledger.draft_path(spec_id).exists()}
+                "spent_usd": None, "hours": None, "runs": [], "result": "", "draft": ledger.draft_path(spec_id).exists(),
+                "repos": [str(r) for r in header.get("repos") or [] if isinstance(r, str)]}
         if meta:
             task["status"] = "approved"
             _add_runs(ledger, task)

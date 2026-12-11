@@ -8,13 +8,25 @@ page that can approve and stop.
 - **Where.** GitHub Pages, published from this directory by `.github/workflows/dashboard.yml` on
   every push to `main` that touches it.
 - **What it shows.** The budget cycles with what each cost (a click chooses one), then a view
-  chosen by tab, kept in the address (`#overview`, `#<program>`). Overview: the chosen cycle's
-  spend against each program's share, each program's KPIs as latest values, and runs that name no
-  program. A program's view: its spend in the cycle, a graph over time of each of its KPIs with
+  chosen by tab, kept in the address (`#overview`, `#<venture>`, `#<venture>/<program>`). Overview:
+  the chosen cycle's spend against each program's share, grouped by venture with each venture's
+  total, each program's KPIs as latest values under its venture, and runs that name no program. A
+  venture's view: whether it is active or paused, what its programs spent together, a tab for each
+  of its programs, and its programs' spend and KPIs. A program's view, under its venture's: its spend in the cycle, a graph over time of each of its KPIs with
   the KPI's description below it and its values as a table, its task graph (active chains, those
   with a task planned, queued, held or running, above finished ones) with its table, its runs and
   its manager's turns. It reads again once a minute.
-- **Tabs.** One a program `org program` lists, and the same for the overview's KPI cards: the `programs` list on the newest heartbeat (`org_heartbeat`, one value a pump pass) that has one. A removed program goes from them within a pass, with its rows kept: its spend line stays in the cycle's table as plain text. A database without the list shows every program any table names.
+- **Ventures.** A venture is a group of programs, the owner's division of the work above programs:
+  the `Venture` column of the table of shares (`directives/allocations.md`), carried on each
+  program's row of `org_programs`. The top-level tabs are Overview and one a venture; the active
+  ones come first. A venture whose programs all have a share of 0% is paused, and says so in its
+  tab and at the top of its page; a program at 0% inside an active venture is marked paused too. A
+  program with no venture is under "Other programs". An address from before ventures
+  (`#rover-cell`) opens the program in its venture. The footer links each venture's repositories:
+  those its programs' tasks name (`repos` on the same rows), none written into the page. A store
+  without the column (before `org upgrade` installs schema 5), or a table without ventures, shows
+  one tab a program, as before.
+- **Tabs.** One a program `org program` lists (within its venture's tab when there are ventures), and the same for the overview's KPI cards: the `programs` list on the newest heartbeat (`org_heartbeat`, one value a pump pass) that has one. A removed program goes from them within a pass, with its rows kept: its spend line stays in the cycle's table as plain text. A database without the list shows every program any table names.
 - **KPIs** are read from `org_kpis` (one row a KPI: program, name, unit, which way is better,
   description, series) and `org_kpi_points` (one row a value: when, series, value, run, note).
   Until those tables exist, or a program has no row there, its view says no KPI is computed. `org` writes both (org/kpi.py): projects' KPIs from the commands in their `kpi/kpis.json`, platform's from its ledger, one value a UTC day (`computed` "day", drawn as columns). A point that is a commit's shows its short sha in the tooltip and the table. A dashed series is a reference such as a floor: it is drawn flat across the chart at its latest value, and its earlier values are in the table only. A KPI of unit `%` is a share kept as a fraction from 0 to 1 and shown as a percentage, its axis ending at 100%; one of unit `of N` ends at N.
@@ -45,6 +57,10 @@ Without a browser on the machine, in a container that has Chromium:
 `org_kpis`, `org_kpi_points` when there are any) stands in for the database. A one-file preview may instead set `window.ORG_FIXTURE` to that object in an inline script
 before `app.js`; the published page's content security policy runs no inline script, so there it
 cannot be set. Do not commit a dump of the real tables.
+
+`tests/dash_fixture.py` writes an invented fixture with two ventures, one paused
+(`python3 tests/dash_fixture.py fixture.json`, `--no-ventures` for a store before them);
+`tests/test_dash_page.py` runs the page on it in node.
 
 ## Limits
 
