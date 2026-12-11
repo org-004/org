@@ -275,6 +275,13 @@ class Sync(StoreCase):
         self.assertIn("'4 platform', 0.15, 0.15,", sql)
         self.assertIn("'minutes to verified checks, now 20', 'solar-bay-cell', '[\"acme/api\", \"acme/web\"]'::jsonb, now()", sql)
 
+
+    def test_the_desk_s_own_repository_is_not_listed_for_the_public_page(self):
+        # The desk is private: a task may name it, but the page's footer would link a page strangers cannot open.
+        self.world()
+        write_text(self.ledger.desk / ".git" / "config", '[remote "origin"]\n\turl = https://x-access-token:t@github.com/Acme/API.git\n')
+        self.assertEqual(self.program_rows()["platform"]["repos"], ["acme/web"])
+
     def test_a_table_without_ventures_sends_rows_with_none_as_before(self):
         self.world()
         got = self.program_rows()

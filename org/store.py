@@ -262,6 +262,19 @@ def upsert_many_sql(table: str, found: List[dict]) -> List[str]:
 # ---------------------------------------------------------------- rows
 
 
+
+def _desk_repo(ledger) -> str:
+    """The desk's own repository (owner/name, lower case), read from its git config, or "". It is private:
+    the public page must not link it, though a program's tasks may name it."""
+    try:
+        text = (ledger.desk / ".git" / "config").read_text()
+    except OSError:
+        return ""
+    m = re.search(r'\[remote "origin"\][^\[]*?url\s*=\s*(\S+)', text)
+    if not m:
+        return ""
+    return re.sub(r"^.*github\.com[/:]|\.git$|/$", "", m.group(1)).lower()
+
 def rows(ledger: Ledger, t: Optional[float] = None) -> Dict[str, List[dict]]:
     """Every row of every table as the ledger has it now (the heartbeat is made by `sync`)."""
     from . import board, kpi, loop, manager, programs, status
@@ -286,12 +299,13 @@ def rows(ledger: Ledger, t: Optional[float] = None) -> Dict[str, List[dict]]:
             "transcript_path": up.get("path"), "transcript_at": up.get("at")})
     table = programs.load(ledger)
     repos: Dict[str, List[str]] = {}
+    desk_repo = _desk_repo(ledger)
     for p in table["programs"]:
         named: Dict[str, int] = {}
         for task in board.tasks(ledger, p["key"]):
             for repo in task["repos"]:
                 repo = re.sub(r"^https://github\.com/|\.git$|/$", "", repo.strip())
-                if REPO_RE.fullmatch(repo):
+                if REPO_RE.fullmatch(repo) and repo.lower() != desk_repo:
                     named[repo] = named.get(repo, 0) + 1
             out["org_tasks"].append({"spec_id": task["id"], "program": p["key"], "title": task["title"], "status": task["status"],
                                      "needs": task["after"], "expect_usd": task["expect_usd"], "expect_hours": task["expect_hours"],
