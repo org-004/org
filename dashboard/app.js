@@ -25,7 +25,8 @@ const TABLES = {
 // Tables a database made before them may not have yet: read as empty, not as an error.
 const OPTIONAL = new Set(["org_kpis", "org_kpi_points"]);
 
-const REPO = "https://github.com/org-004/solar-bay-assembly";
+// A repository the footer links, as the programs' rows name it: owner/name on GitHub.
+const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const state = { tab: decodeURIComponent(location.hash.slice(1)) || "overview", data: null, error: null, chosen: null, readAt: null, drawn: new Map() };
 
 // ---------------------------------------------------------------- small things
@@ -155,8 +156,7 @@ function tile(label, value, note, share) {
     share != null && el("div", { class: "meter" }, el("i", { style: "width:" + Math.min(100, 100 * share).toFixed(1) + "%" })));
 }
 
-function spendSection(c, programs) {
-  const tabs = new Set(programs.map((p) => p.key));
+function spendSection(c, programs, ventures) {
   const toShare = sum(c.programs, (p) => p.share_usd);
   const slotShare = sum(c.programs, (p) => p.share_slot_hours);
   const count = (s) => c.runs.filter((r) => r.state === s).length;
@@ -167,15 +167,31 @@ function spendSection(c, programs) {
     tile("Manager turns and reviews", usd(kind("turn") + kind("review")), c.turns.length + " turns"),
     tile("Chats with the owner", usd(kind("chat")), "only those held on the org's own machine"),
     slotShare > 0 && tile("Slot-hours", sum(c.programs, (p) => p.slot_hours).toFixed(1), "of " + slotShare.toFixed(0), sum(c.programs, (p) => p.slot_hours) / slotShare));
+  return el("section", null,
+    el("h2", null, "Spend, " + day(c.start) + " – " + day(c.end)),
+    tiles,
+    spendTable(c, programs, ventures, null));
+}
 
+/* The cycle's spend a program a row. With ventures, the rows are grouped under a row for each
+   venture with what its programs spent together; `only`, a venture, keeps its programs alone. A
+   program no longer current, and work that names no program, go under "Other programs". */
+function spendTable(c, programs, ventures, only) {
+  const current = new Map(programs.map((p) => [p.key, p]));
   const names = new Map(c.programs.map((p) => [p.program, p]));
   for (const x of [...c.runs, ...c.sessions]) if (!names.has(x.program || "")) names.set(x.program || "", null);
-  const rows = [...names.entries()].sort((a, b) => String((a[1] && a[1].name) || "~" + a[0]).localeCompare(String((b[1] && b[1].name) || "~" + b[0]))).map(([key, p]) => {
+  const spentOf = (key) => {
     const runsUsd = sum(c.runs.filter((r) => (r.program || "") === key), (r) => r.cost_usd);
     const sessionsUsd = sum(c.sessions.filter((s) => (s.program || "") === key), (s) => s.cost_usd);
-    const spent = runsUsd + sessionsUsd;
+    return { runsUsd, sessionsUsd, spent: runsUsd + sessionsUsd };
+  };
+  const entries = [...names.entries()].filter(([key]) => !only || only.programs.some((pr) => pr.key === key))
+    .sort((a, b) => String((a[1] && a[1].name) || "~" + a[0]).localeCompare(String((b[1] && b[1].name) || "~" + b[0])));
+  const row = ([key, p]) => {
+    const { runsUsd, sessionsUsd, spent } = spentOf(key);
+    const pr = current.get(key);
     return el("tr", null,
-      el("td", null, key ? (tabs.has(key) ? el("a", { href: "#" + key }, p ? p.name : key) : (p ? p.name : key)) : "(no program)"),
+      el("td", null, key ? (pr ? el("a", { href: addr(pr, ventures) }, p ? p.name : key) : (p ? p.name : key)) : "(no program)", pr && pr.paused && badge("paused")),
       el("td", { class: "num" }, p ? Math.round(100 * p.usd_share) + "% · " + usd(p.share_usd) : "—"),
       el("td", null, usd(spent) + (p && p.share_usd ? " · " + (100 * spent / p.share_usd).toFixed(1) + "% of its share" : ""),
         p && p.share_usd ? el("div", { class: "meter" }, el("i", { style: "width:" + Math.min(100, 100 * spent / p.share_usd).toFixed(1) + "%" })) : null),
@@ -184,15 +200,26 @@ function spendSection(c, programs) {
       el("td", { class: "num" }, p ? usd(Math.max(0, p.committed_usd - p.spent_usd)) : "—"),
       el("td", { class: "num" }, p ? Number(p.slot_hours).toFixed(1) + " of " + Number(p.share_slot_hours).toFixed(0) : "—"),
       el("td", { class: "num" }, p ? p.running + " · " + p.queued + " · " + p.held : "—"));
-  });
-  return el("section", null,
-    el("h2", null, "Spend, " + day(c.start) + " – " + day(c.end)),
-    tiles,
-    el("table", null,
+  };
+  let rows = entries.map(row);
+  if (ventures && !only) {
+    const ventureOf = (key) => { const v = ventures.find((x) => x.programs.some((pr) => pr.key === key)); return v ? v.key : OTHER; };
+    const groups = ventures.map((v) => ({ v, entries: [] }));
+    if (!groups.some((g) => g.v.key === OTHER)) groups.push({ v: { key: OTHER, name: "Other programs", programs: [] }, entries: [] });
+    for (const e of entries) groups.find((g) => g.v.key === ventureOf(e[0])).entries.push(e);
+    rows = groups.filter((g) => g.entries.length).flatMap((g) => {
+      const spent = sum(g.entries, (e) => spentOf(e[0]).spent), share = sum(g.entries, (e) => e[1] && e[1].share_usd);
+      return [el("tr", { class: "venture-row" }, el("td", { colspan: 8 },
+        g.v.key === OTHER ? el("b", null, g.v.name) : el("a", { href: "#" + g.v.key }, g.v.name), g.v.paused && badge("paused"),
+        el("span", { class: "muted" }, "  " + usd(spent) + " spent" + (share ? " of " + usd(share) + " to share, " + (100 * spent / share).toFixed(1) + "%" : "")))),
+        ...g.entries.map(row)];
+    });
+  }
+  return el("table", null,
       el("thead", null, el("tr", null, el("th", null, "Program"), el("th", { class: "num" }, "Share"), el("th", null, "Spent"),
         el("th", { class: "num" }, "Runs"), el("th", { class: "num" }, "Turns, reviews, chats"), el("th", { class: "num" }, "Committed, not yet spent"),
         el("th", { class: "num" }, "Slot-hours"), el("th", { class: "num" }, "Running · queued · held"))),
-      el("tbody", null, rows)));
+      el("tbody", null, rows));
 }
 
 // ---------------------------------------------------------------- KPIs
@@ -575,20 +602,78 @@ function programsOf(data) {
   for (const p of data.org_programs) if (!out.has(p.program) && (!current || current.includes(p.program))) out.set(p.program, { key: p.program, name: p.name || p.program, p });
   const named = current ? current : [...data.org_tasks, ...data.org_kpis].map((x) => x.program).filter(Boolean);
   for (const k of named) if (!out.has(k)) out.set(k, { key: k, name: k, p: null });
+  // Its venture and whether it is paused, from its newest row: a database before ventures has none.
+  for (const pr of out.values()) {
+    pr.venture = (pr.p && typeof pr.p.venture === "string" && pr.p.venture) || "";
+    pr.paused = !!pr.p && pr.p.usd_share != null && Number(pr.p.usd_share) === 0;
+  }
   return [...out.values()].sort((a, b) => String(a.name).localeCompare(String(b.name)));
 }
 
-function tabsBar(programs, tab) {
-  const items = [{ key: "overview", label: "Overview" }, ...programs.map((p) => ({ key: p.key, label: p.key }))];
-  return el("nav", { class: "tabs", "aria-label": "Views" },
-    items.map((it) => el("a", { href: "#" + it.key, class: "tab", "aria-current": it.key === tab ? "page" : null }, it.label)));
+/* The ventures, the owner's division of the work above programs (the Venture column of the
+   table of shares, on each program's row): null when no program has one, and the tabs are then
+   the programs, as before ventures. A program with none is under "Other programs". A venture
+   whose programs all have a share of 0% is paused; the active ones come first, and within a
+   venture its active programs. Its repositories are those its programs' tasks name. */
+const OTHER = "other-programs";
+function venturesOf(programs) {
+  if (!programs.some((pr) => pr.venture)) return null;
+  const out = new Map();
+  for (const pr of programs) {
+    const key = pr.venture || OTHER;
+    if (!out.has(key)) out.set(key, { key, name: pr.venture || "Other programs", programs: [] });
+    out.get(key).programs.push(pr);
+  }
+  for (const v of out.values()) {
+    v.paused = v.programs.every((pr) => pr.paused);
+    v.programs.sort((a, b) => a.paused - b.paused || String(a.name).localeCompare(String(b.name)));
+    v.repos = reposOf(v.programs);
+  }
+  return [...out.values()].sort((a, b) => a.paused - b.paused || (a.key === OTHER) - (b.key === OTHER) || a.name.localeCompare(b.name));
 }
 
-function kpiOverview(data, programs, c) {
-  const cards = programs.map((pr) => {
+function reposOf(programs) {
+  const out = [];
+  for (const pr of programs) for (const r of (pr.p && Array.isArray(pr.p.repos) ? pr.p.repos : [])) if (REPO_RE.test(String(r)) && !out.includes(r)) out.push(r);
+  return out;
+}
+
+// The address of a program's view: #<venture>/<program>, or #<program> when there are no ventures.
+const addr = (pr, ventures) => "#" + (ventures ? (pr.venture || OTHER) + "/" : "") + pr.key;
+
+/* What the address asks for: {} (Overview), {v} (a venture), {v, pr} (a program of a venture),
+   or {pr} without ventures. An address of a program alone (#rover-cell, from before ventures),
+   or of a venture the program is no longer in, opens the program in its venture. */
+function route(tab, programs, ventures) {
+  const find = (k) => programs.find((p) => p.key === k);
+  if (!ventures) { const pr = find(tab.split("/").pop()); return pr ? { pr } : {}; }
+  const [a, b] = tab.split("/");
+  const v = ventures.find((x) => x.key === a);
+  if (v && b) { const pr = v.programs.find((p) => p.key === b); if (pr) return { v, pr }; }
+  if (v && !b) return { v };
+  const pr = find(b || a);
+  return pr ? { v: ventures.find((x) => x.programs.includes(pr)), pr } : v ? { v } : {};
+}
+
+const badge = (text) => el("span", { class: "badge " + text.split(" ")[0] }, text);
+
+function tabsBar(items, label, cls) {
+  return el("nav", { class: cls, "aria-label": label },
+    items.map((it) => el("a", { href: it.href, class: "tab" + (it.paused ? " paused" : ""), "aria-current": it.current ? "page" : null }, it.label, it.paused && badge("paused"))));
+}
+
+function topTabs(programs, ventures, at) {
+  const items = [{ href: "#overview", label: "Overview", current: !at.v && !at.pr }];
+  if (ventures) for (const v of ventures) items.push({ href: "#" + v.key, label: v.name, paused: v.paused, current: at.v === v });
+  else for (const pr of programs) items.push({ href: "#" + pr.key, label: pr.key, paused: pr.paused, current: at.pr === pr });
+  return tabsBar(items, "Views", "tabs");
+}
+
+function kpiCards(data, programs, ventures) {
+  return el("div", { class: "kcards" }, programs.map((pr) => {
     const kpis = kpisOf(data, pr.key);
-    return el("a", { class: "kcard", href: "#" + pr.key },
-      el("div", { class: "kcard-name" }, pr.key),
+    return el("a", { class: "kcard", href: addr(pr, ventures) },
+      el("div", { class: "kcard-name" }, pr.key, pr.paused && badge("paused")),
       kpis.length ? kpis.map((k) => {
         const lt = latest(k);
         return el("div", { class: "kcard-row" },
@@ -596,9 +681,39 @@ function kpiOverview(data, programs, c) {
             el("div", { class: "note" }, lt ? (k.columns ? "on " + day(lt.last.t) : lt.moved ? "from " + fmt(lt.first.value, k.unit) : lt.last.run ? "run " + lt.last.run : "") : "no value yet")),
           sparkline(k));
       }) : el("div", { class: "note" }, "no KPI computed yet"));
-  });
-  return el("section", null, el("h2", null, "KPIs"), el("div", { class: "muted", style: "margin:-6px 0 10px" }, "Each program's latest values. Choose one for its graphs."),
-    el("div", { class: "kcards" }, cards));
+  }));
+}
+
+// Each program's latest KPI values; with ventures and no `only`, under a heading for each venture.
+function kpiOverview(data, programs, ventures, only) {
+  const body = ventures && !only
+    ? ventures.map((v) => el("div", { class: "kgroup" }, el("h3", null, el("a", { href: "#" + v.key }, v.name), v.paused && badge("paused")), kpiCards(data, v.programs, ventures)))
+    : kpiCards(data, only ? only.programs : programs, ventures);
+  return el("section", null, el("h2", null, "KPIs"), el("div", { class: "muted", style: "margin:-6px 0 10px" }, "Each program's latest values. Choose one for its graphs."), body);
+}
+
+const PAUSED_PROGRAM = "Paused: this program's share of the budget is 0%, so none of its work starts and its manager takes no turns. What it did stays here.";
+
+// The top of a venture's page: whether it is active, what its programs spent together, and a tab for each program.
+function ventureHead(c, v, at, ventures) {
+  const keys = new Set(v.programs.map((pr) => pr.key));
+  const rows = c.programs.filter((p) => keys.has(p.program));
+  const runs = c.runs.filter((r) => keys.has(r.program)), sessions = c.sessions.filter((s) => keys.has(s.program));
+  const runsUsd = sum(runs, (r) => r.cost_usd), sessionsUsd = sum(sessions, (s) => s.cost_usd), spent = runsUsd + sessionsUsd;
+  const share = sum(rows, (p) => p.share_usd);
+  const active = v.programs.filter((pr) => !pr.paused).length;
+  const items = [{ href: "#" + v.key, label: "All its programs", current: !at.pr }, ...v.programs.map((pr) => ({ href: addr(pr, ventures), label: pr.key, paused: pr.paused, current: at.pr === pr }))];
+  return el("section", { class: "venture-head" + (v.paused ? " is-paused" : "") },
+    el("h2", { class: "venture-title" }, v.name, " ", badge(v.paused ? "paused" : "active")),
+    el("p", { class: v.paused ? "venture-note paused" : "venture-note" }, v.paused
+      ? "Paused: every program of this venture has a share of 0%, so none of its work starts and its managers take no turns. What it did stays here."
+      : v.key === OTHER ? "Programs the table of shares puts in no venture." : "Active: " + active + " of its " + v.programs.length + " programs have a share of the budget."),
+    el("div", { class: "tiles" },
+      tile("Spent, " + day(c.start) + " – " + day(c.end), usd(spent), share ? (100 * spent / share).toFixed(1) + "% of its " + usd(share) + " share" : "no share in this cycle", share ? spent / share : null),
+      tile("Engineers' runs", usd(runsUsd), runs.length + " runs"),
+      tile("Manager turns and reviews", usd(sessionsUsd), c.turns.filter((t) => keys.has(t.program)).length + " turns"),
+      tile("Programs", String(v.programs.length), active + " active, " + (v.programs.length - active) + " paused")),
+    tabsBar(items, "Programs of " + v.name, "tabs subtabs"));
 }
 
 function programHead(c, pr) {
@@ -607,7 +722,8 @@ function programHead(c, pr) {
   const sessionsUsd = sum(c.sessions.filter((s) => s.program === pr.key), (s) => s.cost_usd);
   const spent = runsUsd + sessionsUsd;
   return el("section", null,
-    el("h2", null, pr.name + ", " + day(c.start) + " – " + day(c.end)),
+    el("h2", null, pr.name + ", " + day(c.start) + " – " + day(c.end), pr.paused && " ", pr.paused && badge("paused")),
+    pr.paused && el("p", { class: "venture-note paused" }, PAUSED_PROGRAM),
     el("div", { class: "tiles" },
       tile("Spent", usd(spent), p && p.share_usd ? (100 * spent / p.share_usd).toFixed(1) + "% of its " + usd(p.share_usd) + " share" : "no share recorded for this cycle", p && p.share_usd ? spent / p.share_usd : null),
       tile("Engineers' runs", usd(runsUsd), c.runs.filter((r) => r.program === pr.key).length + " runs"),
@@ -628,15 +744,23 @@ function header() {
   } else put(beat);
   put(who,
     state.readAt && el("span", { class: "muted" }, "read " + new Date(state.readAt).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })),
-    el("button", { onclick: refresh }, "Refresh"),
-    el("a", { href: REPO }, "solar-bay-assembly on GitHub"));
+    el("button", { onclick: refresh }, "Refresh"));
+}
+
+// The footer's links: each venture's repositories as its programs' rows name them, none written here.
+function footer(programs, ventures) {
+  const box = document.getElementById("repos");
+  if (!box) return;
+  const link = (r) => el("a", { href: "https://github.com/" + r }, r);
+  const groups = (ventures || [{ name: null, repos: reposOf(programs) }]).filter((v) => v.repos.length);
+  put(box, groups.length ? ["The work itself: ", ...groups.flatMap((v, i) => [i ? "; " : "", v.name ? v.name + ": " : "", ...v.repos.flatMap((r, j) => [j ? ", " : "", link(r)])]), "."] : null);
 }
 
 function render() {
   header();
   const main = document.getElementById("main");
-  if (!FIXTURE && !CONFIG.url) return main.replaceChildren(el("section", null, el("p", { class: "warn" }, "config.js did not load. Reload the page.")));
-  if (state.error) return main.replaceChildren(el("section", null, el("p", { class: "warn" }, "Could not read: " + state.error), el("button", { onclick: refresh }, "Try again")));
+  if (!FIXTURE && !CONFIG.url) return main.replaceChildren(el("section", null, el("p", { class: "warn" }, "The page's settings did not load. Reload the page.")));
+  if (state.error) return main.replaceChildren(el("section", null, el("p", { class: "warn" }, "Could not read the database: " + state.error), el("button", { onclick: refresh }, "Try again")));
   if (!state.data) return main.replaceChildren(el("p", { class: "muted" }, "Reading…"));
   const data = state.data;
   if (!Object.keys(TABLES).some((t) => data[t].length)) {
@@ -647,11 +771,15 @@ function render() {
   const chosen = list.find((c) => c.i === state.chosen) || list.find((c) => c.current) || list[0];
   chosen.all = list;
   const programs = programsOf(data);
-  const tab = programs.some((p) => p.key === state.tab) ? state.tab : "overview";
-  const body = tab === "overview"
-    ? [spendSection(chosen, programs), kpiOverview(data, programs, chosen), chosen.runs.some((r) => !r.program) && runsSection(chosen, "")]
-    : [programHead(chosen, programs.find((p) => p.key === tab)), kpiSection(data, tab, chosen), graphsSection(chosen, data, tab), runsSection(chosen, tab), turnsSection(chosen, tab)];
-  main.replaceChildren(cyclesSection(list, chosen), tabsBar(programs, tab), ...body.filter(Boolean));
+  const ventures = venturesOf(programs);
+  const at = route(state.tab, programs, ventures);
+  footer(programs, ventures);
+  const program = (pr) => [programHead(chosen, pr), kpiSection(data, pr.key, chosen), graphsSection(chosen, data, pr.key), runsSection(chosen, pr.key), turnsSection(chosen, pr.key)];
+  const body = at.pr && at.v ? [ventureHead(chosen, at.v, at, ventures), ...program(at.pr)]
+    : at.pr ? program(at.pr)
+    : at.v ? [ventureHead(chosen, at.v, at, ventures), el("section", null, el("h2", null, "Spend of its programs, " + day(chosen.start) + " – " + day(chosen.end)), spendTable(chosen, programs, ventures, at.v)), kpiOverview(data, programs, ventures, at.v)]
+    : [spendSection(chosen, programs, ventures), kpiOverview(data, programs, ventures, null), chosen.runs.some((r) => !r.program) && runsSection(chosen, "")];
+  main.replaceChildren(cyclesSection(list, chosen), topTabs(programs, ventures, at), ...body.filter(Boolean));
   fill(main);
 }
 
