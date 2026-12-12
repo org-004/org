@@ -150,25 +150,8 @@ for c in json.load(sys.stdin):
     if c.get("name") == sys.argv[1]: print(c.get("status") or "?")' "$1"; }
 exists() { [ -n "$(status_of "$1")" ]; }
 build_template() {
-  local name="$1" facts failed
-  say "template: building $name (a few minutes)"
-  inc init -q images:debian/13 "$name" -c security.nesting=true
-  # Its network card: a port the other engineers' containers cannot reach, and an address it cannot change.
-  inc config device override "$name" eth0 security.port_isolation=true security.ipv4_filtering=true >/dev/null
-  inc start -q "$name"
-  incus exec "$name" -T -- sh -c 'for i in $(seq 1 60); do ip -4 -o addr show scope global 2>/dev/null | grep -q inet && exit 0; sleep 0.5; done; exit 1' </dev/null \
-    || die "template: $name got no network address"
-  facts=$( { [ -z "$template_env" ] || printf '%s\n' "$template_env"; cat "$rel/incus/bootstrap.sh"; } | incus exec "$name" -T -- sh -s) \
-    || die "template: the bootstrap did not finish in $name"
-  inc stop -q "$name"
-  missing=$(printf '%s\n' "$facts" | sed -n 's/^missing=//p')
-  [ -z "$missing" ] || die "template: $name is missing $missing"
-  # A package or command the installation named that did not finish: a template without it is not used.
-  failed=$(printf '%s\n' "$facts" | sed -n 's/^failed=/  /p')
-  [ -z "$failed" ] || die "template: $name is not used: these from machines.incus.template did not finish:
-$failed"
-  [ "$(printf '%s\n' "$facts" | sed -n 's/^login=//p')" = no ] || die "template: $name has a login in it; a template must be blank"
-  say "template: $name ready ($(printf '%s\n' "$facts" | sed -n 's/^claude=//p'); docker $(printf '%s\n' "$facts" | sed -n 's/^docker=//p'))"
+  # incus/template.sh is how a template is made; `org box` builds its own with it too.
+  ORG_TEMPLATE_ENV="$template_env" bash "$rel/incus/template.sh" "$1" || exit 1
 }
 # Every other node of machines.incus.nodes (a `remote`) takes its engineers from a copy of this
 # machine's template, under the same name. Each node that answers gets one now; a node that does

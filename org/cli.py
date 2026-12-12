@@ -18,6 +18,7 @@
     org ls|cat|diff <run> [path]   look at the files on a run's machine, read-only
     org exec <run> -- <command>    run a command on a run's machine
     org view <run> <port>          a link to a web server the engineer is running (dash.view)
+    org box run -- <command>       build or test in a container: this directory mounted, the build cache connected
     org pool                       how many engineers may run at once, and what is queued
     org program                    each program's share of the budget window against what it used
     org board                      write each program's graph.md and scoreboard.md into the desk now
@@ -977,6 +978,12 @@ def cmd_node(args) -> int:
     return 0
 
 
+def cmd_box(args) -> int:
+    from . import box
+
+    return box.main(args, Ledger(args.home).config())
+
+
 def cmd_config(args) -> int:
     """Read or change config.json by dotted key. Values are JSON; a bare word is taken as a string."""
     from .util import write_json
@@ -1407,6 +1414,15 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("time")
     a.add_argument("--within", type=float, default=120.0, help="seconds either side of TIME (default 120)")
     a.set_defaults(fn=cmd_budget)
+
+    s = sub.add_parser("box", help="a container to build and test in: this directory mounted, the build cache connected")
+    ss = s.add_subparsers(dest="action", required=True)
+    a = ss.add_parser("run", help="run a command in this directory's box, making the box first: org box run -- bazel test //...")
+    a.add_argument("--memory", default="6GiB", help="the memory limit a new box is given (default 6GiB; `none` for no limit)")
+    a.add_argument("command", nargs=argparse.REMAINDER, help="after --, the command")
+    ss.add_parser("ls", help="the boxes and their templates on this machine")
+    ss.add_parser("rm", help="delete this directory's box; the next run makes a new one")
+    s.set_defaults(fn=cmd_box)
 
     s = sub.add_parser("config", help="read or change config.json")
     ss = s.add_subparsers(dest="action", required=True)

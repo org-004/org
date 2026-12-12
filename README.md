@@ -801,6 +801,42 @@ org up --rebuild-template
 `incus/template_env.py` turns the setting into shell lines that `org up` writes above
 `incus/bootstrap.sh`; `tests/test_template_tools.py` holds this example to the README.
 
+## The build box
+
+Someone working on the machine itself, not through a run, builds and tests in a container too,
+so that what passes there is what passes for an engineer. From a git working tree:
+
+```sh
+org box run -- bazel test //...     # in this tree's box, made first if there is none
+org box ls                          # the boxes and their templates
+org box rm                          # delete this tree's box; the next run makes a new one
+```
+
+`org box run` (`org/box.py`) does for that tree what dispatch does for a run, with the same
+code and without a run, a ledger entry or a token:
+
+- **The template** is built by `incus/template.sh`, which `org up` builds the engineers' with:
+  `incus/bootstrap.sh` and the tools named in `incus/template.json`, a file of the shape of
+  `machines.incus.template` ([Tools in the template](#tools-in-the-template)). It is named
+  `org-box-<hash of those three files>` and built at the first run that finds none, a few
+  minutes once. A change to any of the files is a new template; an earlier one is deleted by
+  hand (`org box ls` names it).
+- **The box** is a copy of it, `box-<tree>-<hash of its path>`, one per working tree, with
+  `--memory` (6GiB unless given, `none` for no limit) as its `limits.memory`. It is kept
+  between commands, so Bazel's server and output tree are there for the next one.
+- **The build cache** is offered at every command as dispatch offers it
+  ([The build cache](#the-build-cache)): reached, `/etc/bazel.bazelrc` points at it.
+- **The command** runs in the delegated session a runner is started in, in the directory it
+  was given in, with this terminal's input and output, and its exit status is `org box run`'s.
+
+What a box has that an engineer's container must never have is a directory of this machine:
+the working tree is mounted at its own path, and so is the repository's `.git` when the tree
+is a linked worktree. The user who made the box is its root (`raw.idmap`), so what a build
+writes in the tree belongs to that user. Incus maps a user only where root has allowed it,
+once per machine: `root:<uid>:1` in `/etc/subuid` and `root:<gid>:1` in `/etc/subgid`;
+without them `org box run` says so and makes nothing. A box holds no token, and its name
+never starts with the engineers' prefix, so no run is ever asked to delete one.
+
 ## Running the installation
 
 ```sh
@@ -1102,6 +1138,7 @@ org notify test                 send one test message to notify.url
 org loop status|pause [reason]|resume                    the manager's loop
 org audit --dry-run             the spend audit's message for the last closed budget window
 org machine ls | rm <run>       org pool                   org pump
+org box run -- <cmd> | ls | rm  a container to build and test in, for this working tree
 org program [--json]            each program's share of the budget window against what it used
 org budget reset|unreset TIME  record (or remove) an early reset of the weekly limit at TIME
                                 (epoch seconds, or ISO such as 2026-12-09T18:40:13-08:00)

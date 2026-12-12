@@ -1,0 +1,22 @@
+{
+  "packages": [
+    "clang-tidy-18",
+    "xvfb",
+    "libgl1",
+    "libglx-mesa0",
+    "libgl1-mesa-dri",
+    "libxrandr2",
+    "libxinerama1",
+    "libxcursor1",
+    "libxi6",
+    "libxext6",
+    "ffmpeg",
+    "mesa-utils"
+  ],
+  "setup": [
+    "curl -fsSL -o /usr/local/bin/bazel https://github.com/bazelbuild/bazelisk/releases/latest/download/bazelisk-linux-$(dpkg --print-architecture) && chmod 755 /usr/local/bin/bazel",
+    "cd /tmp && rm -rf sba-seed && git clone -q --depth 1 https://github.com/org-004/solar-bay-assembly sba-seed",
+    "cd /tmp/sba-seed && HOME=/root BAZELISK_HOME=/root/.cache/bazelisk bazel --output_user_root=/root/.cache/bazel/_bazel_root fetch //... && bazel --output_user_root=/root/.cache/bazel/_bazel_root clean --expunge && bazel --output_user_root=/root/.cache/bazel/_bazel_root shutdown",
+    "rm -rf /tmp/sba-seed"
+  ]
+}
