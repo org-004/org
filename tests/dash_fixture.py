@@ -105,6 +105,20 @@ def make(now: float = None) -> dict:
         for i, v in enumerate(values):
             out["org_kpi_points"].append({"program": prog, "kpi": kpi, "series": "", "at": iso(now - (back - 0.5 * i) * DAY), "value": v,
                                           "run": None, "commit": hashlib.sha1(("%s %s %d" % (prog, kpi, i)).encode()).hexdigest(), "note": None})
+    # Platform-health's own figures, computed from the ledger one a UTC day (org/health.py), two series for some.
+    day0 = (int(now) // 86400) * 86400
+    for ord_, (kpi, name, unit, series, rows) in enumerate([
+            ("not_done", "Runs that did not end done", "runs", [("not_done", "Failed or partial"), ("stopped", "Stopped")], [(3, 1), (0, 0), (2, 1)]),
+            ("memory_kills", "Processes killed for memory", "kills", [("oom", "Container (cgroup OOM)"), ("memwatch", "Node watcher (memwatch)")], [(5, 5), (0, 0), (1, 0)]),
+            ("forecast_usd", "Dollars spent over forecast", "x", [("median", "Median"), ("worst", "Worst")], [(0.6, 1.4), (0.4, 0.9), (0.5, 2.5)]),
+            ("idle_slot_hours", "Slot-hours idle while budget remained", "h", [], [(6.5,), (0.0,), (11.25,)])]):
+        out["org_kpis"].append({"program": "platform-health", "kpi": kpi, "ord": 100 + ord_, "tier": "P1", "name": name, "unit": unit, "better": "lower",
+                                "description": "Made up for the fixture.", "series": [{"id": i, "name": n} for i, n in series] or [{"id": "", "name": name}],
+                                "computed": "day", "project": "ledger"})
+        for d, vals in enumerate(rows):
+            for (sid, _), v in zip(series or [("", "")], vals):
+                out["org_kpi_points"].append({"program": "platform-health", "kpi": kpi, "series": sid, "at": iso(day0 + (d - 3) * 86400), "value": v,
+                                              "run": None, "commit": "2026-12-%02d" % (d + 1), "note": "Made up for the fixture."})
     # The store reads newest first.
     out["org_programs"].sort(key=lambda p: p["window_start"], reverse=True)
     out["org_runs"].sort(key=lambda r: r["created_at"], reverse=True)

@@ -773,7 +773,7 @@ def cmd_kpi(args) -> int:
     if args.json:
         print(json.dumps(rows, indent=2, sort_keys=True))
         return 0
-    if not rows:
+    if not rows and not kpi.ledger_latest(ledger):
         print("No KPI: no project's main has a %s yet, or the store is off." % kpi.MANIFEST)
         return 0
     t = now()
@@ -783,6 +783,8 @@ def cmd_kpi(args) -> int:
                                                       fmt_dur(t - r["measured_at"])) if r["commit"] else "never measured")
         print("%-12s %-10s %-24s %s %s; %s%s" % (r["project"], r["program"], r["kpi"], values, r["unit"], where,
                                                   "; %d waiting" % r["pending"] if r["pending"] else ""))
+    for r in kpi.ledger_latest(ledger):
+        print("%-12s %-15s %-16s %s; computed from the ledger, day %s" % (r["project"], r["program"], r["kpi"], r["values"], r["day"]))
     oldest = kpi.oldest_wait(ledger, t)
     if oldest:
         print("Oldest measurement waiting: %s of %s, for %s (kpi.max_wait_s %s: a long one that has waited longer takes the next free slot)"
