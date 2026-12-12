@@ -33,6 +33,9 @@ if os.path.exists(os.path.join(tree, "src", "FAIL")):
 if os.path.exists(os.path.join(tree, "src", "BAD")):
     print("this is not json")
     print(json.dumps({"kpi": what, "series": "nope", "value": 1}))
+if what == "daily":
+    print(json.dumps({"kpi": what, "series": "total", "value": 7, "note": "read", "commit": open(os.path.join(tree, "counted")).read().strip()}))
+    sys.exit(0)
 if what == "slow":
     import time
     open(os.path.expanduser("~/slow-started"), "w").close()
@@ -558,6 +561,49 @@ class Backfill(KpiCase):
         kpi.step(self.ledger, self.log, t=time.time() + 2 * 3600, wait=True)
         self.assertTrue(any("backfill stopped at its time limit; 1 measurement(s) left unmeasured" in m for m in self.said), self.said)
         self.assertIsNone(kpi.load_state(self.ledger)["job"])
+
+
+class ByInterval(KpiCase):
+    def test_a_kpi_with_a_least_interval_reads_at_the_newest_main_by_the_clock_and_keeps_the_value_under_its_own_commit(self):
+        self.write("counted", self.c0 + "\n")
+        m = json.loads(manifest())
+        m["kpis"].append({"program": "widgets", "id": "daily", "name": "Daily", "unit": "n", "better": "lower", "tier": "P0",
+                          "description": "A figure read.", "series": [{"id": "total", "name": "Total"}],
+                          "command": ["python3", "kpi/count.py", "daily"], "paths": [], "least_interval_s": 3600, "timeout_s": 60})
+        self.write("kpi/kpis.json", json.dumps(m))
+        c1 = self.commit("counted file and manifest")
+        t0 = time.time()
+        self.drive(t=t0)
+        points = kpi.load_points(self.ledger)
+        key = kpi.point_key("acme", self.c0, "daily")
+        self.assertEqual([k for k in points if k.endswith("|daily")], [key], "kept under the counted commit, not the newest one")
+        self.assertEqual(points[key]["values"], [{"series": "total", "value": 7.0, "note": "read"}])
+        self.assertEqual(points[key]["definition_commit"], c1)
+        self.assertEqual(len(self.measuring(c1)), 1)  # one job, the three KPIs
+        # Nothing is due before the interval, nor by a commit that touches nothing of it.
+        self.write("src/b.py", "x\n")
+        c2 = self.commit("src")
+        self.drive(t=self.last_t + 600)
+        self.assertEqual([m for m in self.said if "daily" in m and "due" in m], [m for m in self.said if "daily" in m and c1[:7] in m and "due" in m])
+        self.assertFalse(any("daily" in m and c2[:7] in m and "due" in m for m in self.said))
+        # After it: read again at the newest main, the same row replaced.
+        first = points[key]["measured_at"]
+        self.drive(t=self.last_t + 3700)
+        points = kpi.load_points(self.ledger)
+        self.assertEqual([k for k in points if k.endswith("|daily")], [key])
+        self.assertGreater(points[key]["measured_at"], first)
+        self.assertEqual(len(self.measuring(c2)), 2)  # lines by the commit, daily by the clock
+        rows = [r for r in store.rows(self.ledger)["org_kpi_points"] if r["kpi"] == "daily"]
+        self.assertEqual([(r["commit"], r["value"]) for r in rows], [(self.c0, 7.0)])
+
+    def test_the_interval_must_be_a_number_and_a_commit_a_full_id(self):
+        good = json.loads(manifest())["kpis"][0]
+        self.assertEqual(kpi.parse_manifest(json.dumps({"kpis": [dict(good, least_interval_s="daily")]}))[0], [])
+        self.assertEqual(kpi.parse_manifest(json.dumps({"kpis": [dict(good, least_interval_s=60)]}))[0][0]["least_interval_s"], 60.0)
+        k = {"id": "lines", "series": [{"id": "total"}]}
+        self.assertEqual(kpi.parse_lines('{"kpi":"lines","series":"total","value":1,"commit":"abc"}', k)[0], [])
+        sha = "a" * 40
+        self.assertEqual(kpi.parse_lines('{"kpi":"lines","series":"total","value":1,"commit":"%s"}' % sha, k)[0][0]["commit"], sha)
 
 
 class Pure(unittest.TestCase):

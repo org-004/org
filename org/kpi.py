@@ -63,6 +63,11 @@ What this module does with it, as a step of the pump (`step`, guarded at the end
   lines      each printed line is checked: a JSON object, `kpi` the one measured, `series` one of
              its series (or "" when it has none), `value` a finite number, `note` text if there.
              A line that is not is refused, logged, and kept out; the good lines stand.
+  interval   a KPI with `least_interval_s` is not due at commits: at the newest `main`, once that many seconds have
+             passed since its last measurement (its `paths` are ignored), for a figure made elsewhere that the
+             command only reads (a count a scheduled CI run makes; it must be cheap). Its lines may carry
+             `"commit"`, the full commit of `main` the value is of: the point is kept under that commit, at its
+             time, so a figure read twice is one row, and the pump's commit is only where the command ran.
   keeping    the values of one commit and KPI replace whatever was kept for them before
              (`<ledger>/kpi/points.json`, keyed by project, commit and KPI), so measuring a commit
              twice leaves one set of rows. `store.rows` turns them into the tables' rows.
@@ -103,6 +108,7 @@ from .ledger import Ledger
 from .util import now, read_json, write_json
 
 MANIFEST = "kpi/kpis.json"
+FULL_SHA = re.compile(r"[0-9a-f]{40}")
 DEFAULTS = {"enabled": True, "every_s": 300, "cheap_s": 900, "max_wait_s": 21600, "node": None, "branch": "main",
             "clone_url": "https://github.com/{repo}.git", "backfill_hours": 6.0,
             "api_url": "https://api.github.com/repos/{repo}"}  # "" turns the lookup of a repository's canonical name off
@@ -215,7 +221,8 @@ def parse_manifest(text: str) -> Tuple[List[dict], List[str]]:
         out.append({"program": k["program"], "id": k["id"], "name": str(k.get("name") or k["id"]), "unit": str(k.get("unit") or ""),
                     "better": k.get("better") if k.get("better") in ("higher", "lower") else None, "tier": str(k.get("tier") or ""),
                     "description": str(k.get("description") or ""), "series": series, "command": [str(a) for a in k["command"]],
-                    "paths": [str(p) for p in k["paths"]], "timeout_s": float(k["timeout_s"]), "ord": i})
+                    "paths": [str(p) for p in k["paths"]], "timeout_s": float(k["timeout_s"]), "ord": i,
+                    **({"least_interval_s": float(k["least_interval_s"])} if k.get("least_interval_s") else {})})
     return out, problems
 
 
@@ -234,6 +241,9 @@ def _kpi_problem(k) -> Optional[str]:
     t = k.get("timeout_s")
     if isinstance(t, bool) or not isinstance(t, (int, float)) or not (0 < t < 7 * 86400):
         return "%s: timeout_s must be a number of seconds" % k["id"]
+    li = k.get("least_interval_s")
+    if li is not None and (isinstance(li, bool) or not isinstance(li, (int, float)) or not (0 < li < 365 * 86400)):
+        return "%s: least_interval_s must be a number of seconds" % k["id"]
     series = k.get("series", [])
     if not isinstance(series, list) or not all(isinstance(s, dict) and isinstance(s.get("id"), str) for s in series):
         return "%s: series must be a list of {id, name}" % k["id"]
@@ -243,6 +253,8 @@ def _kpi_problem(k) -> Optional[str]:
 
 
 def touches(kpi: dict, changed: List[str]) -> bool:
+    if kpi.get("least_interval_s"):
+        return False  # due by the clock, not by a commit
     """Whether a commit that changed these files can change this KPI's value: it changed the
     manifest, or one of the KPI's paths, something under one, or something one matches."""
     for f in changed:
@@ -289,8 +301,12 @@ def parse_lines(text: str, kpi: dict) -> Tuple[List[dict], List[str]]:
                 why = "value %r is not a finite number" % (value,)
             elif note is not None and not isinstance(note, str):
                 why = "note is not text"
+            elif obj.get("commit") is not None and not (isinstance(obj["commit"], str) and FULL_SHA.fullmatch(obj["commit"])):
+                why = "commit is not a full commit id"
             else:
                 got[series] = {"series": series, "value": float(value), "note": note[:500] if note else None}
+                if obj.get("commit"):
+                    got[series]["commit"] = obj["commit"]
         if why:
             refused.append("line %d: %s: %s" % (n, why, line[:120]))
     return list(got.values()), refused
@@ -436,7 +452,7 @@ def scan(ledger: Ledger, st: dict, project: str, repo: str, log, t: float) -> Li
     rec = _repo_rec(st, project, repo)
     rec["checked_at"] = t
     if rec.get("head") == head:
-        return []
+        return _by_interval(st, rec, head, mirror, t, log)
     text = manifest_at(mirror, head)
     kpis, problems = parse_manifest(text) if text is not None else ([], [])
     for why in problems:
@@ -457,7 +473,24 @@ def scan(ledger: Ledger, st: dict, project: str, repo: str, log, t: float) -> Li
                 rec["pending"].append({"commit": c, "kpi": kid, "at": at, "tries": 0, "added_at": t, "wait_from": t, "seq": _seq(st)})
         added.append((c, due))
     _supersede(rec, float(cfg["cheap_s"]), log)
-    return added
+    return added + _by_interval(st, rec, head, mirror, t, log)
+
+
+def _by_interval(st: dict, rec: dict, head: str, mirror: Path, t: float, log) -> List[Tuple[str, List[str]]]:
+    """Add the newest `main` for each KPI with a `least_interval_s` whose last measurement is older
+    than that and that has nothing waiting; a measurement that failed twice counts as one."""
+    due = []
+    for k in rec.get("kpis") or []:
+        every = k.get("least_interval_s")
+        if not every or any(p["kpi"] == k["id"] for p in rec["pending"]):
+            continue
+        last = (rec.get("ran") or {}).get(k["id"])
+        if last is not None and 0 <= t - float(last) < float(every):
+            continue
+        rec["pending"].append({"commit": head, "kpi": k["id"], "at": commit_time(mirror, head), "tries": 0, "added_at": t,
+                               "wait_from": t, "seq": _seq(st)})
+        due.append(k["id"])
+    return [(head, due)] if due else []
 
 
 def _seq(st: dict) -> int:
@@ -964,9 +997,15 @@ def record(ledger: Ledger, st: dict, job: dict, got: dict, timed_out: bool, log,
             values, refused = parse_lines(one.get("out") or "", kpi)
             for r in refused:
                 log("kpi: %s: %s at %s: refused %s" % (rec["project"], kid, job["commit"][:7], r))
-            points[point_key(rec["project"], job["commit"], kid)] = {
-                "project": rec["project"], "repo": rec["repo"], "program": kpi["program"], "kpi": kid, "commit": job["commit"],
-                "at": at, "definition_commit": job["definition"], "measured_at": t, "values": values, "refused": len(refused)}
+            by_commit: Dict[str, list] = {}
+            for v in values:
+                by_commit.setdefault(v.pop("commit", None) or job["commit"], []).append(v)
+            for c in by_commit or {job["commit"]: []}:
+                points[point_key(rec["project"], c, kid)] = {
+                    "project": rec["project"], "repo": rec["repo"], "program": kpi["program"], "kpi": kid, "commit": c,
+                    "at": at if c == job["commit"] else (commit_time(mirror, c) or at), "definition_commit": job["definition"],
+                    "measured_at": t, "values": by_commit.get(c, []), "refused": len(refused)}
+            rec.setdefault("ran", {})[kid] = t
             rec["pending"] = [p for p in rec["pending"] if not (p["commit"] == job["commit"] and p["kpi"] == kid)]
             rec["failed"].pop("%s %s" % (job["commit"], kid), None)
             rec["last_ok_at"] = t
@@ -974,6 +1013,7 @@ def record(ledger: Ledger, st: dict, job: dict, got: dict, timed_out: bool, log,
                                             ", ".join("%s=%g" % (v["series"] or "value", v["value"]) for v in values) or "no value"))
             continue
         why = why or "no longer in the manifest"
+        rec.setdefault("ran", {})[kid] = t
         rec["last_fail"] = {"at": t, "what": "%s at %s: %s" % (kid, job["commit"][:7], why[:300])}
         left = []
         for p in rec["pending"]:
