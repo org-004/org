@@ -1392,6 +1392,20 @@ token in it. The JSON lines printed (`{"kpi", "series", "value"[, "note"]}`) bec
   gap with no run executing, and dollars per run ended `done`; each row's description says what it
   leaves out. `org doctor` has a row per project: the last success and the last failure.
 
+### The build cache kept warm
+
+`cache_warm.repos` (default `{}`: off) maps a repository to a command that org runs at each new commit
+of its `main` on every machine of the pool, in a container from the engineers' template with that
+machine's build cache offered, so the first engineer after a new `main` pays only for their own change:
+
+    org config set cache_warm.repos '{"org-004/solar-bay-cell": ["tools/check.sh", "--all", "--", "--config=agent"]}'
+    org config set cache_warm.timeout_s 1200      # a warm is ended here (default 1200)
+
+It uses only slots no queued run or KPI job could take, never starts a stopped worker, does not keep a
+worker from its idle stop, and is stopped when a run needs its slot. `org pool` shows each machine's last
+warm (commit, time, seconds, exit code). A failed warm is recorded once for the commit and not retried.
+See `docs/design.md`, "The build cache kept warm with the newest `main`".
+
 ## The dashboard
 
 There are two. `dashboard/` is a static page for the internet, published by GitHub Pages, that

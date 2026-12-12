@@ -344,23 +344,24 @@ def _git_env() -> dict:
     return dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="true")
 
 
-def _fetch_argv(ledger: Ledger, repo: str, branch: str) -> List[str]:
-    path = mirror_path(ledger, repo)
+def _fetch_argv(ledger: Ledger, repo: str, branch: str, mirror: Optional[Path] = None) -> List[str]:
+    path = mirror or mirror_path(ledger, repo)
     url = clone_url(ledger.config(), repo)
     if not (path / "HEAD").exists():
         return ["git", "clone", "--bare", "--quiet", url, str(path)]
     return ["git", "-C", str(path), "fetch", "--quiet", "--force", url, "+refs/heads/%s:refs/heads/%s" % (branch, branch)]
 
 
-def fetch(ledger: Ledger, repo: str, branch: str, wait: bool = False) -> Optional[str]:
+def fetch(ledger: Ledger, repo: str, branch: str, wait: bool = False, mirror: Optional[Path] = None) -> Optional[str]:
     """Bring the mirror of `repo` up to its remote. Without `wait`, starts a fetch and returns
-    "running" until it has ended; then "ok", or what went wrong."""
-    key = repo
+    "running" until it has ended; then "ok", or what went wrong. `mirror` names another mirror
+    (the cache warm keeps its own, org/warm.py): its fetch is its own, whatever this one is doing."""
+    key = repo if mirror is None else "%s %s" % (repo, mirror)
     held = _fetching.get(key)
     if held is None:
-        mirror_path(ledger, repo).parent.mkdir(parents=True, exist_ok=True)
+        (mirror or mirror_path(ledger, repo)).parent.mkdir(parents=True, exist_ok=True)
         try:
-            proc = subprocess.Popen(_fetch_argv(ledger, repo, branch), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            proc = subprocess.Popen(_fetch_argv(ledger, repo, branch, mirror), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                                     stdin=subprocess.DEVNULL, env=_git_env())
         except OSError as e:
             return "git could not start: %s" % e
@@ -1359,6 +1360,12 @@ def store_rows(ledger: Ledger, release: str) -> Tuple[List[dict], List[dict]]:
     for k in h_kpis:
         kpis[(k["program"], k["kpi"])] = k
     out_points += h_points
+    from . import warm
+
+    w_kpis, w_points = warm.store_rows(ledger, release)  # platform-health's local_check_s, from the cache warm
+    for k in w_kpis:
+        kpis[(k["program"], k["kpi"])] = k
+    out_points += w_points
     kept = read_json(platform_path(ledger), {}) or {}
     if not kept:
         return list(kpis.values()), out_points  # platform's figures are worked out by the KPI step, which runs with the store

@@ -29,7 +29,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from . import backends, budget, graph, hostcap, kpi, loop, programs, secrets, sync, telemetry
+from . import backends, budget, graph, hostcap, kpi, loop, programs, secrets, sync, telemetry, warm
 from .backends import BackendError, for_machine
 from .ledger import Ledger
 from .runner import TERMINAL_STATES
@@ -83,6 +83,9 @@ def node_load(ledger: Ledger) -> Dict[Tuple[str, str], int]:
     # A KPI job (org/kpi.py) holds a slot of its node as an engineer does.
     for key, n in kpi.held(ledger).items():
         load[key] = load.get(key, 0) + n
+    # So does a cache warm (org/warm.py), which is stopped for a queued run rather than made to wait for.
+    for key, n in warm.held(ledger).items():
+        load[key] = load.get(key, 0) + n
     return load
 
 
@@ -114,10 +117,12 @@ def place(ledger: Ledger, machine: dict) -> Optional[str]:
 def pool(ledger: Ledger) -> List[dict]:
     """Every node that has slots, with what is using them, for status."""
     cfg, load, out, held = ledger.config(), node_load(ledger), [], kpi.reserved(ledger)
+    warming = warm.view(ledger)
     for kind, backend in sorted(backends.load(cfg).items()):
         for node, entry in sorted(backend.nodes(cfg).items()):
             out.append({"kind": kind, "node": node, "host": entry.get("host"), "slots": int(entry["slots"]),
-                        "used": load.get((kind, node), 0), **({"kpi_held": 1} if held.get((kind, node)) else {})})
+                        "used": load.get((kind, node), 0), **({"kpi_held": 1} if held.get((kind, node)) else {}),
+                        **({"warm": warming[node]} if kind == "incus" and node in warming else {})})
     return out
 
 
@@ -604,6 +609,8 @@ def active(ledger: Ledger) -> List[str]:
 def power_tick(ledger: Ledger, log=lambda message: None) -> None:
     """Stop the nodes that have held no run for long enough (org/power.py)."""
     cfg, load = ledger.config(), node_load(ledger)
+    for key, n in warm.held(ledger).items():  # a cache warm is not work that keeps a worker up
+        load[key] = load.get(key, 0) - n
     for kind, backend in sorted(backends.load(cfg).items()):
         backend.power_tick(ledger, cfg, {n: c for (k, n), c in load.items() if k == kind}, log)
 
@@ -631,6 +638,8 @@ def pump(ledger: Ledger, log=lambda message: None) -> List[str]:
     # A free slot is offered first to the program that has used the least of its share, and the
     # order is worked out again after every start, which changes what the programs have used.
     # With no programs it is the order of creation.
+    # A cache warm holding the slot a queued run (or a KPI job) would start in is stopped first.
+    warm.yield_to_runs(ledger, log)
     queued = programs.order(ledger, [r for r in ledger.run_ids() if ledger.run(r).get("state") == "queued"])
     while queued:
         run_id = queued.pop(0)
@@ -642,7 +651,7 @@ def pump(ledger: Ledger, log=lambda message: None) -> List[str]:
             log("could not start %s: %s" % (run_id, e))
     # Last, and each guarded: neither what the containers measured, the deleting of finished runs'
     # machines nor the KPIs' measurements may keep a queued run from starting, or raise out of here.
-    for step in (telemetry.measure_due, teardown, power_tick, kpi.step):
+    for step in (telemetry.measure_due, teardown, power_tick, kpi.step, warm.step):
         try:
             step(ledger, log)
         except Exception as e:  # whatever it is, the next pump tries again

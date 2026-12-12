@@ -123,6 +123,17 @@ def waking(ledger, nodes: Dict[str, dict]) -> List[str]:
     return sorted(n for n in nodes if settings(nodes[n]) and time.time() - float((state.get(n) or {}).get("woken_at") or 0) < 600)
 
 
+def idle_left(ledger, entry: Optional[dict], node: str, t: Optional[float] = None) -> Optional[float]:
+    """Seconds before `idle` would stop this node if no run came, or None for a node org does not stop."""
+    power = settings(entry)
+    if not power:
+        return None
+    mine = _state(ledger).get(node) or {}
+    since = max(float(mine.get("busy_at") or 0), float(mine.get("woken_at") or 0))
+    t = time.time() if t is None else t
+    return power["idle_stop_min"] * 60 - (t - since) if since else power["idle_stop_min"] * 60
+
+
 def idle(ledger, nodes: Dict[str, dict], load: Dict[str, int], is_up, log=lambda message: None) -> List[str]:
     """Stop each node with power that has held no run for its idle_stop_min. Returns those stopped."""
     state, changed, stopped = _state(ledger), False, []

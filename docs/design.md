@@ -1066,6 +1066,37 @@ A KPI is telemetry: a value a command in the project's repository computes from 
 - **Platform's** are the exception: computed from the ledger by the same step, for each UTC day
   once it is over (a figure of today would change every second and be sent every minute).
 
+### The build cache kept warm with the newest `main`
+
+An engineer's check after rebasing onto a `main` nobody on their machine has checked yet re-runs
+every unit that `main`'s own new commits reach (study 600: 306 s against 18 s warm). The cache is
+one container per machine, reachable only from its bridge, so only a job on the machine can fill it
+(`org/warm.py`, a pump step after `kpi.step`). Off by default: `cache_warm.repos` is empty.
+
+- **Setting.** `cache_warm.repos` maps `owner/name` to a command (a list of words, or a line of
+  shell), run in a fresh clone checked out at the commit, in a container copied from the engineers'
+  template with the machine's cache offered exactly as at dispatch (`backend.build_cache`).
+  `cache_warm.timeout_s` (default 1200) ends a warm, clone included; `cache_warm.every_s` (default
+  300) is how often each `main` is fetched, into a mirror of the warm's own.
+- **Per machine, newest only.** Each node of the pool is warmed on its own (`state.json` keeps, per
+  node, the last commit warmed per repository); a commit superseded before its warm starts is never
+  warmed. One warm a machine at a time, one start a step.
+- **Runs go first.** A warm holds one slot (`dispatch.node_load` counts it) but starts only in a slot
+  that is free beside the KPI job's reservation, with no queued run that could start in it (a run
+  that asks for another node is no reason), on a node that answers: a stopped worker is never
+  started, and a power node that would stop for idleness within ten minutes is left alone. At the
+  start of each pump (`warm.yield_to_runs`, before the queue is placed) a warm whose slot a queued
+  run or KPI job would take is stopped and its container removed, so the run is placed in that
+  pump; what it had uploaded stays, and the commit is warmed again when a slot is free. A warm does
+  not count as work for a worker's idle stop (`dispatch.power_tick`).
+- **Outcomes are recorded, not retried.** A command's exit code, a time-out, a cache that is not
+  reachable, a missing template or a clone that failed is logged and kept once for the commit and
+  machine (`last`, `done`); the container is removed in every outcome (one that will not go is
+  retried each step). `org pool` prints, under each machine, what is warming and the last warm: commit, when, seconds, exit code.
+- **Never in a run's way.** `step` and `yield_to_runs` catch everything and skip their turn when
+  another pump holds `<ledger>/warm/lock`; nothing here is read while no repository is named and no
+  warm runs.
+
 ## Confining the manager
 
 The manager must be able to read everything and run anything, and change nothing that matters.
