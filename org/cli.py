@@ -905,6 +905,11 @@ def cmd_pool(args) -> int:
                 where += " (%s)" % e
         print("%-20s %d of %d slot(s) in use%s   %s" % (p["kind"] + ":" + p["node"], p["used"], p["slots"],
                                                      ", one held for a KPI measurement" if p.get("kpi_held") else "", where))
+        if p.get("warm"):
+            from . import warm
+
+            for line in warm.describe(p["warm"]):
+                print("    %s" % line)
     if not nodes:
         print("no limit is set on how many engineers run at once (machines.incus.slots in config.json sets one)")
     cfg = ledger.config()
