@@ -127,6 +127,59 @@ class WhatElseHeldIt(Case):
         self.assertEqual(self.t.counts["delay_dropped"], 1)
 
 
+class ItsOwnPeakMemory(Case):
+    KB = proctime.PAGE_KB
+
+    def test_the_peak_of_the_image_is_on_the_record_in_kib_and_absent_when_no_image_was_seen(self):
+        self.feed(["M", "50", "1000"], exit_line(50, cpu=1))
+        (got,) = self.feed(free_line(50, cpu=1))
+        self.assertEqual(got["record"]["peak_rss_kb"], 1000 * self.KB)
+        self.feed(exit_line(51, cpu=1))
+        (got,) = self.feed(free_line(51, cpu=1))
+        self.assertNotIn("peak_rss_kb", got["record"], "a kernel thread or an unseen image: not known, never 0")
+        self.feed(["M", "52", "0"], exit_line(52, cpu=1))
+        (got,) = self.feed(free_line(52, cpu=1))
+        self.assertNotIn("peak_rss_kb", got["record"])
+
+    def test_the_largest_of_the_threads_is_kept_whether_it_comes_before_or_after_the_first_exit_line(self):
+        self.feed(["M", "60", "300"], exit_line(61, tid=61 + 1000, cpu=1, task=1), ["M", "60", "900"], ["M", "60", "500"],
+                  exit_line(60, cpu=1, task=2))
+        self.assertEqual(self.feed(free_line(0, 1, task=1)), [])
+        (got,) = self.feed(free_line(0, 1, task=2))
+        self.assertEqual(got["record"]["peak_rss_kb"], 900 * self.KB)
+
+    def test_a_process_never_carries_a_figure_of_another_with_the_same_pid(self):
+        self.feed(["M", "70", "800"], exit_line(70, task=1))
+        self.feed(free_line(0, 0, task=1))
+        self.feed(exit_line(70, task=2))
+        (got,) = self.feed(free_line(0, 0, task=2))
+        self.assertNotIn("peak_rss_kb", got["record"])
+
+    def test_a_victim_of_the_oom_killer_is_marked_and_only_that_one(self):
+        self.feed(["O", "80"], ["M", "80", "10"], exit_line(80, status=9))
+        (got,) = self.feed(free_line(80, 1))
+        self.assertTrue(got["record"]["oom_victim"])
+        self.assertEqual(got["record"]["signal"], 9)
+        self.feed(exit_line(81, status=9))
+        (got,) = self.feed(free_line(81, 1))
+        self.assertNotIn("oom_victim", got["record"])
+
+    def test_an_alive_record_has_the_peak_so_far_and_none_when_the_file_is_missing(self):
+        (self.proc / "stat").write_text("cpu 1\nbtime 1000\n")
+        for pid, status in ((300, "Name:\tx\nVmHWM:\t   2048 kB\nVmRSS:\t 1 kB\n"), (301, None)):
+            d = self.proc / str(pid)
+            (d / "task").mkdir(parents=True)
+            (d / "cgroup").write_text("0::/lxc.payload.user-2000_%s/.lxc\n" % NAME)
+            (d / "stat").write_text("%d (x) S 1 %d 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n" % (pid, pid))
+            (d / "cmdline").write_bytes(b"x\0")
+            if status:
+                (d / "status").write_text(status)
+        got = proctime.alive(self.cfg, self.proc, 3000.0, 1000.0, 100)
+        by = {g["record"]["pid"]: g["record"] for g in got}
+        self.assertEqual(by[300]["peak_rss_kb"], 2048)
+        self.assertNotIn("peak_rss_kb", by[301])
+
+
 class OrgsOwnProcessesOnTheNode(Case):
     def test_a_kept_user_slice_is_written_to_one_file_a_day_and_other_slices_are_not(self):
         self.feed(exit_line(160, top="user.slice", second="user-2000.slice", t=0))
@@ -330,9 +383,9 @@ class WhatIsWritten(Case):
     def test_the_shipped_settings_load_and_the_program_names_every_line_the_reader_takes(self):
         proctime.load_config(str(ROOT / "incus" / "proctime" / "org-proctime.json"))
         program = (ROOT / "incus" / "proctime" / "proctime.bt").read_text()
-        for kind in "BEXFTR":
+        for kind in "BEXFMOTR":
             self.assertIn('printf("%s\\t' % kind, program)
-        self.assertEqual(program.count("printf("), 6)
+        self.assertEqual(program.count("printf("), 8)
         self.assertEqual(program.count("$d->"), len(proctime.DELAYS), "the R line carries every delay the reader names")
 
 

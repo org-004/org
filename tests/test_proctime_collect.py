@@ -136,5 +136,68 @@ class SummariesAndTheRanking(Case):
         self.assertIn("| `python3 -m org` | 0.8 | 1 |", text, "born inside the day: all 2,800 CPU-s")
 
 
+class MemoryByProgram(Case):
+    def records(self):
+        return [ex(1, T0 + 1, 1, argv=("cc1plus",), peak_rss_kb=1024), ex(2, T0 + 2, 1, argv=("cc1plus",), peak_rss_kb=5 * 1024),
+                ex(3, T0 + 3, 1, argv=("cc1plus",)),                                      # an old record: no figure
+                ex(4, T0 + 4, 1, argv=("plan_layout",), peak_rss_kb=900 * 1024, signal=9, oom_victim=True),
+                ex(5, T0 + 5, 1, argv=("sleep", "1"), signal=9),                           # SIGKILL, no peak
+                ex(6, T0 + 6, 1, argv=("sleep", "1"), peak_rss_kb=100, signal=15)]
+
+    def test_a_runs_summary_has_memory_by_program_and_the_killed_and_leaves_out_records_without_a_peak(self):
+        runs = self.base / "runs"
+        (runs / "9-x-r1").mkdir(parents=True)
+        self.write("vm/org-eng-9-x-r1.jsonl.gz", self.records(), gz=True)
+        self.assertEqual(collect.run_summaries(self.base / "into", runs), 1)
+        s = json.loads((runs / "9-x-r1" / "proctime.json").read_text())
+        self.assertEqual(s["v"], 2)
+        m = s["memory"]
+        self.assertEqual((m["known"], m["unknown"]), (4, 2))
+        self.assertEqual(m["by_program"][0][:3], ["plan_layout", 1, 900 * 1024])
+        by = {r[0]: r for r in m["by_program"]}
+        self.assertEqual(by["cc1plus"][1:3], [2, 5 * 1024])
+        self.assertTrue(5 * 1024 * 0.95 <= by["cc1plus"][3] <= 5 * 1024, "p95 within a bucket of the largest")
+        self.assertEqual(m["killed_n"], 2)
+        self.assertEqual(m["oom_victims"], 1)
+        self.assertEqual(m["killed"], [{"name": "plan_layout", "peak_kb": 900 * 1024, "oom_victim": True},
+                                       {"name": "sleep", "peak_kb": None}])
+        self.assertEqual(s["by_program"][0][0], "cc1plus", "the CPU figures are what they were")
+        self.assertEqual(s["processes"], 6)
+
+    def test_the_percentile_follows_the_distribution_not_the_maximum(self):
+        sums = collect.Sums()
+        for kb in [1000] * 99 + [1_000_000]:
+            sums.add({"name": "p", "cpu_ns": 0, "wait_ns": 0, "elapsed_ns": 0, "delay": {}, "pre": False, "peak_kb": kb})
+        n, big, p95 = sums.memory()["by_program"][0][1:]
+        self.assertEqual((n, big), (100, 1_000_000))
+        self.assertTrue(1000 <= p95 <= 1000 * 1.05, p95)
+
+    def test_the_ranking_has_the_memory_table_says_what_it_left_out_and_counts_runs(self):
+        now = T0 + 3600
+        self.write("vm/org-eng-1-a.jsonl", self.records())
+        self.write("w1/org-eng-2-b.jsonl", [ex(1, T0 + 1, 1, argv=("plan_layout",), peak_rss_kb=2048)])
+        self.write("w1/org-eng-kpi-3.jsonl", [ex(1, T0 + 1, 1, argv=("kpi",), peak_rss_kb=99999999)])
+        for f in (self.base / "into").rglob("*.jsonl*"):
+            os.utime(str(f), (now, now))
+        text = collect.ranking(self.base / "into", 1, now)
+        self.assertIn("## Memory by program", text)
+        self.assertIn("5 of 7 (2 left out", text)
+        self.assertIn("| `plan_layout` | 2 | 900.0 | ", text)
+        row = [x for x in text.split("## Memory by program")[1].splitlines() if x.startswith("| `plan_layout`")][0]
+        self.assertTrue(row.endswith("| 2 |"), row)
+        self.assertIn("| `cc1plus` | 2 | 5.0 | ", text)
+        self.assertNotIn("kpi", text)
+        self.assertIn("Ended by SIGKILL: 2 processes, of which 1 chosen", text)
+
+    def test_records_all_without_a_peak_say_so_and_make_no_table(self):
+        now = T0 + 3600
+        self.write("vm/org-eng-1-a.jsonl", [ex(1, T0 + 1, 1)])
+        for f in (self.base / "into").rglob("*.jsonl*"):
+            os.utime(str(f), (now, now))
+        text = collect.ranking(self.base / "into", 1, now)
+        self.assertIn("0 of 1 (1 left out", text)
+        self.assertIn("No process of the window has a recorded peak yet.", text)
+
+
 if __name__ == "__main__":
     unittest.main()

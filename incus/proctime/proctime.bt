@@ -27,6 +27,32 @@ tracepoint:sched:sched_process_exec
 // F: a new task (a process or a thread): the parent's pid, the child's tid.
 tracepoint:sched:sched_process_fork { printf("F\t%d\t%d\n", pid, args.child_pid); }
 
+// M: the peak resident memory of the process's own memory image, in pages, as /proc/<pid>/status shows it
+// as VmHWM: the larger of the image's high-water mark (mm->hiwater_rss, which the kernel updates only when
+// pages are unmapped) and its resident pages now (file + anon + shmem, the same approximate counters the
+// kernel reads). It has to be read here: exit_mm() (inlined, so not a probe of its own) drops the task's
+// image just before sched_process_exit, and the last mmput() takes it apart (exit_mmap). A task that is
+// exiting (PF_EXITING) and no longer holds an image (mm NULL) is giving up the one it had; arg0 is it.
+// Every thread of a process says it and proctime.py keeps the largest. The image is the one made by the
+// last exec: exec_mmap gives the process a fresh mm whose hiwater_rss starts at 0, so the parent's image
+// carried through fork and exec (what signal->maxrss keeps) is not in it. A child that shares its parent's
+// image (vfork, before an exec) says nothing: the image is not its own.
+kprobe:mmput
+/(curtask->flags & 0x4) && curtask->mm == 0 && arg0 != 0/
+{
+  $m = (struct mm_struct *)arg0;
+  if ($m != curtask->real_parent->mm) {
+    $r = $m->rss_stat[0].count + $m->rss_stat[1].count + $m->rss_stat[3].count;
+    $h = (int64)$m->hiwater_rss;
+    if ($r > $h) { $h = $r; }
+    printf("M\t%d\t%lld\n", pid, $h);
+  }
+}
+
+// O: the kernel's OOM killer chose this process (its pid, as the node numbers it) as its victim, a moment
+// before the SIGKILL that ends it: a kill by the cgroup's limit, told apart from any other SIGKILL.
+tracepoint:oom:mark_victim { printf("O\t%d\n", args.pid); }
+
 // T: a thread exits, before cgroup_exit, so the cgroup is still the task's. The process's record is
 // written at its leader's free (R). The field signal->live is printed but not used: read here it is the
 // count after every concurrent decrement, so threads leaving together can each see 0. Its CPU here is short of the final figure: the

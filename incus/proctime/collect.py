@@ -23,6 +23,15 @@ user timer), does three things:
    processes on the nodes (`host-*`). A process that lives across the window's start counts only what
    it used inside it (its "alive" lines).
 
+4. **Memory by program** (records with `peak_rss_kb`, the process's own peak resident memory, written by
+   a tracer from the commit that added it; every older record lacks it and is left out of these figures,
+   and the outputs say how many). The ranking has a table by program (processes with a known peak, the
+   largest, the 95th percentile, the runs it occurred in); each `proctime.json` (`v` 2) has the same by
+   program for the run (`memory`), and `killed`: the processes that ended by SIGKILL, with name, peak and
+   whether the kernel's OOM killer chose them (`oom_victim`). The 95th percentile comes from a histogram
+   of ratio 2^(1/16) (a bucket's top, within 4.4 %), so that a program's figures take a fixed amount of
+   memory however many processes it had.
+
 Memory: each file is read as a stream and only sums are kept (below, "reading records"): about 30 MB on
 1.1 GB of records, where holding them took 1.4 GB.
 
@@ -34,6 +43,7 @@ import argparse
 import collections
 import gzip
 import json
+import math
 import os
 import re
 import subprocess
@@ -139,9 +149,11 @@ def expire(into: Path, keep_days: float, now: float) -> int:
 # when the whole file was in a list, so the summaries and the ranking are the same to the byte.
 
 PID_RE = re.compile(r'"pid":\s*(-?\d+)')
+BUCKET = 2 ** (1 / 16)  # ratio of the histogram buckets of a program's peaks
+KILLED_KEEP = 100       # processes ended by SIGKILL that a run's summary lists (the largest peaks first)
 SETTLE_S = 120  # an exit-only process is summed once the records have moved this far past its last line (lines come
 #                 at most ~11 s late, free_wait_s; two lines of one process were seen 0.02 s apart at most)
-KEEP = ("kind", "cpu_ns", "wait_ns", "elapsed_ns", "delay", "pre")  # and its name, not its command line
+KEEP = ("kind", "cpu_ns", "wait_ns", "elapsed_ns", "delay", "pre", "peak_rss_kb", "signal", "oom_victim")  # and its name, not its command line
 
 
 def lines(path: Path, want: Optional[Callable[[str], bool]] = None) -> Iterator[dict]:
@@ -210,12 +222,15 @@ def entry_of(points: List[dict], lo: float, hi: float) -> Optional[dict]:
         base = inside[0]
     else:
         base = None
+    peaks = [p["peak_rss_kb"] for p in inside if isinstance(p.get("peak_rss_kb"), (int, float)) and p["peak_rss_kb"] > 0]
     cpu = last.get("cpu_ns", 0) - (base.get("cpu_ns", 0) if base else 0)
     wait = last.get("wait_ns", 0) - (base.get("wait_ns", 0) if base else 0)
     ended = last.get("kind", "exit") == "exit"
     return {"name": last["_name"], "cpu_ns": max(0, cpu), "wait_ns": max(0, wait), "ended": ended,
             "elapsed_ns": last.get("elapsed_ns", 0) if ended and base is None else 0,
-            "delay": last.get("delay") or {} if ended and base is None else {}, "pre": bool(last.get("pre"))}
+            "delay": last.get("delay") or {} if ended and base is None else {}, "pre": bool(last.get("pre")),
+            "peak_kb": max(peaks) if peaks else None, "signal": last.get("signal") if ended else None,
+            "oom": any(p.get("oom_victim") for p in inside)}
 
 
 def stream_usage(read: Callable[[Optional[Callable[[str], bool]]], Iterable[dict]], lo: float, hi: float,
@@ -314,10 +329,15 @@ class Sums:
     """`summarize` one entry at a time: what it keeps grows with the programs' names, not the processes."""
 
     def __init__(self) -> None:
+        self.on_peak: Optional[Callable[[str], None]] = None
         self.by: Dict[str, List[float]] = collections.defaultdict(lambda: [0, 0.0, 0.0, 0.0])
         self.delay: Dict[str, float] = collections.Counter()
         self.bz = {"commands": 0, "wall_s": 0.0, "critical_path_s": 0.0, "actions": collections.defaultdict(lambda: [0, 0.0])}
         self.processes, self.cpu_ns, self.wait_ns, self.pre = 0, 0, 0, 0
+        self.mem: Dict[str, list] = {}           # program -> [processes with a peak, largest KiB, {bucket: n}]
+        self.unknown = 0                          # processes without a peak (records from before the field)
+        self.killed_n, self.oom_n = 0, 0
+        self.killed: List[Tuple[int, str, Optional[int], bool]] = []  # the KILLED_KEEP largest (order, name, peak, oom)
 
     def add(self, e: dict) -> None:
         if "bazel" in e:
@@ -337,6 +357,45 @@ class Sums:
         self.cpu_ns += e["cpu_ns"]
         self.wait_ns += e["wait_ns"]
         self.pre += 1 if e["pre"] else 0
+        kb = e.get("peak_kb")
+        if kb:
+            m = self.mem.get(e["name"])
+            if m is None:
+                m = self.mem[e["name"]] = [0, 0, collections.Counter()]
+            m[0] += 1
+            m[1] = max(m[1], kb)
+            m[2][int(math.log(kb, BUCKET))] += 1
+            self.runs_for(e["name"])
+        else:
+            self.unknown += 1
+        if e.get("signal") == 9 or e.get("oom"):
+            self.killed_n += 1
+            self.oom_n += 1 if e.get("oom") else 0
+            self.killed.append((kb or 0, e["name"], kb, bool(e.get("oom"))))
+            if len(self.killed) > 4 * KILLED_KEEP:
+                self.killed = sorted(self.killed, reverse=True)[:KILLED_KEEP]
+
+    def runs_for(self, name: str) -> None:
+        """Hook for the ranking, which counts the runs a program's peak was seen in."""
+        if self.on_peak is not None:
+            self.on_peak(name)
+
+    @staticmethod
+    def percentile(m: list, q: float = 0.95) -> int:
+        need, seen = q * m[0], 0
+        for b in sorted(m[2]):
+            seen += m[2][b]
+            if seen >= need:
+                return int(min(m[1], math.ceil(BUCKET ** (b + 1))))
+        return int(m[1])
+
+    def memory(self, top: int = 30) -> dict:
+        rows = sorted(self.mem.items(), key=lambda kv: -kv[1][1])[:top]
+        killed = sorted(self.killed, reverse=True)[:KILLED_KEEP]
+        return {"known": sum(m[0] for m in self.mem.values()), "unknown": self.unknown,
+                "by_program": [[k, m[0], m[1], self.percentile(m)] for k, m in rows],
+                "killed_n": self.killed_n, "oom_victims": self.oom_n,
+                "killed": [{"name": n, "peak_kb": kb, **({"oom_victim": True} if oom else {})} for _o, n, kb, oom in killed]}
 
     def result(self, top: int = 30) -> dict:
         bz = self.bz
@@ -382,10 +441,14 @@ def run_summaries(into: Path, runs: Path) -> int:
                 elif t > span[1]:
                     span[1] = t
 
-        s = summarize(file_usage(path, 0, float("inf"), seen))
+        sums = Sums()
+        for e in file_usage(path, 0, float("inf"), seen):
+            sums.add(e)
+        s, mem = sums.result(), sums.memory()
         if not span:
             continue
-        s.update({"v": 1, "run": run_id, "node": path.parent.name, "from": round(span[0]), "to": round(span[1])})
+        s["memory"] = mem
+        s.update({"v": 2, "run": run_id, "node": path.parent.name, "from": round(span[0]), "to": round(span[1])})
         tmp = out.with_name(out.name + ".tmp")
         tmp.write_text(json.dumps(s, indent=1) + "\n")
         tmp.rename(out)
@@ -401,6 +464,7 @@ def ranking(into: Path, days: float, now: float) -> str:
     lo = now - days * 86400
     eng, host = Sums(), Sums()
     runs_by: Dict[str, set] = collections.defaultdict(set)
+    mem_runs: Dict[str, set] = collections.defaultdict(set)
     nruns = set()
     for path in sorted(into.glob("*/*.jsonl*")):
         if path.name.endswith(".part"):
@@ -416,6 +480,7 @@ def ranking(into: Path, days: float, now: float) -> str:
                 host.add(e)
         elif name.startswith("org-eng-") and not name.startswith("org-eng-kpi"):
             nruns.add(name)
+            eng.on_peak = lambda prog, run=name: mem_runs[prog].add(run)
             for e in file_usage(path, lo, now):
                 if "name" in e:
                     runs_by[e["name"]].add(name)
@@ -443,6 +508,20 @@ def ranking(into: Path, days: float, now: float) -> str:
             "| Mnemonic | Actions | Action-h |", "|---|---:|---:|"]
     for m, (n, s) in list(se["bazel"]["actions"].items())[:15]:
         out.append("| %s | %d | %s |" % (m.replace("|", "/"), n, hours(s)))
+    me = eng.memory(25)
+    out += ["", "## Memory by program, engineers' containers", "",
+            "Each process's own peak resident memory (`peak_rss_kb`: its `VmHWM` after its last exec, file, anonymous and shared"
+            " pages; the cgroup's figure also counts the file cache). Only processes whose record carries it are here: %d of %d"
+            " (%d left out: records from before the field, or a process with no memory image). Ranked by the largest peak; the"
+            " 95th percentile is a bucket's top (within 4.4%%); runs are those where the program had a known peak."
+            % (me["known"], me["known"] + me["unknown"], me["unknown"]), ""]
+    if me["by_program"]:
+        out += ["| Program | Processes with a peak | Largest peak, MiB | p95 peak, MiB | Runs |", "|---|---:|---:|---:|---:|"]
+        for name, n, big, p95 in me["by_program"]:
+            out.append("| `%s` | %d | %.1f | %.1f | %d |" % (name.replace("|", "/"), n, big / 1024, p95 / 1024, len(mem_runs.get(name, ()))))
+    else:
+        out.append("No process of the window has a recorded peak yet.")
+    out += ["", "Ended by SIGKILL: %d processes, of which %d chosen by the kernel's OOM killer." % (me["killed_n"], me["oom_victims"])]
     out += ["", "## org's own processes on the nodes", "", "%s CPU-hours." % hours(sh["cpu_s"]), "",
             "| Program | CPU-h | Processes |", "|---|---:|---:|"]
     for name, n, cpu, _w, _el in sh["by_program"]:
