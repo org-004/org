@@ -128,6 +128,12 @@ def cmd_spec(args) -> int:
             print("error:   " + e)
         for w in warnings:
             print("warning: " + w)
+        try:  # evidence only: a failure here leaves the output as it was
+            from . import forecast
+            for line in forecast.note(ledger, spec.parse(text)[0]):
+                print(line)
+        except Exception:  # noqa: BLE001
+            pass
         sha = spec.draft_sha(ledger, spec_id)
         print("%s  %s  sha256 %s" % (spec_id, "NOT READY" if errors else "ready to approve", sha[:12]))
         print(ledger.draft_path(spec_id))
