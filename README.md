@@ -333,6 +333,13 @@ through it an engineer uses what other engineers built. Dispatch copies the two 
 container's memory and the runner hands them to the session as `CLAUDE_CODE_OAUTH_TOKEN` and
 `GH_TOKEN`.
 
+Inside Incus, dispatch starts the runner in a systemd scope with CPU and memory delegation.
+The runner and its Bazel server live in a child group. Bazel can create a sibling cgroup for
+each Linux sandbox while the container's own limits still apply. The project chooses the test
+budgets. There is no per-command wrapper or host service to install. Resume and KPI jobs use
+the same setup. This requires systemd and cgroup v2 with both controllers available inside
+the container. If setup fails, the launch fails before detaching.
+
 A deterministic runner drives one session. With `engineer.plan_turn` false
 (`org config set engineer.plan_turn false`) it is one turn: the task, with the caps and the
 budget. The engineer plans as much as it sees fit, works alone, writes `report.md` and returns
@@ -1409,6 +1416,9 @@ python3 tests/live_manager_refine.py        # a two-turn refinement of a request
 # the build cache
 sh tests/live_cache_docker.sh               # needs Docker; real bazel-remote and Bazel, a few minutes
 tests/live_cache_incus.sh                   # as root, where there is an Incus of one's own (see below)
+
+# With a stopped Bazel-equipped template and a local checkout of the observer
+python3 tests/live_bazel_incus.py org-base /path/to/bazel-test-budgets
 
 # the memory limit
 tests/live_memory_incus.sh                  # the same kind of Incus; about a minute

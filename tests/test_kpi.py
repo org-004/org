@@ -34,7 +34,9 @@ if os.path.exists(os.path.join(tree, "src", "BAD")):
     print("this is not json")
     print(json.dumps({"kpi": what, "series": "nope", "value": 1}))
 if what == "slow":
-    import time; time.sleep(60)
+    import time
+    open(os.path.expanduser("~/slow-started"), "w").close()
+    time.sleep(60)
 n = 0
 for d, _, files in os.walk(os.path.join(tree, "docs" if what == "docs" else "src")):
     for f in files:
@@ -193,6 +195,7 @@ class Measuring(KpiCase):
         self.assertEqual(copies[0][:4], ["copy", "-q", "org-base", "org-eng-kpi-1"])
         self.assertTrue(any(w.startswith("limits.memory=") for w in copies[0]), copies[0])
         self.assertIn(["delete", "-q", "-f", "org-eng-kpi-1"], self.calls())
+        self.assertTrue(any("systemd-run" in c and "kpi-job.sh" in c[-1] for c in self.calls()))
         # Nothing was pushed into it but the job: no token file, no database address.
         for c in self.calls():
             self.assertNotIn("p@ss", json.dumps(c))
@@ -288,6 +291,13 @@ class Sharing(KpiCase):
         self.assertTrue(any("slow skipped at %s" % c1[:7] in m for m in self.said), self.said)
         st = self.drive_until(lambda st: st["job"] and st["job"]["long"], t)
         self.assertEqual((st["job"]["commit"], st["job"]["kpis"]), (c2, ["slow"]))
+        # Fake Incus deletes a directory without stopping the detached process.
+        # Preempt during the measurement, once both git checkouts have finished writing.
+        ready = self.box(st["job"]["machine"]["name"]) / "home" / "slow-started"
+        deadline = time.monotonic() + 30
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(ready.exists(), "the slow KPI never started")
         self.queue_a_run()
         self.assertEqual(kpi.step(self.ledger, self.log, t=t + 30, wait=True), "preempted")
         st = kpi.load_state(self.ledger)
