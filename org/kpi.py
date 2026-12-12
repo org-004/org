@@ -870,7 +870,7 @@ def start_job(ledger: Ledger, st: dict, key: str, commit: str, items: List[dict]
         backend.vet(machine, {}, cfg)
         tr.run('cat > "$HOME/kpi-job.sh"', input=job_script(
             clone_url(cfg, rec["repo"]), rec["definition"], commit, kpis).encode(), timeout=60)
-        tr.run('cd "$HOME" || exit 1; nohup setsid bash "$HOME/kpi-job.sh" > "$HOME/kpi-job.log" 2>&1 < /dev/null &', timeout=60)
+        tr.run('cd "$HOME" || exit 1; nohup setsid bash "$HOME/kpi-job.sh" > "$HOME/kpi-job.log" 2>&1 < /dev/null &', timeout=60, build_session=True)
     except Exception as e:  # noqa: BLE001  whatever went wrong, the container goes and the try is counted
         _remove(cfg, machine, log)
         st["job"] = None

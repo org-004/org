@@ -389,6 +389,11 @@ def main(argv):
         if (root / name / "exec-stuck").exists() or (root / name / "exec-stuck-until-memory").exists():
             time.sleep(600)  # a container thrashing at its memory limit: exec does not answer (the caller's timeout ends it)
             return 1
+        # No systemd on the simulated machine. Never run a container scope on the test host.
+        if command[:1] == ["systemd-run"]:
+            if command[:7] != ["systemd-run", "--quiet", "--scope", "-p", "Delegate=cpu memory", "bash", "-ec"]:
+                return fail("unexpected scope command")
+            command = ["bash", "-c", command[-1]]
         home = root / name / "home"
         env = dict(os.environ, HOME=str(home))
         env.pop("ORG_HOME", None)       # a container has its own ledger, if it has one at all,

@@ -471,7 +471,7 @@ def start(ledger: Ledger, run_id: str, log=print) -> dict:
         tr.run('mkdir -p "%s" && base64 -d | tar xzf - -C "%s"' % (record["remote_dir"], record["remote_dir"]),
                input=base64.b64encode(data), timeout=120)
         log("bundle unpacked (%d kB)" % (len(data) // 1024))
-        how = tr.run(start_script(run_id, (cfg.get("machines") or {}).get("detach", "auto")), timeout=60).stdout.decode().strip()
+        how = tr.run(start_script(run_id, (cfg.get("machines") or {}).get("detach", "auto")), timeout=60, build_session=True).stdout.decode().strip()
         record.update(state="dispatched", dispatched_at=now(), started_with=how.splitlines()[-1] if how else "?",
                       attach=tr.attach_hint(run_id) if "tmux" in how else "")
         ledger.save_run(run_id, record)
@@ -1043,7 +1043,7 @@ def _resume_locked(ledger: Ledger, run_id: str, rec: dict, log) -> str:
     push_logins(tr, machine, backend.blank, log)
     push_node_root(ledger, tr, machine, rec.get("program"), log)
     tr.run('rm -f "%s/STOP"' % rec["remote_dir"], timeout=30)
-    how = tr.run(start_script(run_id, (cfg.get("machines") or {}).get("detach", "auto")), timeout=60).stdout.decode().strip()
+    how = tr.run(start_script(run_id, (cfg.get("machines") or {}).get("detach", "auto")), timeout=60, build_session=True).stdout.decode().strip()
     rec.update(final=False, resumed_at=now())
     ledger.save_run(run_id, rec)
     return how

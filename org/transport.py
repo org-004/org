@@ -33,8 +33,12 @@ class Transport:
     def env(self) -> Optional[dict]:
         return None
 
-    def run(self, script: str, input: Optional[bytes] = None, timeout: float = 120, check: bool = True):
-        argv = self.argv(script)
+    def session_argv(self, script: str) -> List[str]:
+        return self.argv(script)
+
+    def run(self, script: str, input: Optional[bytes] = None, timeout: float = 120, check: bool = True,
+            *, build_session: bool = False):
+        argv = self.session_argv(script) if build_session else self.argv(script)
         try:
             p = subprocess.run(argv, input=input, capture_output=True, timeout=timeout, env=self.env())
         except subprocess.TimeoutExpired:
@@ -257,11 +261,27 @@ class Incus(Transport):
     def argv(self, script: str) -> List[str]:
         return ["incus", "exec", self.target, "-T", "--", "bash", "-c", script]
 
+    def session_argv(self, script: str) -> List[str]:
+        # Delegate inside the container, before tmux/nohup detaches. The scope lives as
+        # long as its descendants, including the Bazel server. Keep the scope root
+        # empty so cgroups v2 can distribute CPU and memory to Bazel's sibling groups.
+        setup = """scope=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
+[[ "$scope" == /sys/fs/cgroup/*.scope ]] || { echo "expected a delegated cgroup v2 scope" >&2; exit 1; }
+mkdir "$scope/runner"
+echo 0 > "$scope/runner/cgroup.procs"
+echo "+cpu +memory" > "$scope/cgroup.subtree_control"
+exec bash -c "$1"
+"""
+        return ["incus", "exec", self.target, "-T", "--", "systemd-run", "--quiet", "--scope",
+                "-p", "Delegate=cpu memory", "bash", "-ec", setup, "bash", script]
+
     def describe(self) -> str:
         return "incus:%s" % self.target
 
-    def run(self, script: str, input: Optional[bytes] = None, timeout: float = 120, check: bool = True):
-        return super().run(script, input=b"" if input is None else input, timeout=timeout, check=check)
+    def run(self, script: str, input: Optional[bytes] = None, timeout: float = 120, check: bool = True,
+            *, build_session: bool = False):
+        return super().run(script, input=b"" if input is None else input, timeout=timeout, check=check,
+                           build_session=build_session)
 
     def relay(self, port: int, idle: float = 360) -> subprocess.Popen:
         """A pipe to a port on the container's own loopback: write to its stdin, read its stdout.

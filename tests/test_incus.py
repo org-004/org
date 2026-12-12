@@ -167,6 +167,10 @@ class ARun(IncusCase):
         self.assertEqual(rec["state"], "dispatched", log)
         self.assertEqual(rec["provisioner"]["pid"], os.getpid(), "who was setting it up is on record, for `reap`")
         calls = self.calls()
+        sessions = [c for c in calls if "systemd-run" in c]
+        self.assertEqual(len(sessions), 1)
+        self.assertIn("Delegate=cpu memory", sessions[0])
+        self.assertIn("org engineer run", sessions[0][-1])
         self.assertEqual([c for c in calls if c[0] in ("copy", "init", "launch", "start", "stop", "delete")],
                          [["copy", "-q", TEMPLATE, name, "-c", "limits.memory=2219MiB"], ["start", "-q", name]])
         self.assertEqual(self.state(name), "running")
@@ -198,13 +202,17 @@ class ARun(IncusCase):
         self.assertIn("ada@example.test", gitconfig)
         self.assertIn("gh auth git-credential", gitconfig)
 
-        # Everything done in the container was `incus exec <its name> -T -- bash -c <script>`,
-        # and nothing but it and the template was ever named.
+        # Only the runner gets a delegated scope. All other execs keep their plain shell.
         named = set()
         for c in calls:
             if c[0] == "exec":
-                self.assertEqual(c[1:6], [name, "-T", "--", "bash", "-c"])
-                self.assertEqual(len(c), 7)
+                self.assertEqual(c[1:4], [name, "-T", "--"])
+                if c == sessions[0]:
+                    self.assertEqual(c[4:11], ["systemd-run", "--quiet", "--scope", "-p",
+                                               "Delegate=cpu memory", "bash", "-ec"])
+                    self.assertIn("cgroup.subtree_control", c[11])
+                else:
+                    self.assertEqual(c[4:-1], ["bash", "-c"])
             named.add(c[-1].strip("^$") if c[0] == "list" else c[1].rsplit("/", 1)[-1] if c[0] == "query" else c[1] if c[0] == "exec" else c[-1])
             if c[0] == "copy":
                 named.discard(c[-1])
@@ -478,6 +486,7 @@ class ItsLife(IncusCase):
         log = []
         dispatch.resume(self.ledger, run_id, log=log.append)
         self.assertEqual([c for c in self.calls() if c[0] == "start"], starts)
+        self.assertEqual(len([c for c in self.calls() if "systemd-run" in c]), 2)
         for filename, token in (("claude-token", CLAUDE_TOKEN), ("github-token", GITHUB_TOKEN)):
             self.assertEqual((tokens / filename).read_text(), token + "\n")
             self.assertEqual(stat.S_IMODE((tokens / filename).stat().st_mode), 0o600)

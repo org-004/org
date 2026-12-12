@@ -193,6 +193,7 @@ class Measuring(KpiCase):
         self.assertEqual(copies[0][:4], ["copy", "-q", "org-base", "org-eng-kpi-1"])
         self.assertTrue(any(w.startswith("limits.memory=") for w in copies[0]), copies[0])
         self.assertIn(["delete", "-q", "-f", "org-eng-kpi-1"], self.calls())
+        self.assertTrue(any("systemd-run" in c and "kpi-job.sh" in c[-1] for c in self.calls()))
         # Nothing was pushed into it but the job: no token file, no database address.
         for c in self.calls():
             self.assertNotIn("p@ss", json.dumps(c))
