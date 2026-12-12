@@ -3,7 +3,8 @@
 The owner's rule: a KPI is never typed in. It is a metric that a command in the project's own
 repository computes from a commit of its `main`, repeatably, and it is telemetry, so it goes to
 the durable store (org/store.py: `org_kpis`, `org_kpi_points`) beside the runs. Platform's own
-KPIs are the exception that proves it: they are computed here, from the ledger (`platform_points`).
+KPIs are the exception that proves it: they are computed here, from the ledger (`platform_points`;
+platform-health's, `org/health.py`).
 
 The interface in a project's repository:
 
@@ -67,7 +68,8 @@ What this module does with it, as a step of the pump (`step`, guarded at the end
              twice leaves one set of rows. `store.rows` turns them into the tables' rows.
 
 Platform's three KPIs are worked out by the same step from the ledger, for each UTC day that has
-ended (`platform_due`, at most hourly, kept in `<ledger>/kpi/platform.json`).
+ended (`platform_due`, at most hourly, kept in `<ledger>/kpi/platform.json`), and platform-health's
+(`health.step`: a sample of the pool every 5 minutes, the figures once a day, kept in `health.json`).
 
 `org kpi backfill <project>` adds past commits of `main` that touched each KPI's paths, oldest
 first, with a time limit (`--hours`, default 6) after which nothing more is measured and what is
@@ -96,6 +98,7 @@ from fnmatch import fnmatch
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from . import health
 from .ledger import Ledger
 from .util import now, read_json, write_json
 
@@ -1012,6 +1015,7 @@ def step(ledger: Ledger, log=lambda message: None, t: Optional[float] = None, wa
                 fresh = said is not None
             watch(ledger, st, log, t, wait=wait)
             platform_due(ledger, t)
+            health.step(ledger, t, log)
             if not st.get("job"):
                 said = _start_next(ledger, st, log, t, fresh) or said
             write_json(state_path(ledger), st)
@@ -1276,6 +1280,23 @@ def platform_due(ledger: Ledger, t: float, runs: Optional[List[dict]] = None, fo
 # ---------------------------------------------------------------- rows for the store
 
 
+def ledger_latest(ledger: Ledger) -> List[dict]:
+    """The figures computed from the ledger (platform's, platform-health's), each KPI's newest day:
+    [{"project", "program", "kpi", "day", "values": "series value, ..."}]."""
+    out = []
+    for program, kpis, kept in ((PLATFORM, PLATFORM_KPIS, read_json(platform_path(ledger), {}) or {}),
+                                (health.PROGRAM, health.KPIS, read_json(health.path(ledger), {}) or {})):
+        points = [p for p in (kept.get("points") or {}).values() if isinstance(p, dict)]
+        for k in kpis:
+            mine = [p for p in points if p.get("kpi") == k["id"]]
+            if not mine:
+                continue
+            day = max(p["at"] for p in mine)
+            shown = ", ".join("%s %g" % (p.get("series") or "value", p["value"]) for p in sorted(mine, key=lambda p: p.get("series") or "") if p["at"] == day)
+            out.append({"project": PLATFORM_PROJECT, "program": program, "kpi": k["id"], "day": day_label(day), "values": shown + " " + k["unit"]})
+    return out
+
+
 def store_rows(ledger: Ledger, release: str) -> Tuple[List[dict], List[dict]]:
     """(org_kpis rows, org_kpi_points rows): each project's newest manifest and every value kept,
     and platform's figures as `platform_due` last kept them."""
@@ -1294,6 +1315,10 @@ def store_rows(ledger: Ledger, release: str) -> Tuple[List[dict], List[dict]]:
             out_points.append({"project": p["project"], "program": p["program"], "kpi": p["kpi"], "series": v["series"],
                                "commit": p["commit"], "at": p.get("at"), "value": v["value"], "run": None, "note": v.get("note"),
                                "definition_commit": p.get("definition_commit"), "measured_at": p.get("measured_at")})
+    h_kpis, h_points = health.store_rows(ledger, release)  # platform-health's, as health.due last kept them
+    for k in h_kpis:
+        kpis[(k["program"], k["kpi"])] = k
+    out_points += h_points
     kept = read_json(platform_path(ledger), {}) or {}
     if not kept:
         return list(kpis.values()), out_points  # platform's figures are worked out by the KPI step, which runs with the store

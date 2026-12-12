@@ -48,7 +48,7 @@ class Ventures(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.data = dash_fixture.make()
-        cls.seen = pages(cls.data, "", "solar-bay-cell/bay-cell", "rover-cell", "solar-bay-assembly", "solar-bay-cell", "solar-bay-cell/cell-layout")
+        cls.seen = pages(cls.data, "", "solar-bay-cell/bay-cell", "rover-cell", "solar-bay-assembly", "solar-bay-cell", "solar-bay-cell/cell-layout", "solar-bay-cell/platform-health")
 
     def test_the_top_tabs_are_overview_and_one_a_venture_the_active_first_and_the_paused_marked(self):
         tabs = self.seen[""]["tabs"]
@@ -88,6 +88,14 @@ class Ventures(unittest.TestCase):
         self.assertEqual(p["h2"][3:], ["KPIs", "Task graph", "Runs (3)", "Manager turns (2)"])
         self.assertEqual(p["h3"], ["Seconds a bay takes to leave the square"])
         self.assertEqual(p["notes"], ["Active: 2 of its 3 programs have a share of the budget."])
+
+    def test_platform_health_shows_the_figures_computed_from_the_ledger_as_cards_by_the_day(self):
+        p = self.seen["solar-bay-cell/platform-health"]
+        self.assertEqual(p["h3"], ["Seconds of the landing check", "Runs that did not end done", "Processes killed for memory",
+                                   "Dollars spent over forecast", "Slot-hours idle while budget remained"])
+        for series in ("Failed or partial", "Stopped", "Container (cgroup OOM)", "Node watcher (memwatch)", "Median", "Worst"):
+            self.assertIn(series, p["text"])
+        self.assertIn("11.3 h", p["text"])  # the newest day's idle slot-hours
 
     def test_an_address_from_before_ventures_opens_the_program_in_its_venture(self):
         p = self.seen["rover-cell"]
