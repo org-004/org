@@ -6,8 +6,8 @@ how long it waited for a core and what else held it.
 An engineer's hours go to commands nobody sees whole: the events of a run name the command the
 session started, not what that command started, and a sampler misses whatever lives less than its
 interval (a test suite is thousands of processes of a few milliseconds). The kernel knows each one
-exactly. This service starts `proctime.bt` under bpftrace (eBPF: an exec, a fork, a thread's exit and
-the freeing of a dead task) and folds its lines into one record a process, written when the process
+exactly. This service starts `proctime.bt` under bpftrace (eBPF: an exec, a fork, a thread's exit, the last use of a memory image before it is torn down, an
+OOM-killer choice and the freeing of a dead task) and folds its lines into one record a process, written when the process
 is gone.
 
 It keeps no opinion: every process of every container whose name starts with `prefix`, and of the
@@ -37,6 +37,18 @@ A record is one JSON line in `<state_dir>/records/<container>.jsonl`, or for a h
                 (it was alive when this service started), "none"
     exit        its exit code, or null when a signal ended it
     signal      the signal that ended it, or null
+    peak_rss_kb the process's own peak resident memory in KiB (file, anonymous and shared pages mapped
+                into it), the `VmHWM` of /proc/<pid>/status as it stood when the process gave up its
+                memory image: the image made by its last exec, so a small child of a large parent
+                reads its own size, not the parent's (the kernel's `getrusage` figure carries the
+                parent's image through fork and exec and is not used). The largest over its threads.
+                Absent when not known: no memory image (a kernel thread, a zombie's second record), an
+                image shared with its parent (a `vfork` child before its exec), or a record written
+                before this field existed. Pages are counted as the kernel counts them (per-CPU
+                counters read without summing), so a process that grew in the last moments may read
+                a few pages short.
+    oom_victim  true when the kernel's OOM killer chose this process (the `oom:mark_victim`
+                tracepoint): its SIGKILL is a memory kill, not a timeout or a user's; absent otherwise
     pre         true when it was alive before this service started (then `argv_from` is "scan")
     unfreed     true when the kernel had not freed every thread `free_wait_s` after the exit (a
                 zombie nobody reaped): `cpu_ns` and `wait_ns` are then as of the exit, a little short
@@ -50,7 +62,7 @@ A record is one JSON line in `<state_dir>/records/<container>.jsonl`, or for a h
                 a pipe or a timer, which the record does not tell apart.
 
 An "alive" record (`v`, `kind`, `at`, `start`, `pid`, `ppid`, `comm`, `argv`, `cpu_ns`, `wait_ns`,
-`threads`) adds the threads alive at `at` (their /proc schedstat) to the threads of the process that
+`threads`, `peak_rss_kb`: its `VmHWM` so far, absent when /proc/<pid>/status has none) adds the threads alive at `at` (their /proc schedstat) to the threads of the process that
 have exited since this service started (from the kernel's lines), so the difference between two alive
 records of one process is exactly what it used between them; `threads` counts the threads alive. A
 long-lived process (a build server, an agent's session, a service) is otherwise seen only when it ends.
@@ -92,8 +104,8 @@ engineer's container and never signals a process.
 
 Known limits: reading `/proc/<pid>/cmdline` can wait on a process whose container thrashes at its
 memory limit, and events can then be lost (counted in the `stats` line; the memory watcher ends such
-an episode). Memory by process is not recorded: the kernel's peak at exit includes the parent's image
-before the exec.
+an episode). A process's peak memory
+(`peak_rss_kb`) is read in the kernel at `mmput`, where the exiting task's image is still whole.
 
 Configuration: `/etc/org-proctime.json` (or `--config`), every key optional:
 
@@ -169,6 +181,7 @@ DYING_KEEP_S = 600      # a thread exited and never freed (a zombie) is forgotte
 STATS_EVERY_S = 300
 INCUS_TIMEOUT_S = 120
 SLICE_RE = re.compile(r"user-[0-9]{1,10}\.slice")
+PAGE_KB = (os.sysconf("SC_PAGE_SIZE") // 1024) if hasattr(os, "sysconf") else 4
 DELAYS = ("blkio", "swapin", "reclaim", "thrashing", "compact")  # the order of proctime.bt's R line
 PROFILE_RE = re.compile(r"command-[0-9a-f-]{36}\.profile\.gz")
 PROFILE_MAX_BYTES = 64 << 20     # a profile larger than this, gzipped, is left where it is
@@ -260,6 +273,8 @@ class Tracker:
         self.live: Dict[int, dict] = {}         # pid -> the sums of its threads that have exited, until it is written
         self.dying: Dict[int, tuple] = {}       # task address -> (its process's sums, cpu and wait at the exit, when)
         self.waiting: Dict[int, dict] = {}      # id -> a process whose leader exited and whose frees are awaited
+        self.peak: Dict[int, int] = {}          # pid -> the largest image (pages) its exiting threads have shown, until its first T
+        self.oom: Dict[int, float] = {}         # pid -> when the OOM killer chose it, until its exit
         self.attached = False
         self.counts = {"records": 0, "unfreed": 0, "ours": 0, "delay_dropped": 0}
 
@@ -282,7 +297,20 @@ class Tracker:
                 return self._exit(f, now)
             if kind == "R" and len(f) == 4 + len(DELAYS):
                 return self._free(int(f[1]), int(f[2]), int(f[3]), [int(x) for x in f[4:]])
-            if kind == "F" and len(f) == 3:
+            if kind == "M" and len(f) == 3:
+                pid, pages = int(f[1]), int(f[2])
+                st = self.live.get(pid)
+                if st is not None:
+                    st["pages"] = max(st["pages"], pages)
+                else:
+                    self.peak[pid] = max(self.peak.get(pid, 0), pages)
+            elif kind == "O" and len(f) == 2:
+                st = self.live.get(int(f[1]))
+                if st is not None:
+                    st["oom"] = True
+                else:
+                    self.oom[int(f[1])] = now
+            elif kind == "F" and len(f) == 3:
                 parent = self.cmd.get(int(f[1]))
                 if parent is not None:
                     self.cmd[int(f[2])] = {"argv": parent["argv"], "from": parent["from"] if parent["from"] == "none" else "fork"}
@@ -312,7 +340,8 @@ class Tracker:
         st = self.live.get(pid)
         if st is None:
             st = self.live[pid] = {"pid": pid, "cpu": 0, "wait": 0, "threads": 0, "open": 0, "rec": None, "done": False,
-                                   "leader": None, "leader_freed": False, "delay": [0] * len(DELAYS)}
+                                   "leader": None, "leader_freed": False, "delay": [0] * len(DELAYS),
+                                   "pages": self.peak.pop(pid, 0), "oom": self.oom.pop(pid, None) is not None}
         st["cpu"] += cpu; st["wait"] += wait; st["threads"] += 1; st["open"] += 1
         self.dying[task] = (st, cpu, wait, now, max(0, t - start))
         if st["done"]:
@@ -369,6 +398,10 @@ class Tracker:
             return []
         name, rec = st["rec"]
         rec.update(cpu_ns=st["cpu"], wait_ns=st["wait"], threads=st["threads"])
+        if st["pages"] > 0:
+            rec["peak_rss_kb"] = st["pages"] * PAGE_KB
+        if st["oom"]:
+            rec["oom_victim"] = True
         held = {k: v for k, v in zip(DELAYS, st["delay"]) if v > 0}
         if held:
             rec["delay"] = held
@@ -385,6 +418,10 @@ class Tracker:
         out: List[dict] = []
         for st in [s for s in self.waiting.values() if everything or now - s["at"] >= self.cfg["free_wait_s"]]:
             out += self._finish(st, True)
+        for pid in [k for k, t in self.oom.items() if now - t >= DYING_KEEP_S]:
+            del self.oom[pid]  # chosen by the OOM killer but never seen exiting (not one of ours: no T line)
+        if len(self.peak) > 10000:
+            self.peak.clear()
         for task in [k for k, d in self.dying.items() if now - d[3] >= DYING_KEEP_S]:
             del self.dying[task]
         return out
@@ -432,10 +469,18 @@ def alive(cfg: dict, proc: Path, now: float, boot: float, hz: int, exited: Optio
         if gone is not None:
             cpu += gone["cpu"]; wait += gone["wait"]
         argv = read_cmdline(proc, int(n))
+        hwm = None
+        try:
+            for line in (d / "status").read_text().splitlines():
+                if line.startswith("VmHWM:"):
+                    hwm = int(line.split()[1])
+                    break
+        except (OSError, ValueError, IndexError):
+            pass
         out.append({"container": file_of(group, now), "record": {
             "v": 2, "kind": "alive", "at": round(now, 3), "start": round(start, 3), "pid": int(n), "ppid": ppid,
             "comm": comm, "argv": clean(argv, cfg["max_args"], cfg["max_arg_chars"]) if argv else None,
-            "cpu_ns": cpu, "wait_ns": wait, "threads": threads}})
+            "cpu_ns": cpu, "wait_ns": wait, "threads": threads, **({"peak_rss_kb": hwm} if hwm else {})}})
     return out
 
 
