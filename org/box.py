@@ -14,7 +14,12 @@ at the tree's own path: the repository's branches and their history once, as a g
 before every command whatever is new since, so that the copy is the tree as it stands, files
 not yet committed included (ignored ones never). Nothing of this machine is mounted, so nothing
 a command writes in the box comes back, and nothing is written to the repository here: the
-commit that stands for uncommitted files is made in a scratch directory. No token is copied in.
+commit that stands for uncommitted files is made in a scratch directory.
+
+It is handed what dispatch hands an engineer's container to act on GitHub (push_logins): the
+organization's GitHub token, in the box's memory, and this user's git name. A command there
+has the token as GH_TOKEN, so `git fetch` and `git push` work in the copy, whose `origin` is
+the tree's. The Claude token is not handed over.
 
 There is one box per working tree, kept between commands so that Bazel's server and its output
 tree are still there for the next one. The template is named after the files it is built from:
@@ -36,7 +41,7 @@ import tempfile
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from . import cache
+from . import cache, dispatch
 from .backends.incus import DEFAULTS as ENGINEERS
 from .transport import Incus, TransportError
 
@@ -193,6 +198,9 @@ def sync(tr: Incus, root: Path, log=say) -> None:
         if branch:
             steps.append("git checkout -q %s --" % shlex.quote(branch))
         steps.append("git clean -q -fd")
+        origin = subprocess.run(["git", "-C", str(root), "config", "--get", "remote.origin.url"], capture_output=True, text=True).stdout.strip()
+        if origin:
+            steps.append("git config remote.origin.url %s && git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'" % shlex.quote(origin))
         tr.run(" && ".join(steps), input="".join("update %s %s\n" % (name, sha) for sha, name in refs).encode(), timeout=600)
 
 
@@ -217,6 +225,9 @@ def open_box(root: Path, cfg: dict, memory: str = MEMORY, log=say) -> Incus:
         else:
             tr = Incus.start(name)
         sync(tr, root, log)
+        # The token is in the box's memory and goes when the box stops, so it is handed over at
+        # every command, with only what went wrong said of it.
+        dispatch.push_logins(tr, {}, True, lambda line: log(line) if line.startswith("warning") else None)
     # At every command, as at every resume of a run: the cache's address may have changed.
     cache.offer(tr, cfg, log, again=True)
     return tr
@@ -224,7 +235,8 @@ def open_box(root: Path, cfg: dict, memory: str = MEMORY, log=say) -> Incus:
 
 def run(tr: Incus, cwd: Path, command: List[str]) -> int:
     """The command in the box, in its copy of `cwd`, with this process's input and output. Returns its status."""
-    script = "cd %s && exec %s" % (shlex.quote(INSIDE + str(cwd)), " ".join(shlex.quote(word) for word in command))
+    script = ('t="${ORG_SECRETS_DIR:-/run/org}/github-token"; [ -s "$t" ] && export GH_TOKEN="$(cat "$t")"; cd %s && exec %s'
+              % (shlex.quote(INSIDE + str(cwd)), " ".join(shlex.quote(word) for word in command)))
     try:
         return subprocess.call(tr.session_argv(script))
     except FileNotFoundError:

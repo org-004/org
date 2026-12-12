@@ -842,8 +842,13 @@ the repository, and the copy is made by reading them: the commit of uncommitted 
 written to a scratch directory. What a command leaves in the box stays there: files git
 ignores (build output) until `org box rm`, anything else until the next command, which puts
 the copy back to what the tree is. To bring a change back, print it in the same command:
-`org box run -- sh -c 'tools/format && git diff' | git apply`. A box holds no token, and its
-name never starts with the engineers' prefix, so no run is ever asked to delete one.
+`org box run -- sh -c 'tools/format && git diff' | git apply`.
+
+A box is handed what an engineer's container is handed to act on GitHub, at every command:
+the organization's GitHub token, in the box's memory, and this user's git name. A command
+has the token as `GH_TOKEN`, and the copy's `origin` is the tree's, so `git fetch` and
+`git push` work there as they do for an engineer. The Claude token is not handed over. A
+box's name never starts with the engineers' prefix, so no run is ever asked to delete one.
 
 ## Running the installation
 

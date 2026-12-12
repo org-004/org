@@ -39,6 +39,7 @@ class BoxCase(base.IncusCase):
         self.git("init", "-q", "-b", "main", str(self.repo), at=self.tmp)
         (self.repo / ".gitignore").write_text("out/\n")
         self.commit("first", at=self.repo)
+        self.git("remote", "add", "origin", "https://example.test/repo.git", at=self.repo)
         self.git("worktree", "add", "-q", "-b", "task", str(self.tree), at=self.repo)
         (self.tree / "sub").mkdir()
         (self.tree / "sub" / "kept").write_text("committed\n")
@@ -115,6 +116,10 @@ class ABox(BoxCase):
         self.assertEqual((self.there / "sub" / "seen").read_text().strip(), str(self.there / "sub"))
         self.assertFalse((self.tree / "sub" / "seen").exists(), "nothing a command writes comes back")
         self.assertIn("Delegate=cpu memory", [c for c in self.calls() if "systemd-run" in c][-1])
+        # It is handed the GitHub token as an engineer's container is, and never the Claude one.
+        self.assertEqual(sorted(p.name for p in (self.box(name) / "home" / ".run-org").iterdir()), ["github-token"])
+        self.assertEqual(box.run(tr, self.tree, ["sh", "-c", 'echo "$GH_TOKEN" > token; git config remote.origin.url >> token']), 0)
+        self.assertEqual((self.there / "token").read_text().split(), [base.GITHUB_TOKEN, "https://example.test/repo.git"])
         self.open()
         self.assertEqual(len(self.made("copy")), 1)
 
