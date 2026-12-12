@@ -29,25 +29,36 @@ class BoxCase(base.IncusCase):
         shutil.copytree(ROOT / "incus", self.incus_dir, ignore=shutil.ignore_patterns("__pycache__"))
         self.bootstrap("no")
         (self.incus_dir / "template.json").write_text('{"packages": ["clang-tidy-18"]}')
-        ids = self.tmp / "ids"
-        ids.write_text("root:%d:1\nroot:%d:1\n" % (os.getuid(), os.getgid()))
-        old = (box.INCUS_DIR, box.ID_FILES)
-        self.addCleanup(lambda: setattr(box, "INCUS_DIR", old[0]) or setattr(box, "ID_FILES", old[1]))
-        box.INCUS_DIR, box.ID_FILES = self.incus_dir, (str(ids), str(ids))
+        old = (box.INCUS_DIR, box.INSIDE)
+        self.addCleanup(lambda: setattr(box, "INCUS_DIR", old[0]) or setattr(box, "INSIDE", old[1]))
+        # A "container's" commands run on this machine, so its copy of a tree is given a place of its own.
+        box.INCUS_DIR, box.INSIDE = self.incus_dir, str(self.tmp / "inside")
         self.said = []
-        # A repository, and a worktree of it that keeps its history in the repository's own directory.
+        # A repository, and a worktree of it on a branch of its own with one commit more.
         self.repo, self.tree = self.tmp / "repo", self.tmp / "trees" / "A Task"
-        for args in (["init", "-q", str(self.repo)], ["-C", str(self.repo), "commit", "-q", "--allow-empty", "-m", "first"],
-                     ["-C", str(self.repo), "worktree", "add", "-q", "-b", "task", str(self.tree)]):
-            subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a@example.test"] + args, check=True, capture_output=True)
+        self.git("init", "-q", "-b", "main", str(self.repo), at=self.tmp)
+        (self.repo / ".gitignore").write_text("out/\n")
+        self.commit("first", at=self.repo)
+        self.git("worktree", "add", "-q", "-b", "task", str(self.tree), at=self.repo)
         (self.tree / "sub").mkdir()
+        (self.tree / "sub" / "kept").write_text("committed\n")
+        self.commit("second")
+        self.there = Path(box.INSIDE + str(self.tree))  # the box's copy
+
+    def git(self, *args, at=None):
+        p = subprocess.run(["git", "-C", str(at or self.tree), "-c", "user.name=a", "-c", "user.email=a@example.test"] + list(args),
+                           check=True, capture_output=True, text=True)
+        return p.stdout.strip()
+
+    def commit(self, message, at=None):
+        self.git("add", "-A", at=at)
+        self.git("commit", "-q", "-m", message, at=at)
 
     def bootstrap(self, login):
         (self.incus_dir / "bootstrap.sh").write_text(BOOTSTRAP % login)
 
     def open(self, **kw):
-        root, common = box.where(self.tree / "sub")
-        return box.open_box(root, common, self.ledger.config(), log=self.said.append, **kw)
+        return box.open_box(box.tree_of(self.tree / "sub"), self.ledger.config(), log=self.said.append, **kw)
 
     def made(self, what):
         return [c for c in self.calls() if c[:1] == [what]]
@@ -85,28 +96,71 @@ class TheTemplate(BoxCase):
 
 
 class ABox(BoxCase):
-    def test_the_first_command_makes_it_and_the_second_finds_it(self):
+    def test_the_first_command_makes_it_with_a_copy_of_the_tree_and_the_second_finds_it(self):
         tr = self.open(memory="2GiB")
         name = box.box_name(self.tree)
         self.assertEqual(tr.name, name)
         self.assertRegex(name, r"^box-a-task-[0-9a-f]{8}$")
         copy = self.made("copy")[0]
-        self.assertEqual(copy[2:4], [box.template_name(), name])
-        self.assertIn("limits.memory=2GiB", copy)
-        self.assertIn("raw.idmap=uid %d 0\ngid %d 0" % (os.getuid(), os.getgid()), copy)
-        # The working tree and the repository's own directory, each at its own path, and nothing else.
-        devices = [c[5:] for c in self.calls() if c[:3] == ["config", "device", "add"]]
-        self.assertEqual(devices, [["disk", "source=%s" % self.tree, "path=%s" % self.tree],
-                                   ["disk", "source=%s/.git" % self.repo, "path=%s/.git" % self.repo]])
+        self.assertEqual(copy[2:], [box.template_name(), name, "-c", "limits.memory=2GiB", "-c", "%s=%s" % (box.HOLDS, self.tree)])
+        self.assertEqual([c for c in self.calls() if c[:3] == ["config", "device", "add"]], [], "nothing of this machine is mounted")
         self.assertEqual(box.listing(), [(name, "Running", str(self.tree)), (box.template_name(), "template", "current")])
+        # The copy is a repository of its own, on the tree's branch, with the other branches beside it.
+        self.assertEqual((self.there / "sub" / "kept").read_text(), "committed\n")
+        self.assertTrue((self.there / ".git").is_dir())
+        self.assertEqual(self.git("status", "--short", "--branch", at=self.there), "## task")
+        self.assertEqual(self.git("rev-parse", "main", at=self.there), self.git("rev-parse", "main"))
         # The command runs where it was given, in the delegated session, and its status comes back.
-        (self.box(name) / "home" / "sub").mkdir()
-        os.symlink(self.box(name) / "home" / "sub", self.tmp / "there")
-        self.assertEqual(box.run(tr, self.tmp / "there", ["sh", "-c", "pwd > seen; exit 7"]), 7)
-        self.assertTrue((self.box(name) / "home" / "sub" / "seen").exists())
+        self.assertEqual(box.run(tr, self.tree / "sub", ["sh", "-c", "pwd > seen; exit 7"]), 7)
+        self.assertEqual((self.there / "sub" / "seen").read_text().strip(), str(self.there / "sub"))
+        self.assertFalse((self.tree / "sub" / "seen").exists(), "nothing a command writes comes back")
         self.assertIn("Delegate=cpu memory", [c for c in self.calls() if "systemd-run" in c][-1])
         self.open()
         self.assertEqual(len(self.made("copy")), 1)
+
+    def test_before_every_command_the_copy_is_made_what_the_tree_is_now(self):
+        self.open()
+        mark = self.there / "sub" / "kept"
+        # Since: commits here, a branch elsewhere, and files not committed (changed, new, deleted, ignored).
+        (self.tree / "second").write_text("2\n")
+        self.commit("third")
+        self.git("branch", "other", "main")
+        (self.tree / "second").write_text("changed\n")
+        (self.tree / "new file").write_text("new\n")
+        (self.tree / "sub" / "gone").write_text("x\n")
+        self.commit("fourth")
+        (self.tree / "out").mkdir()
+        (self.tree / "out" / "secret").write_text("ignored here\n")
+        (self.tree / "sub" / "gone").unlink()
+        (self.tree / "second").write_text("changed again\n")
+        objects, status = self.git("count-objects", "-v"), self.git("status", "--porcelain")
+        # And in the box: what the last command left, ignored and not.
+        (self.there / "left").write_text("by a command\n")
+        (self.there / "out").mkdir()
+        (self.there / "out" / "built").write_text("kept: git ignores it\n")
+        mark.write_text("spoiled by a command\n")
+        said = len(self.said)
+        self.open()
+        self.assertEqual((self.there / "second").read_text(), "changed again\n")
+        self.assertEqual((self.there / "new file").read_text(), "new\n")
+        self.assertEqual(mark.read_text(), "committed\n")
+        self.assertFalse((self.there / "sub" / "gone").exists())
+        self.assertFalse((self.there / "left").exists())
+        self.assertEqual(sorted(p.name for p in (self.there / "out").iterdir()), ["built"], "ignored files are neither sent nor removed")
+        self.assertEqual(self.git("rev-parse", "other", "task", at=self.there), self.git("rev-parse", "other", "task"))
+        # Files not committed are a commit on top of the branch there, and the repository here was only read.
+        self.assertEqual(self.git("rev-parse", "HEAD^", at=self.there), self.git("rev-parse", "task"))
+        self.assertEqual(self.git("status", "--short", at=self.there), "")
+        self.assertEqual((self.git("count-objects", "-v"), self.git("status", "--porcelain")), (objects, status))
+        self.assertNotIn("copying", " ".join(self.said[said:]), "only what is new is sent")
+        # The same tree again changes no file there, and a clean tree is on its branch again.
+        seen = (self.there / "second").stat().st_mtime_ns
+        self.open()
+        self.assertEqual((self.there / "second").stat().st_mtime_ns, seen)
+        self.commit("fifth")
+        self.open()
+        self.assertEqual(self.git("status", "--short", "--branch", at=self.there), "## task")
+        self.assertEqual(self.git("rev-parse", "HEAD", at=self.there), self.git("rev-parse", "HEAD"))
 
     def test_a_stopped_one_is_started_and_rm_deletes_it(self):
         name = self.open().name
@@ -118,17 +172,12 @@ class ABox(BoxCase):
         self.assertEqual(box.main(argparse.Namespace(action="rm"), self.ledger.config()), 0)
         self.assertFalse(self.box(name).exists())
 
-    def test_a_machine_that_does_not_map_this_user_is_told_how(self):
-        Path(box.ID_FILES[0]).write_text("root:1000000:1000000000\norg:%d:1\n" % os.getuid())
-        with self.assertRaisesRegex(box.BoxError, r"echo root:%d:1 \| sudo tee -a " % os.getuid()):
-            self.open()
-        self.assertEqual(self.made("copy"), [])
-
-    def test_outside_a_repository_the_directory_itself_is_held(self):
+    def test_outside_a_git_working_tree_there_is_nothing_to_copy(self):
         plain = self.tmp / "plain"
         plain.mkdir()
-        self.assertEqual(box.where(plain), (plain, None))
-        self.assertEqual(box.where(self.repo), (self.repo, None))
+        with self.assertRaisesRegex(box.BoxError, "not in a git working tree"):
+            box.tree_of(plain)
+        self.assertEqual(box.tree_of(self.repo), self.repo)
 
 
 if __name__ == "__main__":

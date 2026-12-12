@@ -1,16 +1,20 @@
 """The build box: a container to build and test in, for someone working on this machine.
 
-    org box run -- bazel test //...     run a command in this directory's box, making it first
+    org box run -- bazel test //...     run a command in this working tree's box, making it first
     org box ls                          the boxes and their templates on this machine
-    org box rm                          delete this directory's box; the next run makes a new one
+    org box rm                          delete this working tree's box; the next run makes a new one
 
 A box is what an engineer's container is, without a run: a copy of a template built by
 incus/template.sh (incus/bootstrap.sh and the tools of incus/template.json), told of the build
 cache as dispatch tells an engineer (org/cache.py), with each command started in the delegated
-session dispatch starts a runner in (Incus.session_argv). What it has that an engineer's
-container must never have is a directory of this machine: the git working tree the command was
-given in is mounted at its own path, and this user is the box's root, so what a build writes
-there belongs to this user. No token is copied in.
+session dispatch starts a runner in (Incus.session_argv).
+
+What it is given of this machine is a copy of the git working tree the command was given in,
+at the tree's own path: the repository's branches and their history once, as a git pack, and
+before every command whatever is new since, so that the copy is the tree as it stands, files
+not yet committed included (ignored ones never). Nothing of this machine is mounted, so nothing
+a command writes in the box comes back, and nothing is written to the repository here: the
+commit that stands for uncommitted files is made in a scratch directory. No token is copied in.
 
 There is one box per working tree, kept between commands so that Bazel's server and its output
 tree are still there for the next one. The template is named after the files it is built from:
@@ -25,8 +29,10 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -40,11 +46,11 @@ INCUS_DIR = Path(__file__).resolve().parents[1] / "incus"
 SOURCES = ("template.sh", "bootstrap.sh", "template.json")
 #: What a box may use of this machine's memory unless --memory says otherwise: an engineer's share.
 MEMORY = "6GiB"
-#: Where root's permission to map a user into a container is written.
-ID_FILES = ("/etc/subuid", "/etc/subgid")
+#: Put before the tree's path to say where its copy is in the box: nothing, so the same path. A test gives one.
+INSIDE = ""
 #: On a template that was built to its end: what it was built from.
 BUILT = "user.org.box.template"
-#: On a box: the directory of this machine it holds.
+#: On a box: the working tree of this machine it holds a copy of.
 HOLDS = "user.org.box.dir"
 
 
@@ -109,24 +115,85 @@ def template(cfg: dict, log=say) -> str:
     return name
 
 
-def where(cwd: Path) -> Tuple[Path, Optional[Path]]:
-    """The directory a box holds for a command given in `cwd`: its git working tree, or `cwd`
-    itself outside one. With it, the repository's own directory when that lies elsewhere (a linked
-    worktree keeps its history in the checkout it was added from), or git would not work inside."""
-    def git(*args: str) -> Optional[str]:
-        try:
-            p = subprocess.run(["git", "-C", str(cwd), "rev-parse"] + list(args), capture_output=True, text=True)
-        except FileNotFoundError:
-            return None
-        return p.stdout.strip() or None if p.returncode == 0 else None
+def tree_of(cwd: Path) -> Path:
+    """The git working tree a command given in `cwd` is about. A box holds a copy of one."""
+    try:
+        p = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    except FileNotFoundError:
+        raise BoxError("`git` is not installed on this machine")
+    if p.returncode != 0 or not p.stdout.strip():
+        raise BoxError("%s is not in a git working tree, and a box is given a copy of one" % cwd)
+    return Path(p.stdout.strip())
 
-    top = git("--show-toplevel")
-    if not top:
-        return cwd, None
-    root, common = Path(top), git("--path-format=absolute", "--git-common-dir")
-    if not common or Path(common) == root or root in Path(common).parents:
-        return root, None
-    return root, Path(common)
+
+def _git(root: Path, args: List[str], env: Optional[dict] = None, input: Optional[str] = None) -> str:
+    p = subprocess.run(["git", "-C", str(root)] + args, capture_output=True, env=env, input=None if input is None else input.encode())
+    if p.returncode != 0:
+        raise BoxError("git %s in %s: %s" % (args[0], root, p.stderr.decode("utf-8", "replace").strip()[-300:]))
+    return p.stdout.decode("utf-8", "replace").strip()
+
+
+def snapshot(root: Path, scratch: Path) -> Tuple[str, Optional[str], dict]:
+    """The commit that is the working tree as it stands, the branch to be on there (none unless
+    that commit is the branch's own), and the environment git finds the commit in.
+
+    Files that differ from HEAD (new ones too, ignored ones never) make a commit on top of HEAD.
+    It is made with an index and an object directory under `scratch`, so the repository, which
+    other working trees share, is only read. The same files make the same commit again."""
+    head, tree, when = _git(root, ["show", "-s", "--format=%H %T %ct", "HEAD"]).split()
+    index, objects = (_git(root, ["rev-parse", "--path-format=absolute", "--git-path", what]) for what in ("index", "objects"))
+    (scratch / "objects").mkdir()
+    if os.path.exists(index):
+        shutil.copy(index, scratch / "index")  # git's own record of what it has already read: only changed files are read again
+    env = dict(os.environ, GIT_INDEX_FILE=str(scratch / "index"), GIT_OBJECT_DIRECTORY=str(scratch / "objects"),
+               GIT_ALTERNATE_OBJECT_DIRECTORIES=objects, GIT_AUTHOR_NAME="org box", GIT_AUTHOR_EMAIL="box@org.invalid",
+               GIT_COMMITTER_NAME="org box", GIT_COMMITTER_EMAIL="box@org.invalid",
+               GIT_AUTHOR_DATE="@%s +0000" % when, GIT_COMMITTER_DATE="@%s +0000" % when)
+    _git(root, ["add", "-A"], env)
+    now = _git(root, ["write-tree"], env)
+    if now == tree:
+        on = subprocess.run(["git", "-C", str(root), "symbolic-ref", "-q", "--short", "HEAD"], capture_output=True, text=True)
+        return head, on.stdout.strip() or None, env
+    return _git(root, ["commit-tree", now, "-p", head, "-m", "org box: %s as it stood, not committed" % root], env), None, env
+
+
+def sync(tr: Incus, root: Path, log=say) -> None:
+    """Make the box's copy of `root` what `root` is now, and its branches what they are here.
+
+    The box says which commits it has, and is sent a pack of what it lacks: everything the first
+    time, what is new after. Then it checks out the commit of `snapshot`, which changes only the
+    files that differ, and removes what the last command left that git does not ignore."""
+    there = shlex.quote(INSIDE + str(root))
+    with tempfile.TemporaryDirectory(prefix="org-box-") as scratch:
+        commit, branch, env = snapshot(root, Path(scratch))
+        refs = [line.split(" ", 1) for line in
+                _git(root, ["for-each-ref", "--format=%(objectname) %(refname)", "refs/heads", "refs/remotes"]).splitlines()
+                if not line.endswith("/HEAD")]
+        has = set(tr.run("[ -d %s/.git ] && cd %s && { git rev-parse -q --verify HEAD; git for-each-ref --format='%%(objectname)'; }; true"
+                         % (there, there)).stdout.decode("utf-8", "replace").split())
+        wanted = {commit} | {sha for sha, _ in refs}
+        if wanted - has:
+            if not has:
+                log("box: copying %s and its repository into %s, once" % (root, tr.name))
+            here = _git(root, ["cat-file", "--batch-check=%(objectname) %(objecttype)"], env, input="".join("%s\n" % sha for sha in sorted(has)))
+            revs = Path(scratch) / "revs"
+            revs.write_text("".join("%s\n" % sha for sha in sorted(wanted))
+                            + "".join("^%s\n" % line.split()[0] for line in here.splitlines() if line.endswith(" commit")))
+            with open(revs, "rb") as asked:
+                pack = subprocess.Popen(["git", "-C", str(root), "pack-objects", "--revs", "--stdout", "-q"],
+                                        stdin=asked, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+            got = subprocess.run(tr.argv("mkdir -p %s && cd %s && { [ -d .git ] || git init -q; } && git index-pack --stdin >/dev/null" % (there, there)),
+                                 stdin=pack.stdout, capture_output=True)
+            pack.stdout.close()
+            said = pack.stderr.read() + got.stderr
+            if pack.wait() != 0 or got.returncode != 0:
+                raise BoxError("%s was not copied into %s: %s" % (root, tr.name, said.decode("utf-8", "replace").strip()[-300:]))
+        # Off any branch first, so that every branch can be moved to where it is here.
+        steps = ["cd %s" % there, "git checkout -q -f --detach %s" % commit, "git update-ref --stdin"]
+        if branch:
+            steps.append("git checkout -q %s --" % shlex.quote(branch))
+        steps.append("git clean -q -fd")
+        tr.run(" && ".join(steps), input="".join("update %s %s\n" % (name, sha) for sha, name in refs).encode(), timeout=600)
 
 
 def box_name(root: Path) -> str:
@@ -134,60 +201,30 @@ def box_name(root: Path) -> str:
     return "box-%s-%s" % (slug, hashlib.sha256(str(root).encode()).hexdigest()[:8])
 
 
-def _mappable(uid: int, gid: int) -> None:
-    """Incus maps this user to the box's root only where root may map it: an entry for it in
-    /etc/subuid and /etc/subgid. Without one the box does not start, and Incus's words for it
-    name neither file."""
-    lacking = []
-    for path, wanted in zip(ID_FILES, (uid, gid)):
-        found = False
-        try:
-            for line in Path(path).read_text().splitlines():
-                who, first, count = (line.split(":") + ["", ""])[:3]
-                if who in ("root", "0") and first.isdigit() and count.isdigit() and int(first) <= wanted < int(first) + int(count):
-                    found = True
-        except OSError:
-            pass
-        if not found:
-            lacking.append("echo root:%d:1 | sudo tee -a %s" % (wanted, path))
-    if lacking:
-        raise BoxError("a box mounts this directory as its own root's, and this machine does not yet let Incus map "
-                       "this user into a container. Once per machine, as root:\n  %s" % "\n  ".join(lacking))
-
-
-def open_box(root: Path, common: Optional[Path], cfg: dict, memory: str = MEMORY, log=say) -> Incus:
-    """The box that holds `root`, running and told of the build cache; made when there is none."""
+def open_box(root: Path, cfg: dict, memory: str = MEMORY, log=say) -> Incus:
+    """The box for the working tree `root`: running, holding the tree as it is now, and told of
+    the build cache. Made when there is none."""
     name = _not_an_engineers(cfg, box_name(root))
     with _lock(name) as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if Incus.info(name) is None:
-            uid, gid = os.getuid(), os.getgid()
-            _mappable(uid, gid)
             base = template(cfg, log)
-            # This user is the box's root, so a file a build writes in the directory is this user's.
-            config = {"raw.idmap": "uid %d 0\ngid %d 0" % (uid, gid), HOLDS: str(root)}
+            config = {HOLDS: str(root)}
             if memory != "none":
                 config["limits.memory"] = memory
             log("box: making %s for %s" % (name, root))
             tr = Incus.create(base, name, config)
-            try:
-                for device, path in (("tree", root), ("git", common)):
-                    if path is not None:
-                        Incus.ok(["config", "device", "add", name, device, "disk", "source=%s" % path, "path=%s" % path],
-                                 "incus config device add %s %s" % (name, device))
-            except TransportError:
-                Incus.incus(["delete", "-q", "-f", name], 120)  # a box without its directory is of no use
-                raise
         else:
             tr = Incus.start(name)
+        sync(tr, root, log)
     # At every command, as at every resume of a run: the cache's address may have changed.
     cache.offer(tr, cfg, log, again=True)
     return tr
 
 
 def run(tr: Incus, cwd: Path, command: List[str]) -> int:
-    """The command in the box, in `cwd`, with this process's input and output. Returns its status."""
-    script = "cd %s && exec %s" % (shlex.quote(str(cwd)), " ".join(shlex.quote(word) for word in command))
+    """The command in the box, in its copy of `cwd`, with this process's input and output. Returns its status."""
+    script = "cd %s && exec %s" % (shlex.quote(INSIDE + str(cwd)), " ".join(shlex.quote(word) for word in command))
     try:
         return subprocess.call(tr.session_argv(script))
     except FileNotFoundError:
@@ -216,7 +253,7 @@ def main(args, cfg: dict) -> int:
             for row in listing():
                 print("%-52s %-9s %s" % row)
             return 0
-        root, common = where(cwd)
+        root = tree_of(cwd)
         if args.action == "rm":
             name = box_name(root)
             if Incus.info(name) is None:
@@ -229,7 +266,7 @@ def main(args, cfg: dict) -> int:
         if not command:
             say("box: nothing to run. org box run -- <command>")
             return 2
-        return run(open_box(root, common, cfg, args.memory), cwd, command)
+        return run(open_box(root, cfg, args.memory), cwd, command)
     except (BoxError, TransportError) as e:
         say("box: %s" % e)
         return 1

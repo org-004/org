@@ -826,16 +826,24 @@ code and without a run, a ledger entry or a token:
   between commands, so Bazel's server and output tree are there for the next one.
 - **The build cache** is offered at every command as dispatch offers it
   ([The build cache](#the-build-cache)): reached, `/etc/bazel.bazelrc` points at it.
-- **The command** runs in the delegated session a runner is started in, in the directory it
-  was given in, with this terminal's input and output, and its exit status is `org box run`'s.
+- **The tree** is copied into the box at its own path before every command (`sync`): the
+  repository's branches and their history as a git pack the first time, and after that only
+  what the box lacks. The copy is then the tree as it stands, files not yet committed included
+  and ignored files never, and only the files that differ are touched, so a build after a
+  small change is a small build. It is a repository of its own there: on the tree's branch
+  when everything is committed, otherwise on a commit made of the uncommitted files on top of
+  it, with every other branch beside it.
+- **The command** runs in the delegated session a runner is started in, in the box's copy of
+  the directory it was given in, with this terminal's input and output, and its exit status
+  is `org box run`'s.
 
-What a box has that an engineer's container must never have is a directory of this machine:
-the working tree is mounted at its own path, and so is the repository's `.git` when the tree
-is a linked worktree. The user who made the box is its root (`raw.idmap`), so what a build
-writes in the tree belongs to that user. Incus maps a user only where root has allowed it,
-once per machine: `root:<uid>:1` in `/etc/subuid` and `root:<gid>:1` in `/etc/subgid`;
-without them `org box run` says so and makes nothing. A box holds no token, and its name
-never starts with the engineers' prefix, so no run is ever asked to delete one.
+Nothing of this machine is mounted in a box, so a command there cannot write to the tree or to
+the repository, and the copy is made by reading them: the commit of uncommitted files is
+written to a scratch directory. What a command leaves in the box stays there: files git
+ignores (build output) until `org box rm`, anything else until the next command, which puts
+the copy back to what the tree is. To bring a change back, print it in the same command:
+`org box run -- sh -c 'tools/format && git diff' | git apply`. A box holds no token, and its
+name never starts with the engineers' prefix, so no run is ever asked to delete one.
 
 ## Running the installation
 
