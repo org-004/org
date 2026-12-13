@@ -25,7 +25,9 @@
 #   org-pump.service                   the pump, a service of this user: it starts queued runs,
 #                                      enforces caps and wakes the manager's loop every ten
 #                                      seconds, whether or not anyone looks (org/pumpd.py)
+#                                      (pump.enabled false: stopped, and left stopped)
 #   org-dash.service                   the dashboard, a service of this user
+#                                      (dash.enabled false: stopped, and left stopped)
 #
 # Run it again after fetching a new version; it takes a few seconds when everything exists.
 set -eu
@@ -295,14 +297,29 @@ Environment=PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
 [Install]
 WantedBy=default.target
 UNIT
+# A machine that only holds boxes for someone to work in runs no organization: there the owner
+# sets pump.enabled and dash.enabled to false, and each is stopped here and left stopped. Only a
+# plain `false` switches one off, so an installation that sets neither is as it was.
+pump_on=$(get pump.enabled)
+dash_on=$(get dash.enabled)
 if systemctl --user daemon-reload 2>/dev/null; then
   # Restarted, so that each runs the release just installed and not the one it started from.
-  systemctl --user enable -q org-pump.service
-  systemctl --user restart org-pump.service
-  systemctl --user enable -q org-dash.service
-  systemctl --user restart org-dash.service
-  say "pump: org-pump.service is running"
-  say "dashboard: $("$org" dash --url)"
+  if [ "$pump_on" != false ]; then
+    systemctl --user enable -q org-pump.service
+    systemctl --user restart org-pump.service
+    say "pump: org-pump.service is running"
+  else
+    systemctl --user disable --now org-pump.service >/dev/null 2>&1 || true
+    say "pump: switched off (pump.enabled is false). Nothing queued starts and the loop sleeps."
+  fi
+  if [ "$dash_on" != false ]; then
+    systemctl --user enable -q org-dash.service
+    systemctl --user restart org-dash.service
+    say "dashboard: $("$org" dash --url)"
+  else
+    systemctl --user disable --now org-dash.service >/dev/null 2>&1 || true
+    say "dashboard: switched off (dash.enabled is false)"
+  fi
 else
   say "warning: no user service manager here (is lingering enabled for $(id -un)?). Start both by hand: org pump --serve, and org dash --no-open"
 fi
