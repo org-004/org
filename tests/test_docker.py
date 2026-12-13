@@ -196,6 +196,16 @@ class DockerCase(unittest.TestCase):
         self.assertEqual([b["opts"].get("--cpus") for b in boxes if not b["host"]], [None, None])
         self.assertEqual(Docker("c", "ssh://me@bigbox").argv("true")[:3], ["docker", "-H", "ssh://me@bigbox"])
 
+    def test_a_lone_run_goes_to_the_node_with_the_most_free_slots(self):
+        # Slots are sized to cores: the larger node is where a run finds the most idle cores, whatever the names.
+        self.configure(nodes={"local": {"host": None, "slots": 2}, "zbig": {"host": "ssh://me@zbig", "slots": 3}})
+        self.scenario(dict(TURNS, **{"milestone:M1": dict(TURNS["milestone:M1"], sleep=30)}))
+        placed = []
+        for title in ("One", "Two", "Three"):
+            _, rec = dispatch.dispatch(self.ledger, self.approved(title), log=lambda m: None)
+            placed.append(rec["machine"]["node"])
+        self.assertEqual(placed, ["zbig", "local", "zbig"], "most free slots first; on a tie the less loaded node")
+
     def test_a_queued_run_can_be_stopped(self):
         self.configure(slots=1)
         self.scenario(dict(TURNS, **{"milestone:M1": dict(TURNS["milestone:M1"], sleep=30)}))

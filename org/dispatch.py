@@ -90,8 +90,10 @@ def node_load(ledger: Ledger) -> Dict[Tuple[str, str], int]:
 
 
 def place(ledger: Ledger, machine: dict) -> Optional[str]:
-    """The least loaded node with a free slot that this run may use.
+    """The node with the most free slots that this run may use (then the least loaded, then by name).
 
+    Slots are sized to a node's cores, so the node with the most free slots is the one where a run
+    finds the most idle cores: a lone run goes to the larger machine rather than to the first name.
     "" when machines of this kind have no pool (nothing to place); None when every slot is taken.
     """
     cfg = ledger.config()
@@ -102,10 +104,11 @@ def place(ledger: Ledger, machine: dict) -> Optional[str]:
         return ""
     load = node_load(ledger)
     held = kpi.reserved(ledger)  # a slot the next KPI job is about to take is not for a run
-    free = sorted((load.get((kind, n), 0), n) for n in ([wanted] if wanted else sorted(nodes))
+    free = sorted((-(int(nodes[n]["slots"]) - load.get((kind, n), 0) - held.get((kind, n), 0)), load.get((kind, n), 0), n)
+                  for n in ([wanted] if wanted else sorted(nodes))
                   if load.get((kind, n), 0) + held.get((kind, n), 0) < int(nodes[n]["slots"]))
     backend = backends.get(cfg, kind)
-    for _, n in free:
+    for _, _, n in free:
         # A node that does not answer is passed over, and started if it can be: the run waits in
         # the queue for it, or takes a slot elsewhere, instead of failing on it.
         if backend.ready(cfg, n):
