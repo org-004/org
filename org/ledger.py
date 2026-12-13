@@ -120,7 +120,11 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "status": {"sync_timeout_s": 8},
     # "view": the dashboard also shows web servers engineers are running, each under a hostname of
     # its own (org/view.py). Off unless turned on: such a page is untrusted content in your browser.
-    "dash": {"port": 8787, "sync_interval_s": 10, "view": False},
+    # "enabled": false and `org up` stops the dashboard and leaves it stopped (incus/up.sh).
+    "dash": {"port": 8787, "sync_interval_s": 10, "view": False, "enabled": True},
+    # The pump (org/pumpd.py) as a service of this user. "enabled": false and `org up` stops it and
+    # leaves it stopped: a machine that only holds boxes for someone to work in runs no organization.
+    "pump": {"enabled": True},
     # Plans: specs joined by `after` (org/graph.py). Each number bounds what happens without the
     # person; past it the plan pauses and they are told.
     "graph": {
