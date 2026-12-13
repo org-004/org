@@ -89,6 +89,40 @@ class TheSetting(unittest.TestCase):
     def test_pinned_packages_are_names(self):
         self.assertEqual(env_of({"packages": ["clang-tidy-18:arm64", "ffmpeg=7:7.1.1-1", "xvfb/trixie"]})[0], 0)
 
+    def test_an_entry_may_say_why_it_is_there_and_installs_as_the_plain_one_does(self):
+        noted = {"packages": ["xvfb", {"name": "ffmpeg", "for": "a/b", "why": "films"}],
+                 "setup": [{"run": "true", "for": "a/b", "why": "nothing", "ci": False}, "echo 2"]}
+        self.assertEqual(env_of(noted), env_of({"packages": ["xvfb", "ffmpeg"], "setup": ["true", "echo 2"]}))
+        self.assertEqual(env_of(noted)[0], 0)
+        for setting, says in (({"packages": [{"name": "xvfb", "because": "x"}]}, "is not {\"name\": ...}"),
+                              ({"packages": [{"run": "true"}]}, "is not {\"name\": ...}"),
+                              ({"setup": [{"name": "xvfb"}]}, "is not {\"run\": ...}"),
+                              ({"packages": [{"name": "xvfb", "ci": "no"}]}, "`ci` is true or false"),
+                              ({"packages": [{"name": "xvfb; rm -rf /", "why": "x"}]}, "is not a Debian package"),
+                              ({"setup": [{"run": "true\nrm -rf /"}]}, "is not one line of shell")):
+            code, out, err = env_of(setting)
+            self.assertEqual((code, out), (1, ""), setting)
+            self.assertIn(says, err)
+
+    def test_the_word_default_is_the_list_this_repository_keeps(self):
+        kept = json.loads((ROOT / "incus" / "template.json").read_text())
+        code, out, err = env_of("default")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, env_of(kept)[1])
+        self.assertIn("ORG_TEMPLATE_PACKAGES='clang-tidy-18 ", out)
+
+    def test_the_kept_list_says_of_every_entry_what_it_is_for_and_pins_what_it_downloads(self):
+        kept = json.loads((ROOT / "incus" / "template.json").read_text())
+        self.assertEqual([e["name"] for e in kept["packages"]], PACKAGES, "what the README's example installs")
+        for entry in kept["packages"] + kept["setup"]:
+            self.assertTrue(entry.get("for") and entry.get("why"), entry)
+        bazel = kept["setup"][0]["run"]
+        self.assertIn("releases/download/v", bazel)
+        self.assertNotIn("releases/latest", bazel)
+        self.assertIn("sha256sum -c", bazel)
+        # What a project's CI leaves out is exactly what seeds a template's Bazel cache.
+        self.assertEqual([e.get("ci", True) for e in kept["setup"]], [True, False, False, False])
+
 
 class RebuildTemplate(base.IncusCase):
     def up(self, *args):
