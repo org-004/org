@@ -120,8 +120,11 @@ class TheSetting(unittest.TestCase):
         self.assertIn("releases/download/v", bazel)
         self.assertNotIn("releases/latest", bazel)
         self.assertIn("sha256sum -c", bazel)
-        # What a project's CI leaves out is exactly what seeds a template's Bazel cache.
-        self.assertEqual([e.get("ci", True) for e in kept["setup"]], [True, False, False, False])
+        buildifier = kept["setup"][1]["run"]
+        self.assertIn("buildtools/releases/download/v", buildifier)
+        self.assertIn("sha256sum -c", buildifier)
+        # What a project's CI leaves out: the editor's formatter, and what seeds a template's Bazel cache.
+        self.assertEqual([e.get("ci", True) for e in kept["setup"]], [True, False, False, False, False])
 
 
 class RebuildTemplate(base.IncusCase):
