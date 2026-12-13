@@ -19,6 +19,7 @@
     org exec <run> -- <command>    run a command on a run's machine
     org view <run> <port>          a link to a web server the engineer is running (dash.view)
     org box run -- <command>       build or test in a container: a copy of this working tree, the build cache connected
+    org box new <name>             a named container to work in through an editor, with its own clones and logins
     org pool                       how many engineers may run at once, and what is queued
     org program                    each program's share of the budget window against what it used
     org board                      write each program's graph.md and scoreboard.md into the desk now
@@ -984,9 +985,26 @@ def cmd_node(args) -> int:
 
 
 def cmd_box(args) -> int:
+    """`org box`: the build box of a working tree (org/box.py) and the named dev box (org/devbox.py).
+    The two meet only here: `new` and `rm <name>` are the dev box's, `ls` lists both."""
     from . import box
+    from .transport import TransportError
 
-    return box.main(args, Ledger(args.home).config())
+    cfg = Ledger(args.home).config()
+    if args.action == "new" or (args.action == "rm" and args.name):
+        from . import devbox
+
+        return devbox.main(args, cfg)
+    status = box.main(args, cfg)
+    if args.action == "ls" and status == 0:
+        from . import devbox
+
+        try:
+            for row in devbox.listing():
+                print("%-52s %-9s %s" % row)
+        except TransportError as e:
+            die("box: %s" % e)
+    return status
 
 
 def cmd_config(args) -> int:
@@ -1426,7 +1444,14 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--memory", default="6GiB", help="the memory limit a new box is given (default 6GiB; `none` for no limit)")
     a.add_argument("command", nargs=argparse.REMAINDER, help="after --, the command")
     ss.add_parser("ls", help="the boxes and their templates on this machine")
-    ss.add_parser("rm", help="delete this working tree's box; the next run makes a new one")
+    a = ss.add_parser("rm", help="delete this working tree's box; the next run makes a new one. With a name: delete that dev box")
+    a.add_argument("name", nargs="?", help="a dev box's name (org box new)")
+    a = ss.add_parser("new", help="make or start a named dev box to work in through an editor, and hand it its logins: org box new fix-tests")
+    a.add_argument("name", help="lower-case letters, digits and hyphens")
+    a.add_argument("--memory", help="the memory limit a new box is given (default machines.incus.dev.memory, 6GiB; `none` for no limit)")
+    a.add_argument("--vscode", metavar="COMMIT", help="the commit of the VS Code build that will connect: its server is in the box's template")
+    a.add_argument("--hand-over", choices=["-"], help="-: read what the box is handed (tokens, an SSH key, a Codex sign-in) as JSON on standard input")
+    a.add_argument("--json", action="store_true", help="print how to reach the box as JSON")
     s.set_defaults(fn=cmd_box)
 
     s = sub.add_parser("config", help="read or change config.json")
