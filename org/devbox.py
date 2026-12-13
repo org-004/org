@@ -23,15 +23,22 @@ What a box is handed, at every `org box new` (it is all gone from memory when th
     the git identity        this user's, unless the hand-over gives one
     an SSH public key       the one that may connect
     a Codex sign-in         only into a box that has none: Codex rewrites the file it is kept in
-    the workspace's AGENTS.md   only into a box that has none
+
+The agents' instructions for the workspace (its AGENTS.md) are not handed over: they are in the
+template, written from incus/dev-agents.md, a role file kept in this repository as the
+engineer's and the manager's are (org/prompts). What is one installation's in them, the
+repositories and what each is, comes from the settings.
 
 The hand-over is JSON on standard input (`org box new <name> --hand-over -`), so that a machine
 which holds the logins (a laptop's Keychain) can make a box on one that does not. Nothing in it
 is ever an argument or written to this machine's disk.
 
-This module is meant to be lifted out of org one day. It uses three things of org's and nothing
-of the ledger or of dispatch: the Incus transport, the box template (org/box.py) and the build
-cache's offer (org/cache.py). Its settings are one object, `machines.incus.dev` in config.json.
+The containers are meant to be lifted out of org one day, all of them together: the templates
+and their tools (incus/), the build cache, the build box, this dev box, the engineers'
+containers and a project's CI container. This module keeps inside that set. It uses the Incus
+transport, the box template (org/box.py), the build cache's offer (org/cache.py) and the two
+tokens (org/secrets.py), and nothing of the ledger, of dispatch or of a run. Its settings are
+one object, `machines.incus.dev` in config.json.
 """
 from __future__ import annotations
 
@@ -52,15 +59,20 @@ from .transport import Incus, TransportError
 INCUS_DIR = box.INCUS_DIR
 #: What a dev template is built from beside the box template and the settings.
 SOURCE = "dev.sh"
+#: The agents' instructions for a box's workspace, with {{workspace}} and {{repositories}} to fill in.
+ROLE = "dev-agents.md"
 #: machines.incus.dev, where config.json does not say otherwise. No repositories: an installation names its own.
 DEFAULTS = {
     "workspace": "work",        # the folder under the box's home directory that holds the clones
-    "repos": [],                # owner/name of each repository cloned there
+    # Each repository cloned there: "owner/name", or {"repo": "owner/name", "tier": "PROD", "what": "one line"}
+    # to say in the agents' instructions what it is and how carefully it is pushed to.
+    "repos": [],
     "extensions": ["anthropic.claude-code", "openai.chatgpt"],   # VS Code extensions installed with the server
     "vscode_settings": {},      # laid over VS Code's settings for the box (its machine settings)
     "unasked": True,            # Claude Code in bypass mode, Codex with no approvals and no sandbox
     "claude_model": None,       # the model Claude Code starts on; None: its own default
-    "agents_md": None,          # a file on this machine put at the workspace's root as AGENTS.md
+    "agents_md": None,          # a file on this machine in place of incus/dev-agents.md
+    "agents_preamble": None,    # put before the instructions, such as a line that imports a clone's own AGENTS.md
     "memory": "6GiB",           # a box's limits.memory; "none": no limit
 }
 #: On a dev template that was built to its end: its own name.
@@ -80,7 +92,7 @@ MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\[\]-]*")
 COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 MEMORY_RE = re.compile(r"none|[1-9][0-9]*(MiB|GiB)")
 #: What a hand-over may hold. Anything else in it is refused: a misspelt key is not silently dropped.
-HANDED = ("github_token", "claude_token", "authorized_key", "codex_auth", "agents_md", "git_name", "git_email")
+HANDED = ("github_token", "claude_token", "authorized_key", "codex_auth", "git_name", "git_email")
 
 # Run in the box, as its root, with the hand-over as JSON on its input. Everything it writes is
 # under the home directory or in memory, but the SSH host key, which is the system's.
@@ -116,8 +128,10 @@ if d.get("codex_auth"):
     put(os.path.join(home, ".codex", "auth.json"), d["codex_auth"], missing_only=True)
 workspace = os.path.join(home, d["workspace"])
 os.makedirs(workspace, exist_ok=True)
+# The agents' instructions: when the template is built, and again in a new box, so that a box
+# made today has them as they are today. Never into a box that exists: they may be edited there.
 if d.get("agents_md"):
-    put(os.path.join(workspace, "AGENTS.md"), d["agents_md"], 0o644, missing_only=True)
+    put(os.path.join(workspace, "AGENTS.md"), d["agents_md"], 0o644)
 if d.get("git_name") and d.get("git_email"):
     for key, value in (("user.name", d["git_name"]), ("user.email", d["git_email"])):
         subprocess.run(["git", "config", "--global", key, value], stdin=subprocess.DEVNULL, capture_output=True)
@@ -186,8 +200,19 @@ def settings(cfg: dict) -> dict:
         if not isinstance(value, list) or not all(isinstance(v, str) and shape.fullmatch(v) for v in value):
             raise DevBoxError("machines.incus.dev.%s must be a list of %s, not %s" % (key, what, json.dumps(value)))
 
-    words("repos", REPO_RE, "owner/name")
     words("extensions", EXTENSION_RE, "VS Code extension ids (publisher.name)")
+    if not isinstance(s["repos"], list):
+        raise DevBoxError("machines.incus.dev.repos must be a list, not %s" % json.dumps(s["repos"]))
+    for entry in s["repos"]:
+        noted = entry if isinstance(entry, dict) else {"repo": entry}
+        if (sorted(k for k in noted if k not in ("repo", "tier", "what")) or not isinstance(noted.get("repo"), str)
+                or not REPO_RE.fullmatch(noted["repo"])
+                or not all(isinstance(noted.get(k, ""), str) and "\n" not in noted.get(k, "") for k in ("tier", "what"))):
+            raise DevBoxError("machines.incus.dev.repos: %s is not \"owner/name\" or {\"repo\": \"owner/name\"} with a "
+                              "`tier` and a `what` of one line at most" % json.dumps(entry))
+    for key in ("agents_md", "agents_preamble"):
+        if s[key] is not None and not isinstance(s[key], str):
+            raise DevBoxError("machines.incus.dev.%s must be text, not %s" % (key, json.dumps(s[key])))
     if not isinstance(s["workspace"], str) or not WORKSPACE_RE.fullmatch(s["workspace"]):
         raise DevBoxError("machines.incus.dev.workspace must be one folder's name, not %s" % json.dumps(s["workspace"]))
     if s["claude_model"] is not None and not (isinstance(s["claude_model"], str) and MODEL_RE.fullmatch(s["claude_model"])):
@@ -196,16 +221,32 @@ def settings(cfg: dict) -> dict:
         raise DevBoxError("machines.incus.dev.vscode_settings must be an object, not %s" % json.dumps(s["vscode_settings"]))
     if not isinstance(s["unasked"], bool):
         raise DevBoxError("machines.incus.dev.unasked must be true or false, not %s" % json.dumps(s["unasked"]))
-    if s["agents_md"] is not None and not isinstance(s["agents_md"], str):
-        raise DevBoxError("machines.incus.dev.agents_md must be a file's path, not %s" % json.dumps(s["agents_md"]))
     if not isinstance(s["memory"], str) or not MEMORY_RE.fullmatch(s["memory"]):
         raise DevBoxError("machines.incus.dev.memory must be none or a size such as 6GiB, not %s" % json.dumps(s["memory"]))
     return s
 
 
+def repos(s: dict) -> List[dict]:
+    """The repositories of the settings, each as {"repo": "owner/name", "tier": ..., "what": ...}."""
+    return [dict({"tier": "", "what": ""}, **(entry if isinstance(entry, dict) else {"repo": entry})) for entry in s["repos"]]
+
+
+def instructions(s: dict) -> str:
+    """The workspace's AGENTS.md: the role file, with the installation's own filled in."""
+    try:
+        text = Path(s["agents_md"]).expanduser().read_text() if s["agents_md"] else (INCUS_DIR / ROLE).read_text()
+    except OSError as e:
+        raise DevBoxError("the agents' instructions cannot be read: %s" % e)
+    rows = ["| Folder | Tier | What it is |", "|---|---|---|"]
+    rows += ["| `%s` | %s | %s |" % (r["repo"].split("/", 1)[1], r["tier"].replace("|", "\\|"), r["what"].replace("|", "\\|")) for r in repos(s)]
+    table = "\n".join(rows) if s["repos"] else "None is cloned here yet."
+    text = text.replace("{{workspace}}", s["workspace"]).replace("{{repositories}}", table)
+    return (s["agents_preamble"].rstrip("\n") + "\n\n" if s["agents_preamble"] else "") + text
+
+
 def stage_env(s: dict, vscode: Optional[str]) -> str:
     """The lines of shell written above incus/dev.sh: what the dev stage is told."""
-    told = [("ORG_DEV_WORKSPACE", s["workspace"]), ("ORG_DEV_REPOS", " ".join(s["repos"])), ("ORG_DEV_VSCODE", vscode or ""),
+    told = [("ORG_DEV_WORKSPACE", s["workspace"]), ("ORG_DEV_REPOS", " ".join(r["repo"] for r in repos(s))), ("ORG_DEV_VSCODE", vscode or ""),
             ("ORG_DEV_EXTENSIONS", " ".join(s["extensions"]) if vscode else ""),
             ("ORG_DEV_VSCODE_SETTINGS", json.dumps(s["vscode_settings"], sort_keys=True)),
             ("ORG_DEV_UNASKED", "1" if s["unasked"] else "0"), ("ORG_DEV_CLAUDE_MODEL", s["claude_model"] or "")]
@@ -259,7 +300,7 @@ def template(cfg: dict, vscode: Optional[str] = None, github_token: str = "", lo
         # off, or `org box ls` would call this, and every box made of it, a box template of an earlier day.
         tr = Incus.create(base, name, {box.BUILT: ""})
         # The GitHub token, in the container's memory for the clones only: it is gone when it stops.
-        _take(tr, {"workspace": s["workspace"], "github_token": github_token or secrets.github_token()})
+        _take(tr, {"workspace": s["workspace"], "github_token": github_token or secrets.github_token(), "agents_md": instructions(s)})
         script = stage_env(s, vscode) + (INCUS_DIR / SOURCE).read_text()
         made = subprocess.run(["incus", "exec", tr.target, "-T", "--", "sh", "-s"], input=script.encode(), stdout=subprocess.PIPE, stderr=sys.stderr)
         facts = made.stdout.decode("utf-8", "replace").splitlines()
@@ -328,7 +369,7 @@ def new(name: str, cfg: dict, handed: Optional[dict] = None, vscode: Optional[st
             tr = Incus.create(base, c, config)
         else:
             tr = Incus.start(c)
-        give: Dict[str, object] = {"workspace": s["workspace"], "new": created}
+        give: Dict[str, object] = {"workspace": s["workspace"], "new": created, "agents_md": instructions(s) if created else ""}
         # The tokens this installation was handed, unless the hand-over brings its own; never a login found here.
         give["github_token"] = handed.get("github_token") or secrets.github_token()
         give["claude_token"] = handed.get("claude_token") or secrets.claude_token()
@@ -336,7 +377,6 @@ def new(name: str, cfg: dict, handed: Optional[dict] = None, vscode: Optional[st
         give["git_email"] = handed.get("git_email") or _local(["git", "config", "--global", "user.email"])
         for key in ("authorized_key", "codex_auth"):
             give[key] = handed.get(key, "")
-        give["agents_md"] = handed.get("agents_md") or _agents_md(s)
         for key, what in (("github_token", "GitHub token"), ("claude_token", "Claude token")):
             if not give[key]:
                 log("warning: this side has no %s and the hand-over brought none; the box keeps what it has" % what)
@@ -345,15 +385,6 @@ def new(name: str, cfg: dict, handed: Optional[dict] = None, vscode: Optional[st
     cache.offer(tr, cfg, log, again=True)
     return {"name": name, "container": c, "created": created, "host_key": said.get("host_key") or "", "sshd": SSHD,
             "user": "root", "folder": "%s/%s" % (said.get("home") or "/root", s["workspace"])}
-
-
-def _agents_md(s: dict) -> str:
-    if not s["agents_md"]:
-        return ""
-    try:
-        return Path(s["agents_md"]).expanduser().read_text()
-    except OSError as e:
-        raise DevBoxError("machines.incus.dev.agents_md: %s" % e)
 
 
 def listing() -> List[Tuple[str, str, str]]:
