@@ -801,6 +801,28 @@ org up --rebuild-template
 `incus/template_env.py` turns the setting into shell lines that `org up` writes above
 `incus/bootstrap.sh`; `tests/test_template_tools.py` holds this example to the README.
 
+**The list this repository keeps.** `incus/template.json` is that same list written once, with a
+reason beside every entry, and it is what the build box and the dev box are built with:
+
+```json
+{"name": "clang-tidy-18", "for": "org-004/solar-bay-assembly", "why": "tools/check.sh runs it over the files a change touches"}
+{"run": "cd /tmp && git clone ...", "for": "org-004/solar-bay-assembly", "why": "a copy to fetch from", "ci": false}
+```
+
+An entry of either list may be such an object in place of the plain string: `name` or `run` is
+what is installed, `for` names the repository that needs it, `why` says what for, and
+`ci: false` marks what only a template needs (a project's CI, which can read the same file,
+leaves those out). Bazelisk is pinned there by release and SHA-256. To give engineers the same
+list, set the setting to the one word that stands for the file, then build a template:
+
+```sh
+org config set machines.incus.template '"default"'
+org up --rebuild-template
+```
+
+An installation that has the list written out in its `config.json` keeps what it has until it
+does that.
+
 ## The build box
 
 Someone working on the machine itself, not through a run, builds and tests in a container too,
@@ -849,6 +871,65 @@ the organization's GitHub token, in the box's memory, and this user's git name. 
 has the token as `GH_TOKEN`, and the copy's `origin` is the tree's, so `git fetch` and
 `git push` work there as they do for an engineer. The Claude token is not handed over. A
 box's name never starts with the engineers' prefix, so no run is ever asked to delete one.
+
+## The dev box
+
+A build box is a copy of one working tree of this machine. A dev box is a container to work
+*in*, through an editor on another machine: it has its own clones, and what is in it is the
+box's until it is pushed or the box is deleted. It is where someone pairs with an agent.
+
+```sh
+org box new fix-tests          # make the box, or start it, and hand it its logins
+org box ls                     # dev boxes, beside the build boxes
+org box rm fix-tests           # delete it
+```
+
+`org box new` (`org/devbox.py`) prints how to reach the box: its container (`dev-<name>`), the
+SSH host key it answers with, and the folder to open. Nothing listens in a box. An SSH client
+on another machine reaches it with a `ProxyCommand` that ends on this machine in
+`incus exec dev-<name> -- /usr/local/sbin/org-dev-sshd`, which is one connection's `sshd` on
+that connection's own input and output; `--json` gives all of it to a script. What a box is
+made of:
+
+- **The dev template** is a copy of the box template ([The build box](#the-build-box)) with
+  `incus/dev.sh` run in it: `sshd`, the place every shell finds the tokens, the agents'
+  settings, whole clones of the installation's repositories, and, with `--vscode <commit>`,
+  the server of that VS Code build and its extensions, from the address VS Code downloads them
+  from. It is named `org-dev-<hash>` after all of that, and built at the first `org box new`
+  that finds none (some minutes, once). A change to the settings, to `incus/dev.sh`, to the box
+  template or to the editor's build is a new template; `org box ls` names the earlier ones.
+  It holds no token, no sign-in, no SSH key and no machine id.
+- **The box** is a copy of it, so making one installs and downloads nothing: about a second.
+  Its clones are brought forward to their branches' tips behind the command
+  (`.updated` in the workspace says when).
+- **What it is handed**, at every `org box new`, over standard input and never as an argument:
+  the installation's two tokens, into the box's memory (they go when it stops, and the next
+  `org box new` brings them back); this user's git identity; and, from a hand-over, the SSH
+  public key that may connect, a Codex sign-in and the workspace's `AGENTS.md` (the last two
+  only into a box that has none: Codex rewrites its file, and the instructions may have been
+  edited there).
+- **The hand-over** (`--hand-over -`) is JSON on standard input: `github_token`,
+  `claude_token`, `authorized_key`, `codex_auth`, `agents_md`, `git_name`, `git_email`, each
+  optional. It lets a machine that holds the logins make a box on one that does not: a laptop
+  pipes them from its Keychain through `limactl shell` into `org box new`.
+- **The build cache** is offered as it is to a build box.
+
+Its settings are `machines.incus.dev`:
+
+```json
+{"workspace": "work", "repos": ["<owner>/<name>"], "extensions": ["anthropic.claude-code", "openai.chatgpt"],
+ "vscode_settings": {}, "unasked": true, "claude_model": null, "agents_md": null, "memory": "6GiB"}
+```
+
+`workspace` is the folder under the box's home that holds the clones; `vscode_settings` is laid
+over VS Code's settings for the box; `agents_md` is a file on this machine put at the
+workspace's root when no hand-over brings one. With `unasked` (the default) Claude Code starts
+in bypass mode and Codex with no approvals and no sandbox: the box is the sandbox, and an agent
+in it holds the installation's GitHub token. A dev box's name never starts with the engineers'
+prefix, so no run is ever asked to delete one.
+
+The module uses the Incus transport, the box template and the build cache's offer, and nothing
+of the ledger or of dispatch, so that it can be lifted out of org.
 
 ## Running the installation
 
@@ -1152,6 +1233,7 @@ org loop status|pause [reason]|resume                    the manager's loop
 org audit --dry-run             the spend audit's message for the last closed budget window
 org machine ls | rm <run>       org pool                   org pump
 org box run -- <cmd> | ls | rm  a container to build and test in, for this working tree
+org box new <name> | rm <name>  a named container to work in through an editor (the dev box)
 org program [--json]            each program's share of the budget window against what it used
 org budget reset|unreset TIME  record (or remove) an early reset of the weekly limit at TIME
                                 (epoch seconds, or ISO such as 2026-12-09T18:40:13-08:00)
@@ -1191,7 +1273,8 @@ Everything is optional; these are the values `org up` sets and the defaults arou
               "network_allow": ["github.com", "*.github.com", "*.githubusercontent.com"]},
   "budget": {"usd_per_weekly_pct": null, "early_reset_min_points": 5},
   "status": {"sync_timeout_s": 8},
-  "dash": {"port": 8787, "sync_interval_s": 10},
+  "dash": {"port": 8787, "sync_interval_s": 10, "enabled": true},
+  "pump": {"enabled": true},
   "graph": {"max_retries": 1, "max_resumes": 2, "dead_after_min": 5, "review_timeout_min": 15,
             "pause_above_weekly_pct": 80},
   "loop": {"enabled": false, "gap_min": 5, "settle_s": 120, "idle_wake_h": 6, "turn_max_usd": 10,
@@ -1200,6 +1283,11 @@ Everything is optional; these are the values `org up` sets and the defaults arou
   "notify": {"url": null, "headers": {}}
 }
 ```
+
+`pump.enabled` and `dash.enabled` say whether `org up` runs the pump and the dashboard. Set to
+`false`, `org up` stops that service and leaves it stopped: a machine that only holds boxes for
+someone to work in runs no organization. `org upgrade --rollback` still restarts both; `org up`
+after it puts them back as set. `machines.incus.dev` is [the dev box](#the-dev-box).
 
 `machines.incus.cache` is the build cache: `enabled` (default `true`), `name` (`org-cache`), `port`
 (`9092`) and `max_gb` (`20`). The port and size are read by `org up` when it makes the container
