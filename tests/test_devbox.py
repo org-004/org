@@ -90,7 +90,8 @@ class TheDevTemplate(DevCase):
         self.assertNotEqual(devbox.template_name(s, COMMIT), name, "the box template it is a copy of is another")
         # A setting that the template is not built from does not rename it.
         (self.incus_dir / "template.json").write_text('{"packages": ["clang-tidy-18"]}')
-        self.assertEqual(devbox.template_name(dict(s, memory="2GiB", agents_md="/x"), COMMIT), name)
+        noted = [{"repo": "o/one", "tier": "PROD", "what": "the product"}, "o/two"]
+        self.assertEqual(devbox.template_name(dict(s, memory="2GiB", agents_preamble="@one/AGENTS.md", repos=noted), COMMIT), name)
 
     def test_without_an_editor_build_no_extensions_are_asked_for(self):
         name = devbox.template(self.cfg(), None, log=self.said.append)
@@ -118,7 +119,7 @@ class TheDevTemplate(DevCase):
 
 class ADevBox(DevCase):
     def test_new_makes_it_hands_it_its_logins_and_says_how_to_reach_it(self):
-        facts = self.new(handed={"authorized_key": KEY, "codex_auth": '{"sign-in": "codex-secret-1"}', "agents_md": "# rules\n"}, vscode=COMMIT)
+        facts = self.new(handed={"authorized_key": KEY, "codex_auth": '{"sign-in": "codex-secret-1"}'}, vscode=COMMIT)
         self.assertEqual(facts["name"], "a")
         self.assertEqual(facts["container"], "dev-a")
         self.assertTrue(facts["created"])
@@ -138,7 +139,6 @@ class ADevBox(DevCase):
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertEqual((home / ".ssh" / "authorized_keys").read_text(), KEY + "\n")
         self.assertEqual((home / ".codex" / "auth.json").read_text(), '{"sign-in": "codex-secret-1"}')
-        self.assertEqual((home / "ws" / "AGENTS.md").read_text(), "# rules\n")
         self.assertIn("name = Ada Example", (home / ".gitconfig").read_text())
         if shutil.which("ssh-keygen"):
             self.assertEqual(facts["host_key"], " ".join((home / "etc-ssh" / "ssh_host_ed25519_key.pub").read_text().split()[:2]))
@@ -148,20 +148,19 @@ class ADevBox(DevCase):
             self.assertNotIn(secret, said)
 
     def test_a_second_new_finds_it_and_replaces_only_what_is_handed_anew(self):
-        first = self.new(handed={"authorized_key": KEY, "codex_auth": "first", "agents_md": "first\n"})
+        first = self.new(handed={"authorized_key": KEY, "codex_auth": "first"})
         home = self.home("dev-a")
         (home / "ws" / "work-in-progress").write_text("the box's own\n")
         (home / ".run-org" / "github-token").unlink()  # as after a restart: memory holds nothing
-        again = self.new(handed={"authorized_key": KEY + " again", "codex_auth": "second", "agents_md": "second\n",
+        again = self.new(handed={"authorized_key": KEY + " again", "codex_auth": "second",
                                  "github_token": "github_pat_handed", "git_name": "Bo", "git_email": "bo@example.test"})
         self.assertFalse(again["created"])
         self.assertEqual(again["host_key"], first["host_key"], "the same box answers with the same key")
         self.assertEqual((home / "ws" / "work-in-progress").read_text(), "the box's own\n")
         self.assertEqual((home / ".run-org" / "github-token").read_text(), "github_pat_handed\n", "the hand-over's own token")
         self.assertEqual((home / ".ssh" / "authorized_keys").read_text(), KEY + " again\n")
-        # Codex rewrites its sign-in, and the instructions may have been edited: neither is replaced.
+        # Codex rewrites its sign-in: it is not replaced.
         self.assertEqual((home / ".codex" / "auth.json").read_text(), "first")
-        self.assertEqual((home / "ws" / "AGENTS.md").read_text(), "first\n")
         self.assertIn("name = Bo", (home / ".gitconfig").read_text())
         self.assertEqual(len([c for c in self.calls() if c[0] == "copy" and "dev-a" in c]), 1)
 
@@ -173,13 +172,42 @@ class ADevBox(DevCase):
         self.assertEqual(self.state("dev-a"), "running")
         self.assertEqual((self.home("dev-a") / ".run-org" / "github-token").read_text(), base.GITHUB_TOKEN + "\n")
 
-    def test_the_instructions_come_from_the_installations_file_when_none_are_handed(self):
-        path = self.tmp / "AGENTS.md"
-        path.write_text("# the installation's\n")
-        self.configure(dev={"workspace": "ws", "agents_md": str(path), "memory": "none"})
+    def test_the_agents_instructions_are_in_the_template_and_are_the_role_file_filled_in(self):
+        (self.incus_dir / "dev-agents.md").write_text("# {{workspace}} workspace\n\n{{repositories}}\n\nThe rules.\n")
+        self.configure(dev={"workspace": "ws", "memory": "none", "agents_preamble": "@two/AGENTS.md",
+                            "repos": [{"repo": "o/one", "tier": "PROD", "what": "the product | its docs"}, "o/two"]})
+        template = devbox.template(self.cfg(), None, log=self.said.append)
+        text = ("@two/AGENTS.md\n\n# ws workspace\n\n| Folder | Tier | What it is |\n|---|---|---|\n"
+                "| `one` | PROD | the product \\| its docs |\n| `two` |  |  |\n\nThe rules.\n")
+        self.assertEqual((self.home(template) / "ws" / "AGENTS.md").read_text(), text)
+        self.assertEqual((self.home(template) / "dev-told").read_text().split("|")[1], "o/one o/two", "the stage clones by name alone")
+        # The role file changes after the template was built: a box made now has it as it is now.
+        (self.incus_dir / "dev-agents.md").write_text("# newer\n")
         self.new()
-        self.assertEqual((self.home("dev-a") / "ws" / "AGENTS.md").read_text(), "# the installation's\n")
+        mine = self.home("dev-a") / "ws" / "AGENTS.md"
+        self.assertEqual(mine.read_text(), "@two/AGENTS.md\n\n# newer\n")
         self.assertNotIn("limits.memory", self.config_of("dev-a"))
+        # In a box that exists the instructions are the box's: a second `new` leaves them.
+        mine.write_text("# edited in the box\n")
+        self.assertFalse(self.new()["created"])
+        self.assertEqual(mine.read_text(), "# edited in the box\n")
+        # Another file of this machine in place of org's own, and a list with no repository in it.
+        other = self.tmp / "other.md"
+        other.write_text("{{repositories}}\n")
+        self.configure(dev={"workspace": "ws", "agents_md": str(other)})
+        self.assertEqual(devbox.instructions(devbox.settings(self.cfg())), "None is cloned here yet.\n")
+        self.configure(dev={"agents_md": str(self.tmp / "missing.md")})
+        with self.assertRaises(devbox.DevBoxError):
+            devbox.instructions(devbox.settings(self.cfg()))
+
+    def test_the_role_file_this_repository_keeps_names_no_installation(self):
+        text = (base.ROOT / "incus" / "dev-agents.md").read_text()
+        for mark in ("{{workspace}}", "{{repositories}}"):
+            self.assertEqual(text.count(mark), 1, mark)
+        self.assertNotIn("org-004", text)
+        filled = devbox.instructions(dict(devbox.DEFAULTS, repos=["o/one"], workspace="ws"))
+        self.assertNotIn("{{", filled)
+        self.assertIn("| `one` |", filled)
 
     def test_what_is_not_a_name_a_size_or_a_hand_over_is_refused_before_anything_is_made(self):
         for name in ("A", "-a", "a_b", "", "a" * 41):
@@ -189,7 +217,7 @@ class ADevBox(DevCase):
             self.new(memory="lots")
         with self.assertRaises(devbox.DevBoxError):
             self.new(vscode="main")
-        for text in ("[1]", '{"github_token": 3}', '{"githubtoken": "x"}', "not json"):
+        for text in ("[1]", '{"github_token": 3}', '{"githubtoken": "x"}', '{"agents_md": "# not handed over"}', "not json"):
             with self.assertRaises(devbox.DevBoxError):
                 devbox.hand_over(text)
         self.assertEqual(devbox.hand_over(""), {})
@@ -206,7 +234,9 @@ class ADevBox(DevCase):
         for dev, word in (({"repos": ["one"]}, "repos"), ({"repos": "o/one"}, "repos"), ({"extensions": ["x; rm -rf /"]}, "extensions"),
                           ({"workspace": "a/b"}, "workspace"), ({"claude_model": "opus; true"}, "claude_model"),
                           ({"unasked": "yes"}, "unasked"), ({"memory": "6"}, "memory"), ({"vscode_settings": []}, "vscode_settings"),
-                          ({"repo": ["o/one"]}, "`repo`")):
+                          ({"repos": [{"repo": "o/one", "why": "x"}]}, "repos"), ({"repos": [{"repo": "o/one", "what": "a\nb"}]}, "repos"),
+                          ({"repos": [{"tier": "PROD"}]}, "repos"), ({"agents_md": 3}, "agents_md"),
+                          ({"agents_preamble": ["@x"]}, "agents_preamble"), ({"repo": ["o/one"]}, "`repo`")):
             self.configure(dev=dev)
             with self.assertRaises(devbox.DevBoxError) as cm:
                 devbox.settings(self.cfg())

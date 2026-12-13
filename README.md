@@ -893,7 +893,8 @@ made of:
 
 - **The dev template** is a copy of the box template ([The build box](#the-build-box)) with
   `incus/dev.sh` run in it: `sshd`, the place every shell finds the tokens, the agents'
-  settings, whole clones of the installation's repositories, and, with `--vscode <commit>`,
+  settings, whole clones of the installation's repositories, the agents' instructions for the
+  workspace (below), and, with `--vscode <commit>`,
   the server of that VS Code build and its extensions, from the address VS Code downloads them
   from. It is named `org-dev-<hash>` after all of that, and built at the first `org box new`
   that finds none (some minutes, once). A change to the settings, to `incus/dev.sh`, to the box
@@ -902,14 +903,21 @@ made of:
 - **The box** is a copy of it, so making one installs and downloads nothing: about a second.
   Its clones are brought forward to their branches' tips behind the command
   (`.updated` in the workspace says when).
+- **The agents' instructions**, `AGENTS.md` at the workspace's root, are `incus/dev-agents.md`:
+  a role file kept in this repository as the engineer's and the manager's are, which says
+  what a dev box is, how its clones are worked in and pushed from, where the logins are, and
+  that the organization runs elsewhere. What is one installation's is filled in from the
+  settings: the workspace's name and the table of repositories, each with its `tier` and a
+  line on `what` it is. It is written when the template is built and again into each new box,
+  so a box made after an `org upgrade` has the newer text; in a box that exists it is the
+  box's own and is left alone.
 - **What it is handed**, at every `org box new`, over standard input and never as an argument:
   the installation's two tokens, into the box's memory (they go when it stops, and the next
   `org box new` brings them back); this user's git identity; and, from a hand-over, the SSH
-  public key that may connect, a Codex sign-in and the workspace's `AGENTS.md` (the last two
-  only into a box that has none: Codex rewrites its file, and the instructions may have been
-  edited there).
+  public key that may connect and a Codex sign-in (the sign-in only into a box that has none:
+  Codex rewrites its file). The agents' instructions are not handed over.
 - **The hand-over** (`--hand-over -`) is JSON on standard input: `github_token`,
-  `claude_token`, `authorized_key`, `codex_auth`, `agents_md`, `git_name`, `git_email`, each
+  `claude_token`, `authorized_key`, `codex_auth`, `git_name`, `git_email`, each
   optional. It lets a machine that holds the logins make a box on one that does not: a laptop
   pipes them from its Keychain through `limactl shell` into `org box new`.
 - **The build cache** is offered as it is to a build box.
@@ -917,19 +925,26 @@ made of:
 Its settings are `machines.incus.dev`:
 
 ```json
-{"workspace": "work", "repos": ["<owner>/<name>"], "extensions": ["anthropic.claude-code", "openai.chatgpt"],
- "vscode_settings": {}, "unasked": true, "claude_model": null, "agents_md": null, "memory": "6GiB"}
+{"workspace": "work",
+ "repos": ["<owner>/<name>", {"repo": "<owner>/<name>", "tier": "PROD", "what": "the product"}],
+ "extensions": ["anthropic.claude-code", "openai.chatgpt"], "vscode_settings": {}, "unasked": true,
+ "claude_model": null, "agents_md": null, "agents_preamble": null, "memory": "6GiB"}
 ```
 
-`workspace` is the folder under the box's home that holds the clones; `vscode_settings` is laid
-over VS Code's settings for the box; `agents_md` is a file on this machine put at the
-workspace's root when no hand-over brings one. With `unasked` (the default) Claude Code starts
+`workspace` is the folder under the box's home that holds the clones; a repository is its
+name alone, or an object that also says its `tier` and `what` it is for the instructions;
+`vscode_settings` is laid over VS Code's settings for the box; `agents_md` is a file on this
+machine used in place of `incus/dev-agents.md`, and `agents_preamble` is put before the
+instructions (a line that imports a clone's own `AGENTS.md`, say). With `unasked` (the default) Claude Code starts
 in bypass mode and Codex with no approvals and no sandbox: the box is the sandbox, and an agent
 in it holds the installation's GitHub token. A dev box's name never starts with the engineers'
 prefix, so no run is ever asked to delete one.
 
-The module uses the Incus transport, the box template and the build cache's offer, and nothing
-of the ledger or of dispatch, so that it can be lifted out of org.
+The containers are meant to be lifted out of org one day, all of them together: the templates
+and their tools (`incus/`), the build cache, the build box, the dev box, the engineers'
+containers and a project's CI container. `org/devbox.py` keeps inside that set: it uses the
+Incus transport, the box template, the build cache's offer and the two tokens, and nothing of
+the ledger, of dispatch or of a run.
 
 ## Running the installation
 

@@ -11,6 +11,8 @@
 #                                         handed in memory, and Claude Code on the path
 #   the agents' settings                  Claude Code and Codex ask nothing (ORG_DEV_UNASKED=1)
 #   clones of the repositories            under ~/$ORG_DEV_WORKSPACE, whole, with their history
+#                                         (the agents' instructions beside them, AGENTS.md, are
+#                                         written by org/devbox.py from incus/dev-agents.md)
 #   the editor's server and extensions    VS Code's, of the build the editor is (ORG_DEV_VSCODE)
 #
 # What it is told comes as lines of shell written above it by org/devbox.py, which has checked
