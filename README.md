@@ -803,7 +803,9 @@ org up --rebuild-template
 `incus/bootstrap.sh`; `tests/test_template_tools.py` holds this example to the README.
 
 **The list this repository keeps.** `incus/template.json` is that same list written once, with a
-reason beside every entry, and it is what the build box and the dev box are built with:
+reason beside every entry, and it is what the build box and the dev box are built with (the
+example above is its entries for `org-004/solar-bay-assembly`; the file adds those of other
+repositories, such as `clang-tidy-22` for `org-004/solar-bay-cell`):
 
 ```json
 {"name": "clang-tidy-18", "for": "org-004/solar-bay-assembly", "why": "tools/check.sh runs it over the files a change touches"}

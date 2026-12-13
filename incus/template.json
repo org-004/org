@@ -2,6 +2,7 @@
   "_about": "The tools a container is built with beyond org's own (incus/bootstrap.sh): the one list for the build box, the dev box and, read from here, a project's CI. `for` names the repository that needs an entry, `why` says what for, and `ci: false` marks what only a template needs. An installation whose engineers are to have the same sets machines.incus.template to \"default\".",
   "packages": [
     {"name": "clang-tidy-18", "for": "org-004/solar-bay-assembly", "why": "tools/check.sh runs it over the files a change touches; the version is the one .clang-tidy was written against"},
+    {"name": "clang-tidy-22", "for": "org-004/solar-bay-cell", "why": "tools/check.sh runs it over the units a change reaches (task 684); tools/tidy.py installs it when missing, which this saves each container", "ci": false},
     {"name": "xvfb", "for": "org-004/solar-bay-assembly", "why": "a display with no screen, for the renders and films (tools/video, tools/evolution, field_placement)"},
     {"name": "libgl1", "for": "org-004/solar-bay-assembly", "why": "OpenGL, which the viewer and placement_render draw with"},
     {"name": "libglx-mesa0", "for": "org-004/solar-bay-assembly", "why": "Mesa's GLX: OpenGL on Xvfb, where there is no graphics card"},
@@ -12,7 +13,10 @@
     {"name": "libxi6", "for": "org-004/solar-bay-assembly", "why": "loaded by GLFW when the viewer opens a window"},
     {"name": "libxext6", "for": "org-004/solar-bay-assembly", "why": "loaded by GLFW when the viewer opens a window"},
     {"name": "ffmpeg", "for": "org-004/solar-bay-assembly", "why": "encodes the films (site/site_film.py, tools/evolution)"},
-    {"name": "mesa-utils", "for": "org-004/solar-bay-assembly", "why": "glxinfo, to see by hand that rendering works; no script of the repository runs it"}
+    {"name": "mesa-utils", "for": "org-004/solar-bay-assembly", "why": "glxinfo, to see by hand that rendering works; no script of the repository runs it"},
+    {"name": "time", "for": "org-004/solar-bay-cell", "why": "/usr/bin/time -v, the CPU-seconds and peak memory engineers measure sims and checks by", "ci": false},
+    {"name": "google-perftools", "for": "org-004/solar-bay-cell", "why": "libprofiler and google-pprof, which engineers profile the sims with (library cell-build)", "ci": false},
+    {"name": "poppler-utils", "for": "org-004/solar-bay-cell", "why": "pdftotext, to read vendors' datasheets fetched as PDF", "ci": false}
   ],
   "setup": [
     {"run": "a=$(dpkg --print-architecture) && case $a in arm64) s=202bd85dfd6b427187ffa0cf4892dbae7796ddd37a66f69c75519260492c4aaf ;; amd64) s=37c6c243a5a0d2cb6a16a74012c108c47ae9eb5c0455251881e66e7f393a4ce1 ;; *) echo \"no pinned Bazelisk for $a\" >&2; exit 1 ;; esac && curl -fsSL --retry 3 -o /usr/local/bin/bazel.new https://github.com/bazelbuild/bazelisk/releases/download/v1.31.0/bazelisk-linux-$a && echo \"$s  /usr/local/bin/bazel.new\" | sha256sum -c - >/dev/null && chmod 755 /usr/local/bin/bazel.new && mv -f /usr/local/bin/bazel.new /usr/local/bin/bazel", "for": "any project built with Bazel", "why": "Bazelisk 1.31.0 as `bazel`, taken only when it is the release whose SHA-256 is written here; it runs the Bazel a project's .bazelversion names"},

@@ -113,7 +113,8 @@ class TheSetting(unittest.TestCase):
 
     def test_the_kept_list_says_of_every_entry_what_it_is_for_and_pins_what_it_downloads(self):
         kept = json.loads((ROOT / "incus" / "template.json").read_text())
-        self.assertEqual([e["name"] for e in kept["packages"]], PACKAGES, "what the README's example installs")
+        assembly = [e["name"] for e in kept["packages"] if e.get("for") == "org-004/solar-bay-assembly"]
+        self.assertEqual(assembly, PACKAGES, "what the README's example installs")
         for entry in kept["packages"] + kept["setup"]:
             self.assertTrue(entry.get("for") and entry.get("why"), entry)
         bazel = kept["setup"][0]["run"]
